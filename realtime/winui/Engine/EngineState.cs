@@ -73,6 +73,8 @@ public sealed class EngineState
     public List<Model> Models = [];
     /// Each voice once, with its checkpoints (models); empty from an older engine.
     public List<Voice> Voices = [];
+    /// Saved custom pitch curve presets: name -> [[in_st, out_st], ...].
+    public Dictionary<string, List<double[]>> PitchCurves = [];
     public List<string> Inputs = [];
     public List<string> Outputs = [];
     public List<Gpu> Gpus = [];
@@ -100,6 +102,7 @@ public sealed class EngineState
             Settings = Settings.From(json["settings"] as JsonObject ?? new JsonObject()),
             Models = (json["models"] as JsonArray ?? []).OfType<JsonObject>().Select(Model.From).ToList(),
             Voices = (json["voices"] as JsonArray ?? []).OfType<JsonObject>().Select(Voice.From).ToList(),
+            PitchCurves = ParsePitchCurves(json["pitch_curves"] as JsonObject),
             Inputs = Labels(devices?["inputs"]),
             Outputs = Labels(devices?["outputs"]),
             Gpus = (json["gpus"] as JsonArray ?? []).OfType<JsonObject>()
@@ -122,6 +125,19 @@ public sealed class EngineState
 
     static List<string> Labels(JsonNode? list) =>
         (list as JsonArray ?? []).OfType<JsonObject>().Select(device => device.Str("label")).ToList();
+
+    static Dictionary<string, List<double[]>> ParsePitchCurves(JsonObject? obj)
+    {
+        var result = new Dictionary<string, List<double[]>>();
+        if (obj is null) return result;
+        foreach (var (name, node) in obj)
+        {
+            if (string.IsNullOrWhiteSpace(name)) continue;
+            var pts = Settings.ParseCurvePoints(node);
+            if (pts.Count >= 2) result[name] = pts;
+        }
+        return result;
+    }
 }
 
 /// What the ASIO driver accepts (null when it could not be asked) and the
@@ -163,6 +179,7 @@ public sealed class Settings
     public string RecordingFolder = "";
     public string RecordingMode = "separate";
     public double FileInputVolume = 1;
+    public double PitchBaselineHz = 120;
     public double InputGainDb;
     public double OutputGainDb;
     public double MonitorGainDb;
@@ -173,7 +190,32 @@ public sealed class Settings
     public double PitchFloorKeep = 0.25;
     public double PitchCeilingHz;
     public double PitchCeilingKeep = 0.25;
+    public string PitchCurveMode = "off";
+    public double PitchCurveStrength = 0.35;
+    public List<double[]> PitchCurvePoints = DefaultCurvePoints();
+    public bool OutputLpf = true;
     public double IndexRate;
+
+    public static List<double[]> DefaultCurvePoints() =>
+    [
+        [-12, -12], [-6, -6], [0, 0], [6, 6], [12, 12],
+    ];
+
+    public static List<double[]> ParseCurvePoints(JsonNode? node)
+    {
+        if (node is not JsonArray arr || arr.Count < 2) return DefaultCurvePoints();
+        var pts = new List<double[]>();
+        foreach (var item in arr)
+        {
+            if (item is JsonArray pair && pair.Count == 2
+                && pair[0] is JsonValue vx && vx.TryGetValue(out double x) && double.IsFinite(x)
+                && pair[1] is JsonValue vy && vy.TryGetValue(out double y) && double.IsFinite(y))
+            {
+                pts.Add([x, y]);
+            }
+        }
+        return pts.Count >= 2 ? pts : DefaultCurvePoints();
+    }
 
     public static Settings From(JsonObject json) => new()
     {
@@ -193,6 +235,7 @@ public sealed class Settings
         RecordingFolder = json.Str("recording_folder"),
         RecordingMode = json.Str("recording_mode", "separate"),
         FileInputVolume = json.DoubleOrNull("file_input_volume") ?? 1,
+        PitchBaselineHz = json.DoubleOrNull("pitch_baseline_hz") ?? 120,
         InputGainDb = json.DoubleOrNull("input_gain_db") ?? 0,
         OutputGainDb = json.DoubleOrNull("output_gain_db") ?? 0,
         MonitorGainDb = json.DoubleOrNull("monitor_gain_db") ?? 0,
@@ -203,6 +246,10 @@ public sealed class Settings
         PitchFloorKeep = json.DoubleOrNull("pitch_floor_keep") ?? 0.25,
         PitchCeilingHz = json.DoubleOrNull("pitch_ceiling_hz") ?? 0,
         PitchCeilingKeep = json.DoubleOrNull("pitch_ceiling_keep") ?? 0.25,
+        PitchCurveMode = json.Str("pitch_curve_mode", "off"),
+        PitchCurveStrength = json.DoubleOrNull("pitch_curve_strength") ?? 0.35,
+        PitchCurvePoints = ParseCurvePoints(json["pitch_curve_points"]),
+        OutputLpf = json.BoolOr("output_lpf", true),
         IndexRate = json.DoubleOrNull("index_rate") ?? 0,
     };
 }
@@ -246,7 +293,8 @@ public sealed record Loudness(
 
 public sealed record Meters(
     double Input, double Output, double Monitor, double? InferMs, double? QueuedMs,
-    double? RecordingSeconds, double? FilePosition, Loudness? Loudness)
+    double? RecordingSeconds, double? FilePosition, Loudness? Loudness,
+    double InputPitchHz = 0, double OutputPitchHz = 0)
 {
     public static readonly Meters Empty = new(0, 0, 0, null, null, null, null, null);
 
@@ -258,7 +306,9 @@ public sealed record Meters(
         json.DoubleOrNull("queued_ms"),
         json.DoubleOrNull("recording_seconds"),
         json.DoubleOrNull("file_position"),
-        json["loudness"] is JsonObject loudness ? Loudness.From(loudness) : null);
+        json["loudness"] is JsonObject loudness ? Loudness.From(loudness) : null,
+        json.DoubleOrNull("input_pitch_hz") ?? 0,
+        json.DoubleOrNull("output_pitch_hz") ?? 0);
 }
 
 /// Lenient accessors: a missing, null or mistyped field gives the default.

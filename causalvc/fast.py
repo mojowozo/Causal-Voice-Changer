@@ -44,7 +44,20 @@ from causalvc.index import lookup
 from causalvc.infer import load_encoder
 from causalvc.voice import encoder_path
 from causalvc.pitch_causal import load_pitch
-from causalvc.stream import DELAY, F0_RANGE, REF_TONE, _ref_tone, map_f0, normalize_tone, smooth_f0
+from causalvc.stream import (
+    DELAY,
+    F0_RANGE,
+    PITCH_CURVE_LUT_SIZE,
+    PITCH_CURVE_UNVOICED,
+    REF_TONE,
+    _ref_tone,
+    apply_pitch_curve,
+    build_pitch_curve_lut,
+    map_f0,
+    normalize_tone,
+    smooth_f0,
+    update_pitch_meter,
+)
 
 TAIL = 4800  # 48 kHz samples of input kept between blocks (100 ms): covers every front end's history
 
@@ -111,6 +124,10 @@ class FastStreamingVC:
         # Kept in place (a recorded graph reads them where they are): the speaker and the pitch settings.
         self.spk = torch.zeros(1, dtype=torch.long, device=device)
         self.pmap = torch.tensor([1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0], device=device)
+        self.pitch_lut = torch.zeros(PITCH_CURVE_LUT_SIZE, device=device)
+        self.curve_pivot = torch.tensor(120.0, device=device)
+        self.curve_enabled = torch.zeros((), device=device)
+        self.meter_f0 = torch.zeros(2, device=device)
         # The voice's index (causalvc.index), if it has one, and how strongly it is blended in (0-1).
         self.index = self.index_unit = None
         self.index_rate, self.rate = torch.zeros((), device=device), 0.0
@@ -155,6 +172,25 @@ class FastStreamingVC:
         )
         self.pmap.copy_(vals)
 
+    def set_pitch_curve(
+        self,
+        mode: str = "off",
+        strength: float = 0.35,
+        pivot_hz: float = 120.0,
+        points=None,
+    ) -> None:
+        """Update the contour-split pitch curve LUT and baseline pivot in place (CUDA-graph safe)."""
+        lut = build_pitch_curve_lut(mode, strength, points)
+        self.pitch_lut.copy_(torch.tensor(lut, device=self.device, dtype=self.pitch_lut.dtype))
+        self.curve_pivot.fill_(max(F0_RANGE[0], min(F0_RANGE[1], float(pivot_hz))))
+        active = 1.0 if (mode in ("m2f", "f2m") and float(strength) > 0.0) or mode == "custom" else 0.0
+        self.curve_enabled.fill_(active)
+
+    def latest_pitch_hz(self) -> tuple[float, float]:
+        """Most recent block's mean voiced (input_hz, output_hz); 0.0 when unvoiced."""
+        vals = self.meter_f0.detach().cpu().tolist()
+        return float(vals[0]), float(vals[1])
+
     def set_index(self, frames: torch.Tensor | None) -> None:
         """The voice's index frames [N, C] (None: no index). Set before ``prepare``: a recorded graph
         either looks up in the index or does not."""
@@ -175,6 +211,7 @@ class FastStreamingVC:
         if self.graph is not None:  # back to the recorded starting state, in place
             for buf, start in zip(self.static, self.snapshot):
                 buf.copy_(start)
+            self.meter_f0.zero_()
             self.frames = self.snapshot_frames
             return
         d = self.device
@@ -184,7 +221,9 @@ class FastStreamingVC:
         self.phase = torch.zeros(1, dtype=torch.float64, device=d)
         self.prev_f0 = torch.zeros(1, device=d)
         self.smooth_state = torch.zeros(1, device=d)
+        self.curve_state = torch.full((1,), PITCH_CURVE_UNVOICED, device=d)
         self.tone_state = torch.tensor(REF_TONE, device=d)
+        self.meter_f0.zero_()
         self.pending_f0 = torch.zeros(1, device=d)
         self.pending_v = torch.zeros(1, device=d)
         self.pending_h = None  # features of the newest frame, waiting for its excitation (glide="next")
@@ -343,13 +382,22 @@ class FastStreamingVC:
                     for k, (c1, c2, s1, s2) in enumerate(zip(r.c1, r.c2, r.s1, r.s2)):
                         t = self._cconv(c1, s1(y), ("g.r", i, j, k, 1))
                         y = y + self._cconv(c2, s2(t), ("g.r", i, j, k, 2))
+                elif r.soft is not None:
+                    for k, (c1, c2) in enumerate(zip(r.c1, r.c2)):
+                        t = self._cconv(c1, r.soft(y), ("g.r", i, j, k, 1))
+                        y = y + self._cconv(c2, r.soft(t), ("g.r", i, j, k, 2))
                 else:
                     for k, (c1, c2) in enumerate(zip(r.c1, r.c2)):
                         t = self._cconv(c1, F.leaky_relu(y, 0.1), ("g.r", i, j, k, 1))
                         y = y + self._cconv(c2, F.leaky_relu(t, 0.1), ("g.r", i, j, k, 2))
                 out = out + y
             x = out / len(res)
-        xp = d.post_act(x) if d.post_act is not None else F.leaky_relu(x, 0.1)
+        if d.post_act is None:
+            xp = F.leaky_relu(x, 0.1)
+        elif isinstance(d.post_act, AntiAliasAct):
+            xp = self._aa_act(d.post_act, x, "g.post_act")
+        else:
+            xp = d.post_act(x)
         return torch.tanh(self._cconv(d.post, xp, "g.post"))[0, 0]
 
     # ---- one block -------------------------------------------------------
@@ -361,16 +409,16 @@ class FastStreamingVC:
         late = [] if self.pending_h is None else [self.pending_h]
         aper = [self.prev_ap, self.pending_ap, self.breath_white] if self.dec.source.aper else []
         return [
-            self.tail, self.phase, self.prev_f0, self.smooth_state, self.tone_state,
+            self.tail, self.phase, self.prev_f0, self.smooth_state, self.curve_state, self.tone_state,
             self.pending_f0, self.pending_v, *late, *aper, *self.steps, *(self.st[k] for k in self.keys),
         ]
 
     def _put(self, slots: list[torch.Tensor]) -> None:
         (
-            self.tail, self.phase, self.prev_f0, self.smooth_state,
+            self.tail, self.phase, self.prev_f0, self.smooth_state, self.curve_state,
             self.tone_state, self.pending_f0, self.pending_v,
-        ) = slots[:7]
-        i = 7
+        ) = slots[:8]
+        i = 8
         if self.pending_h is not None:
             self.pending_h, i = slots[i], i + 1
         if self.dec.source.aper:
@@ -467,6 +515,7 @@ class FastStreamingVC:
             self.tail.copy_(other.tail)
         self.phase.copy_(other.phase)
         self.smooth_state.copy_(other.smooth_state)
+        self.curve_state.copy_(other.curve_state)
         self.tone_state.copy_(other.tone_state)
         self.pending_v.copy_(other.pending_v)
         if self.dec.source.aper and other.dec.source.aper and self.pending_ap.shape == other.pending_ap.shape:
@@ -557,11 +606,15 @@ class FastStreamingVC:
             raw_f0 = torch.where(valid, raw_f0, torch.zeros_like(raw_f0))
             v = torch.where(valid, v, torch.zeros_like(v))
         f0_s, self.smooth_state = smooth_f0(raw_f0, self.smooth_state)
-        f0 = (
-            map_f0_tensor(f0_s, self.pmap)
-            if self.graphs
-            else map_f0(f0_s, self.ratio, self.offset, self.ceiling, self.keep, self.floor, self.floor_keep)
+        f0_c, self.curve_state = apply_pitch_curve(
+            f0_s, self.pitch_lut, self.curve_pivot, self.curve_enabled, self.curve_state
         )
+        f0 = (
+            map_f0_tensor(f0_c, self.pmap)
+            if self.graphs
+            else map_f0(f0_c, self.ratio, self.offset, self.ceiling, self.keep, self.floor, self.floor_keep)
+        )
+        update_pitch_meter(self.meter_f0, f0_s, f0)
         loud = pitch_sync_loudness(
             buf[None, buf.shape[0] - (D + m) * FRAME - PS_LOOKBACK : buf.shape[0] - D * FRAME],
             raw_f0[None],

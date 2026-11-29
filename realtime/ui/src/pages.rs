@@ -10,6 +10,7 @@ use crate::app::{
 };
 use crate::engine::State;
 use crate::fl;
+use crate::pitch_curve::{self, PitchCurveView};
 
 const SLIDER_WIDTH: f32 = 240.0;
 const VALUE_WIDTH: f32 = 72.0;
@@ -153,6 +154,8 @@ fn num_description(num: Num) -> Option<String> {
         Num::PitchFloorKeep => fl!("pitch-floor-keep-detail"),
         Num::PitchCeiling => fl!("pitch-ceiling-detail"),
         Num::PitchCeilingKeep => fl!("pitch-ceiling-keep-detail"),
+        Num::PitchBaseline => fl!("pitch-baseline-detail"),
+        Num::PitchCurveStrength => fl!("pitch-curve-strength-detail"),
         Num::IndexRate => fl!("index-rate-detail"),
         Num::InputGain => fl!("input-gain-detail"),
         Num::OutputGain => fl!("output-gain-detail"),
@@ -285,11 +288,18 @@ fn model_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     page_column(sections)
 }
 
-/// The pitch, and behind a disclosure row the pitch offset, floor and ceiling, which few voices need.
+/// The pitch, per-voice 13 kHz LPF, Index, and unified Pitch Shaping (curve + floor + ceiling) card.
 fn voice_section<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
-    let offset = state.settings.pitch_offset_hz;
-    let floor = state.settings.pitch_floor_hz;
-    let ceiling = state.settings.pitch_ceiling_hz;
+    let settings_ = &state.settings;
+    let floor = settings_.pitch_floor_hz;
+    let ceiling = settings_.pitch_ceiling_hz;
+    let mode = settings_.pitch_curve_mode.as_str();
+    let curve_label = match mode {
+        "m2f" => fl!("pitch-curve-m2f"),
+        "f2m" => fl!("pitch-curve-f2m"),
+        "custom" => fl!("pitch-curve-custom"),
+        _ => fl!("pitch-curve-off"),
+    };
     let open = app.pitch_advanced_open;
     let toggle = widget::button::icon(widget::icon::from_name(if open {
         "go-up-symbolic"
@@ -301,19 +311,171 @@ fn voice_section<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     let advanced = settings::item::builder(fl!("pitch-advanced"))
         .description(fl!(
             "pitch-advanced-detail",
-            offset = hertz(offset),
+            curve = curve_label,
             floor = ceiling_text(floor),
             ceiling = ceiling_text(ceiling)
         ))
         .control(toggle);
+    let lpf_toggle = settings::item::builder(fl!("output-lpf"))
+        .description(fl!("output-lpf-detail"))
+        .toggler(settings_.output_lpf, |value| {
+            Message::Toggle(Toggle::OutputLpf, value)
+        });
     let mut section = settings::section()
         .title(fl!("section-voice"))
         .add(slider_item(app, fl!("pitch"), Num::Pitch, state, signed(1)))
+        .add(lpf_toggle)
         .add(index_item(app, state))
         .add(advanced);
+
     if open {
+        let mode_btn = |id: &'static str, label: String| -> Element<'a, Message> {
+            let btn = if mode == id {
+                widget::button::suggested(label)
+            } else {
+                widget::button::standard(label)
+            };
+            btn.on_press(Message::PitchCurveMode(id)).into()
+        };
+        let mode_row = widget::row::with_capacity(4)
+            .spacing(6)
+            .push(mode_btn("off", fl!("pitch-curve-off")))
+            .push(mode_btn("m2f", fl!("pitch-curve-m2f")))
+            .push(mode_btn("f2m", fl!("pitch-curve-f2m")))
+            .push(mode_btn("custom", fl!("pitch-curve-custom")));
+
+        let curve_canvas = pitch_curve::view(PitchCurveView {
+            mode: settings_.pitch_curve_mode.clone(),
+            strength: settings_.pitch_curve_strength,
+            baseline_hz: settings_.pitch_baseline_hz,
+            pitch_st: settings_.pitch,
+            offset_hz: settings_.pitch_offset_hz,
+            floor_hz: settings_.pitch_floor_hz,
+            floor_keep: settings_.pitch_floor_keep,
+            ceiling_hz: settings_.pitch_ceiling_hz,
+            ceiling_keep: settings_.pitch_ceiling_keep,
+            points: settings_.pitch_curve_points.clone(),
+            live_in_hz: app.meters.input_pitch_hz,
+            live_out_hz: app.meters.output_pitch_hz,
+        });
+
+        let mut shaping_col = widget::column::with_capacity(6)
+            .spacing(10)
+            .push(
+                widget::row::with_capacity(2)
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .push(widget::text::body(fl!("pitch-curve-mode")).width(Length::Fill))
+                    .push(mode_row),
+            )
+            .push(curve_canvas);
+
+        if matches!(mode, "m2f" | "f2m") {
+            let strength = settings_.pitch_curve_strength;
+            let preset_btn = |val: f32, label: String| -> Element<'a, Message> {
+                let active = (strength - val).abs() < 0.04;
+                let btn = if active {
+                    widget::button::suggested(label)
+                } else {
+                    widget::button::standard(label)
+                };
+                btn.on_press(Message::PitchCurvePreset(val)).into()
+            };
+            let presets = widget::row::with_capacity(3)
+                .spacing(6)
+                .push(preset_btn(0.35, fl!("pitch-curve-mild")))
+                .push(preset_btn(0.65, fl!("pitch-curve-medium")))
+                .push(preset_btn(1.00, fl!("pitch-curve-strong")));
+            shaping_col = shaping_col.push(presets);
+        } else if mode == "custom" {
+            let mut custom_col = widget::column::with_capacity(3).spacing(8);
+            custom_col = custom_col.push(
+                widget::row::with_capacity(2)
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .push(widget::text::caption(fl!("pitch-curve-custom-hint")).width(Length::Fill))
+                    .push(widget::button::standard(fl!("pitch-curve-reset")).on_press(Message::PitchCurveReset)),
+            );
+            if !app.pitch_curve_names.is_empty() {
+                let delete_btn = widget::button::icon(widget::icon::from_name("user-trash-symbolic"))
+                    .tooltip(fl!("pitch-curve-delete"))
+                    .on_press_maybe(app.selected_curve_preset.map(|_| Message::DeletePitchCurvePreset));
+                custom_col = custom_col.push(
+                    widget::row::with_capacity(3)
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .push(widget::text::body(fl!("pitch-curve-presets")))
+                        .push(
+                            widget::dropdown(
+                                &app.pitch_curve_names,
+                                app.selected_curve_preset,
+                                Message::SelectPitchCurvePreset,
+                            )
+                            .width(Length::Fill),
+                        )
+                        .push(delete_btn),
+                );
+            }
+            let can_save = !app.pitch_curve_name_input.trim().is_empty();
+            let save_btn = widget::button::suggested(fl!("pitch-curve-save"))
+                .on_press_maybe(can_save.then_some(Message::SavePitchCurvePreset));
+            custom_col = custom_col.push(
+                widget::row::with_capacity(2)
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(
+                        widget::text_input(
+                            fl!("pitch-curve-name-placeholder"),
+                            &app.pitch_curve_name_input,
+                        )
+                        .on_input(Message::PitchCurveNameInput)
+                        .on_submit(|_| Message::SavePitchCurvePreset)
+                        .width(Length::Fill),
+                    )
+                    .push(save_btn),
+            );
+            shaping_col = shaping_col.push(custom_col);
+        }
+
+        let learn_label = if let Some((started, _)) = &app.baseline_learn {
+            let rem = (5.0 - started.elapsed().as_secs_f32()).ceil().max(1.0) as u32;
+            fl!("pitch-baseline-learning", seconds = rem)
+        } else {
+            fl!("pitch-baseline-learn")
+        };
+        let learn_btn = if app.baseline_learn.is_some() {
+            widget::button::suggested(learn_label).on_press(Message::LearnBaseline)
+        } else {
+            widget::button::standard(learn_label)
+                .tooltip(fl!("pitch-baseline-start-hint"))
+                .on_press_maybe(state.running.then_some(Message::LearnBaseline))
+        };
+
+        section = section.add(shaping_col);
+        if matches!(mode, "m2f" | "f2m") {
+            section = section.add(slider_item(
+                app,
+                fl!("pitch-curve-strength"),
+                Num::PitchCurveStrength,
+                state,
+                |value| format!("{:.0}%", value * 100.0),
+            ));
+        }
+        if mode != "off" {
+            section = section
+                .add(slider_item(
+                    app,
+                    fl!("pitch-baseline"),
+                    Num::PitchBaseline,
+                    state,
+                    |value| format!("{value:.0} Hz"),
+                ))
+                .add(
+                    settings::item::builder(fl!("pitch-baseline-detail"))
+                        .control(learn_btn),
+                );
+        }
         section = section
-            .add(slider_item(app, fl!("pitch-offset"), Num::PitchOffset, state, hertz))
             .add(slider_item(app, fl!("pitch-floor"), Num::PitchFloor, state, ceiling_text))
             .add(slider_item(
                 app,
@@ -329,7 +491,8 @@ fn voice_section<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
                 Num::PitchCeilingKeep,
                 state,
                 |value| format!("{:.0}%", value * 100.0),
-            ));
+            ))
+            .add(slider_item(app, fl!("pitch-offset"), Num::PitchOffset, state, hertz));
     }
     section.into()
 }

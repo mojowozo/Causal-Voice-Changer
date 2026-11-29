@@ -32,6 +32,9 @@ pub struct State {
     /// Each voice once, with its checkpoints (models).
     #[serde(default)]
     pub voices: Vec<Voice>,
+    /// Saved custom pitch curve presets: name -> [[in_st, out_st], ...].
+    #[serde(default)]
+    pub pitch_curves: std::collections::BTreeMap<String, Vec<[f32; 2]>>,
     pub devices: Devices,
     pub gpus: Vec<Gpu>,
     pub samplerate: Option<u32>,
@@ -72,6 +75,9 @@ pub struct Settings {
     pub recording_folder: String,
     pub recording_mode: String,
     pub file_input_volume: f32,
+    /// Speaker's natural speaking pitch baseline (Hz) used as the pivot for pitch curves.
+    #[serde(default = "default_pitch_baseline")]
+    pub pitch_baseline_hz: f32,
     pub input_gain_db: f32,
     pub output_gain_db: f32,
     pub monitor_gain_db: f32,
@@ -90,9 +96,43 @@ pub struct Settings {
     pub pitch_ceiling_hz: f32,
     #[serde(default = "default_ceiling_keep")]
     pub pitch_ceiling_keep: f32,
+    /// Contour-split pitch expressiveness curve: "off", "m2f", "f2m", or "custom".
+    #[serde(default = "default_curve_mode")]
+    pub pitch_curve_mode: String,
+    /// Preset strength for m2f/f2m (0..1; 0.35 = mild, 0.65 = medium, 1.0 = strong).
+    #[serde(default = "default_curve_strength")]
+    pub pitch_curve_strength: f32,
+    /// Custom monotone control points [[in_st, out_st], ...] relative to pitch_baseline_hz.
+    #[serde(default = "default_curve_points")]
+    pub pitch_curve_points: Vec<[f32; 2]>,
+    /// 13 kHz stopband Chebyshev-II output low-pass (tames v4 high-end mirroring).
+    #[serde(default = "default_true")]
+    pub output_lpf: bool,
     /// How much of what is said is drawn from the voice's own audio (its index), 0-1; 0 is off.
     #[serde(default)]
     pub index_rate: f32,
+}
+
+fn default_pitch_baseline() -> f32 {
+    120.0
+}
+
+fn default_curve_mode() -> String {
+    "off".to_string()
+}
+
+fn default_curve_strength() -> f32 {
+    0.35
+}
+
+pub fn default_curve_points() -> Vec<[f32; 2]> {
+    vec![
+        [-12.0, -12.0],
+        [-6.0, -6.0],
+        [0.0, 0.0],
+        [6.0, 6.0],
+        [12.0, 12.0],
+    ]
 }
 
 fn default_ceiling_keep() -> f32 {
@@ -184,6 +224,10 @@ pub struct Meters {
     pub input: f32,
     pub output: f32,
     pub monitor: f32,
+    #[serde(default)]
+    pub input_pitch_hz: f32,
+    #[serde(default)]
+    pub output_pitch_hz: f32,
     pub infer_ms: Option<u32>,
     /// Audio waiting between the mic and the output right now.
     #[serde(default)]

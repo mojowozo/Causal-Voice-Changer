@@ -50,6 +50,10 @@ class CausalVC:
         pitch_floor_keep=1.0,
         cuda_graphs=False,
         index_rate=0.0,
+        pitch_curve_mode="off",
+        pitch_curve_strength=0.35,
+        pitch_curve_pivot_hz=120.0,
+        pitch_curve_points=None,
     ):
         if REPOSITORY not in sys.path:  # the causalvc package, when it is not installed in this environment
             sys.path.insert(0, REPOSITORY)
@@ -77,7 +81,9 @@ class CausalVC:
         if self.has_index:
             self.vc.set_index(torch.load(spec["index"], map_location="cpu")["frames"])
         self.key = float(key)
+        self.is_antialiased = bool(getattr(getattr(self.vc, "dec", None), "antialias", False))
         self.change_pitch_map(pitch_offset, pitch_ceiling, pitch_ceiling_keep, pitch_floor, pitch_floor_keep)
+        self.change_pitch_curve(pitch_curve_mode, pitch_curve_strength, pitch_curve_pivot_hz, pitch_curve_points)
         self.change_index_rate(index_rate)
 
     def change_key(self, key):
@@ -90,6 +96,26 @@ class CausalVC:
         self.pitch_offset, self.pitch_ceiling, self.pitch_ceiling_keep = float(offset), float(ceiling), float(keep)
         self.pitch_floor, self.pitch_floor_keep = float(floor), float(floor_keep)
         self._set_voice()
+
+    def change_pitch_curve(self, mode="off", strength=0.35, pivot_hz=120.0, points=None):
+        """Update the contour-split pitch curve in place; CUDA-graph safe."""
+        self.pitch_curve_mode = str(mode)
+        self.pitch_curve_strength = float(strength)
+        self.pitch_curve_pivot_hz = float(pivot_hz)
+        self.pitch_curve_points = points
+        if hasattr(self.vc, "set_pitch_curve"):
+            self.vc.set_pitch_curve(
+                self.pitch_curve_mode,
+                self.pitch_curve_strength,
+                self.pitch_curve_pivot_hz,
+                self.pitch_curve_points,
+            )
+
+    def latest_pitch_hz(self):
+        """Most recent block's mean voiced (input_hz, output_hz); 0.0 when unvoiced."""
+        if hasattr(self.vc, "latest_pitch_hz"):
+            return self.vc.latest_pitch_hz()
+        return 0.0, 0.0
 
     def change_index_rate(self, rate):
         """How much of what is said is drawn from the voice's own audio (0-1); the stream carries on.

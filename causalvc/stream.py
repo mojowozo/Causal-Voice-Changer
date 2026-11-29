@@ -37,6 +37,191 @@ F0_RANGE = (32.0, 1400.0)  # Hz: sub-50 Hz vocal fry up to high soprano/whistle
 REF_TONE = (-14.5, -6.5)  # dB (brightness, openness) of clean studio modal speech
 _REF_TONE_BUF: dict[str, torch.Tensor] = {}
 
+PITCH_CURVE_MODES = ("off", "m2f", "f2m", "custom")
+PITCH_CURVE_LUT_SIZE = 256
+PITCH_CURVE_RANGE_ST = 18.0
+PITCH_CURVE_LP_HZ = 11.0
+PITCH_CURVE_UNVOICED = -999.0
+DEFAULT_PITCH_CURVE_POINTS = ((-12.0, -12.0), (-6.0, -6.0), (0.0, 0.0), (6.0, 6.0), (12.0, 12.0))
+
+
+def _pchip_eval(xs: list[float], ys: list[float], query: list[float]) -> list[float]:
+    """Fritsch-Carlson monotone cubic Hermite interpolation; constant-slope-1 extrapolation outside [xs[0], xs[-1]]."""
+    n = len(xs)
+    if n == 0:
+        return list(query)
+    if n == 1:
+        offset = ys[0] - xs[0]
+        return [q + offset for q in query]
+    h = [xs[i + 1] - xs[i] for i in range(n - 1)]
+    d = [(ys[i + 1] - ys[i]) / h[i] for i in range(n - 1)]
+    m = [0.0] * n
+    if n == 2:
+        m[0] = m[1] = d[0]
+    else:
+        for i in range(1, n - 1):
+            if d[i - 1] * d[i] > 0.0:
+                w1 = 2.0 * h[i] + h[i - 1]
+                w2 = h[i] + 2.0 * h[i - 1]
+                m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
+            else:
+                m[i] = 0.0
+        # Endpoints (standard PCHIP three-point shape-preserving formula)
+        m0 = ((2.0 * h[0] + h[1]) * d[0] - h[0] * d[1]) / (h[0] + h[1])
+        if m0 * d[0] <= 0.0:
+            m0 = 0.0
+        elif d[0] * d[1] <= 0.0 and abs(m0) > abs(3.0 * d[0]):
+            m0 = 3.0 * d[0]
+        m[0] = m0
+
+        mn = ((2.0 * h[-1] + h[-2]) * d[-1] - h[-1] * d[-2]) / (h[-1] + h[-2])
+        if mn * d[-1] <= 0.0:
+            mn = 0.0
+        elif d[-1] * d[-2] <= 0.0 and abs(mn) > abs(3.0 * d[-1]):
+            mn = 3.0 * d[-1]
+        m[-1] = mn
+
+    out = []
+    seg = 0
+    for q in query:
+        if q <= xs[0]:
+            out.append(ys[0] + (q - xs[0]))
+            continue
+        if q >= xs[-1]:
+            out.append(ys[-1] + (q - xs[-1]))
+            continue
+        while seg < n - 2 and q > xs[seg + 1]:
+            seg += 1
+        t = (q - xs[seg]) / h[seg]
+        t2 = t * t
+        t3 = t2 * t
+        h00 = 2.0 * t3 - 3.0 * t2 + 1.0
+        h10 = t3 - 2.0 * t2 + t
+        h01 = -2.0 * t3 + 3.0 * t2
+        h11 = t3 - t2
+        out.append(h00 * ys[seg] + h10 * h[seg] * m[seg] + h01 * ys[seg + 1] + h11 * h[seg] * m[seg + 1])
+    return out
+
+
+def sanitize_pitch_curve_points(points) -> list[list[float]]:
+    """Sort, clamp, deduplicate, and enforce monotone y on custom pitch-curve control points."""
+    if not points:
+        return [[x, y] for x, y in DEFAULT_PITCH_CURVE_POINTS]
+    cleaned: list[tuple[float, float]] = []
+    for pt in points:
+        if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+            continue
+        x, y = float(pt[0]), float(pt[1])
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
+        x = max(-PITCH_CURVE_RANGE_ST, min(PITCH_CURVE_RANGE_ST, x))
+        y = max(-24.0, min(24.0, y))
+        cleaned.append((x, y))
+    if len(cleaned) < 2:
+        return [[x, y] for x, y in DEFAULT_PITCH_CURVE_POINTS]
+    cleaned.sort(key=lambda item: item[0])
+    deduped: list[list[float]] = []
+    for x, y in cleaned:
+        if deduped and abs(x - deduped[-1][0]) < 0.25:
+            deduped[-1][1] = y
+        else:
+            deduped.append([x, y])
+    if len(deduped) < 2:
+        return [[x, y] for x, y in DEFAULT_PITCH_CURVE_POINTS]
+    # Enforce non-decreasing y so PCHIP stays strictly monotone.
+    for i in range(1, len(deduped)):
+        if deduped[i][1] < deduped[i - 1][1]:
+            deduped[i][1] = deduped[i - 1][1]
+    return deduped
+
+
+def build_pitch_curve_lut(
+    mode: str = "off",
+    strength: float = 0.35,
+    points=None,
+) -> list[float]:
+    """Bake pitch curve delta Δ(x) = y(x) - x (in semitones) over [-18, +18] st into a 256-entry LUT."""
+    n = PITCH_CURVE_LUT_SIZE
+    r = PITCH_CURVE_RANGE_ST
+    if mode not in PITCH_CURVE_MODES or mode == "off":
+        return [0.0] * n
+    s = max(0.0, min(1.0, float(strength)))
+    xs = [-r + (2.0 * r * i) / (n - 1) for i in range(n)]
+    if mode == "m2f":
+        if s <= 0.0:
+            return [0.0] * n
+        s_up = 1.0 + 0.65 * s
+        s_dn = 1.0 + 0.30 * s
+        r_up, r_dn = 10.0, 7.0
+        return [
+            ((s_up - 1.0) * r_up * math.tanh(x / r_up)) if x >= 0.0 else ((s_dn - 1.0) * r_dn * math.tanh(x / r_dn))
+            for x in xs
+        ]
+    if mode == "f2m":
+        if s <= 0.0:
+            return [0.0] * n
+        s_up = 1.0 - 0.45 * s
+        s_dn = 1.0 - 0.35 * s
+        r_up, r_dn = 10.0, 7.0
+        return [
+            ((s_up - 1.0) * r_up * math.tanh(x / r_up)) if x >= 0.0 else ((s_dn - 1.0) * r_dn * math.tanh(x / r_dn))
+            for x in xs
+        ]
+    # Custom curve via monotone cubic Hermite interpolation; store delta Δ(x) = y(x) - x.
+    pts = sanitize_pitch_curve_points(points)
+    px = [p[0] for p in pts]
+    py = [p[1] for p in pts]
+    ys = _pchip_eval(px, py, xs)
+    return [y - x for x, y in zip(xs, ys)]
+
+
+def apply_pitch_curve(
+    f0: torch.Tensor,
+    lut: torch.Tensor,
+    pivot: torch.Tensor,
+    enabled: torch.Tensor,
+    state: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Causal contour-split pitch curve: y = x + Δ(lp(x)) in input semitones around ``pivot`` (Hz).
+
+    Shared across StreamingVC, FastStreamingVC eager, and FastStreamingVC CUDA-graph paths.
+    Zero dynamic branching, NaN-safe on unvoiced (f0 == 0) frames, CUDA-graph safe.
+    """
+    cur = torch.full((1,), PITCH_CURVE_UNVOICED, device=f0.device, dtype=f0.dtype) if state is None else state.clone()
+    alpha = 1.0 - math.exp(-2.0 * math.pi * PITCH_CURVE_LP_HZ / 100.0)
+    scale = (PITCH_CURVE_LUT_SIZE - 1) / (2.0 * PITCH_CURVE_RANGE_ST)
+    max_idx = float(PITCH_CURVE_LUT_SIZE - 1)
+    safe_piv = pivot.clamp_min(F0_RANGE[0])
+    sentinel = torch.full_like(cur, PITCH_CURVE_UNVOICED)
+    out = []
+    for i in range(f0.shape[0]):
+        fi = f0[i : i + 1]
+        voiced = fi > 0
+        x = 12.0 * torch.log2(fi.clamp_min(1.0) / safe_piv)
+        prev_voiced = cur > -900.0
+        x_slow = torch.where(prev_voiced, cur + alpha * (x - cur), x)
+        cur = torch.where(voiced, x_slow, sentinel)
+        u = ((x_slow + PITCH_CURVE_RANGE_ST) * scale).clamp(0.0, max_idx)
+        i0 = u.floor().long()
+        i1 = (i0 + 1).clamp_max(PITCH_CURVE_LUT_SIZE - 1)
+        frac = u - i0.to(u.dtype)
+        delta = lut[i0] + frac * (lut[i1] - lut[i0])
+        y = x + delta
+        f0_curved = (safe_piv * torch.pow(2.0, y / 12.0)).clamp(*F0_RANGE)
+        out.append(torch.where((enabled > 0) & voiced, f0_curved, fi)[0])
+    return (torch.stack(out) if out else f0), cur
+
+
+def update_pitch_meter(meter: torch.Tensor, f0_in: torch.Tensor, f0_out: torch.Tensor) -> None:
+    """Record mean voiced input & output Hz for this block in-place (CUDA-graph safe)."""
+    v = f0_in > 0
+    cnt = v.to(f0_in.dtype).sum()
+    zero = meter.new_zeros(())
+    in_hz = torch.where(cnt > 0, (f0_in * v).sum() / cnt.clamp_min(1.0), zero)
+    out_hz = torch.where(cnt > 0, (f0_out * v).sum() / cnt.clamp_min(1.0), zero)
+    meter[0] = in_hz
+    meter[1] = out_hz
+
 
 def _ref_tone(device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     key = f"{device}:{dtype}"
@@ -136,8 +321,31 @@ class StreamingVC:
         self.n = int(window * SR)
         assert self.n >= max(self.base_delay * FRAME + PS_LOOKBACK, self.base_delay * FRAME + AP_LOOKBACK, (self.base_delay + 1) * FRAME) + FRAME
         self.ratio, self.offset, self.ceiling, self.keep, self.floor, self.floor_keep, self.spk = 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, None
+        self.pitch_lut = torch.zeros(PITCH_CURVE_LUT_SIZE, device=device)
+        self.curve_pivot = torch.tensor(120.0, device=device)
+        self.curve_enabled = torch.zeros((), device=device)
+        self.meter_f0 = torch.zeros(2, device=device)
         self.index, self.rate = None, 0.0  # the voice's index (causalvc.index) and its strength
         self.reset()
+
+    def set_pitch_curve(
+        self,
+        mode: str = "off",
+        strength: float = 0.35,
+        pivot_hz: float = 120.0,
+        points=None,
+    ) -> None:
+        """Update the contour-split pitch curve LUT and baseline pivot in place."""
+        lut = build_pitch_curve_lut(mode, strength, points)
+        self.pitch_lut.copy_(torch.tensor(lut, device=self.device, dtype=self.pitch_lut.dtype))
+        self.curve_pivot.fill_(max(F0_RANGE[0], min(F0_RANGE[1], float(pivot_hz))))
+        active = 1.0 if (mode in ("m2f", "f2m") and float(strength) > 0.0) or mode == "custom" else 0.0
+        self.curve_enabled.fill_(active)
+
+    def latest_pitch_hz(self) -> tuple[float, float]:
+        """Most recent block's mean voiced (input_hz, output_hz); 0.0 when unvoiced."""
+        vals = self.meter_f0.detach().cpu().tolist()
+        return float(vals[0]), float(vals[1])
 
     def set_index(self, frames: torch.Tensor | None) -> None:
         """The voice's index frames [N, C] (None: no index)."""
@@ -176,7 +384,9 @@ class StreamingVC:
         self.phase = torch.zeros(1, dtype=torch.float64, device=d)
         self.prev_f0 = torch.zeros(1, device=d)
         self.smooth_state = torch.zeros(1, device=d)
+        self.curve_state = torch.full((1,), PITCH_CURVE_UNVOICED, device=d)
         self.tone_state = torch.tensor(REF_TONE, device=d)
+        self.meter_f0.zero_()
         self.pending_f0 = torch.zeros(1, device=d)  # newest pitch frame, whose excitation waits for the next one
         self.pending_v = torch.zeros(1, device=d)
         if self.dec.source.aper:
@@ -260,7 +470,11 @@ class StreamingVC:
         raw_f0 = raw_f0_all[0, frames + self.pitch.lookahead]
         v = raw_v[0, frames + self.pitch.lookahead]
         f0_s, self.smooth_state = smooth_f0(raw_f0, self.smooth_state)
-        f0 = map_f0(f0_s, self.ratio, self.offset, self.ceiling, self.keep, self.floor, self.floor_keep)
+        f0_c, self.curve_state = apply_pitch_curve(
+            f0_s, self.pitch_lut, self.curve_pivot, self.curve_enabled, self.curve_state
+        )
+        f0 = map_f0(f0_c, self.ratio, self.offset, self.ceiling, self.keep, self.floor, self.floor_keep)
+        update_pitch_meter(self.meter_f0, f0_s, f0)
         start_s = int(frames[0].item()) * FRAME - PS_LOOKBACK
         assert start_s >= 0, "StreamingVC window is too short for pitch_sync_loudness lookback"
         end_s = int(frames[-1].item() + 1) * FRAME

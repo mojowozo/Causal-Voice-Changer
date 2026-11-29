@@ -5,7 +5,7 @@ using CausalVC.Realtime.Engine;
 
 namespace CausalVC.Realtime.Ui;
 
-public enum Num { InputGain, OutputGain, MonitorGain, NoiseGate, Pitch, PitchOffset, PitchFloor, PitchFloorKeep, PitchCeiling, PitchCeilingKeep, IndexRate, BlockTime, FileVolume }
+public enum Num { InputGain, OutputGain, MonitorGain, NoiseGate, Pitch, PitchOffset, PitchFloor, PitchFloorKeep, PitchCeiling, PitchCeilingKeep, PitchBaseline, PitchCurveStrength, IndexRate, BlockTime, FileVolume }
 
 public static class NumInfo
 {
@@ -23,6 +23,8 @@ public static class NumInfo
         Num.PitchFloorKeep => "pitch_floor_keep",
         Num.PitchCeiling => "pitch_ceiling_hz",
         Num.PitchCeilingKeep => "pitch_ceiling_keep",
+        Num.PitchBaseline => "pitch_baseline_hz",
+        Num.PitchCurveStrength => "pitch_curve_strength",
         Num.IndexRate => "index_rate",
         Num.BlockTime => "block_time",
         _ => "file_input_volume",
@@ -42,6 +44,8 @@ public static class NumInfo
         Num.PitchFloorKeep => (0, 1, 0.01),
         Num.PitchCeiling => (0, 1000, 5),
         Num.PitchCeilingKeep => (0, 1, 0.01),
+        Num.PitchBaseline => (50, 500, 1),
+        Num.PitchCurveStrength => (0, 1, 0.05),
         Num.IndexRate => (0, 1, 0.05),
         // Whole 10 ms frames; delay is the model's 50 ms plus one block.
         Num.BlockTime => (0.01, 0.2, 0.01),
@@ -63,6 +67,8 @@ public static class NumInfo
         Num.PitchFloorKeep => settings.PitchFloorKeep,
         Num.PitchCeiling => settings.PitchCeilingHz,
         Num.PitchCeilingKeep => settings.PitchCeilingKeep,
+        Num.PitchBaseline => settings.PitchBaselineHz,
+        Num.PitchCurveStrength => settings.PitchCurveStrength,
         Num.IndexRate => settings.IndexRate,
         Num.BlockTime => settings.BlockTime,
         _ => settings.FileInputVolume,
@@ -82,6 +88,8 @@ public static class NumInfo
             case Num.PitchFloorKeep: settings.PitchFloorKeep = value; break;
             case Num.PitchCeiling: settings.PitchCeilingHz = value; break;
             case Num.PitchCeilingKeep: settings.PitchCeilingKeep = value; break;
+            case Num.PitchBaseline: settings.PitchBaselineHz = value; break;
+            case Num.PitchCurveStrength: settings.PitchCurveStrength = value; break;
             case Num.IndexRate: settings.IndexRate = value; break;
             case Num.BlockTime: settings.BlockTime = value; break;
             default: settings.FileInputVolume = value; break;
@@ -94,10 +102,11 @@ public static class NumInfo
         Num.Pitch => value.ToString("+0.0;-0.0;0.0", Invariant),
         Num.PitchOffset => Hertz(value),
         Num.PitchFloor or Num.PitchCeiling => Ceiling(value),
+        Num.PitchBaseline => $"{value.ToString("0", Invariant)} Hz",
         Num.NoiseGate => value <= -60 ? S.Off : $"{value.ToString("0", Invariant)} dB",
         Num.BlockTime => $"{value.ToString("0.00", Invariant)} s",
         Num.IndexRate when value <= 0 => S.Off,
-        Num.FileVolume or Num.PitchFloorKeep or Num.PitchCeilingKeep or Num.IndexRate => $"{(value * 100).ToString("0", Invariant)}%",
+        Num.FileVolume or Num.PitchFloorKeep or Num.PitchCeilingKeep or Num.PitchCurveStrength or Num.IndexRate => $"{(value * 100).ToString("0", Invariant)}%",
         _ => $"{value.ToString("+0.0;-0.0;0.0", Invariant)} dB",
     };
 
@@ -106,7 +115,7 @@ public static class NumInfo
     public static string Ceiling(double value) => value <= 0 ? S.Off : $"{value.ToString("0", Invariant)} Hz";
 
     /// Shown and typed in percent, stored as 0-1.
-    static bool IsPercent(this Num num) => num is Num.FileVolume or Num.PitchFloorKeep or Num.PitchCeilingKeep or Num.IndexRate;
+    static bool IsPercent(this Num num) => num is Num.FileVolume or Num.PitchFloorKeep or Num.PitchCeilingKeep or Num.PitchCurveStrength or Num.IndexRate;
 
     /// The value as plain text for the edit field (no unit or sign padding).
     public static string EditText(this Num num, double value)
@@ -140,6 +149,8 @@ public static class NumInfo
         Num.PitchFloorKeep => S.PitchFloorKeepDetail,
         Num.PitchCeiling => S.PitchCeilingDetail,
         Num.PitchCeilingKeep => S.PitchCeilingKeepDetail,
+        Num.PitchBaseline => S.PitchBaselineDetail,
+        Num.PitchCurveStrength => S.PitchCurveStrengthDetail,
         Num.IndexRate => S.IndexRateDetail,
         Num.InputGain => S.InputGainDetail,
         Num.OutputGain => S.OutputGainDetail,

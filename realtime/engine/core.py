@@ -35,6 +35,7 @@ from engine.settings import (
     MODEL_SETTING_KEYS,
     PERFORMANCE_DEFAULT_KEYS,
     CLEANUP_DEFAULT_KEYS,
+    PITCH_CURVE_KEYS,
     PITCH_MAP_KEYS,
     PROJECT_ROOT,
     RESETTABLE_MODEL_SETTING_KEYS,
@@ -43,11 +44,14 @@ from engine.settings import (
     EngineSettings,
     coerce_setting,
     has_model_settings,
+    load_pitch_curves,
     load_settings,
     load_voice_settings,
     migrate_voice_settings,
     model_settings_from,
     model_settings_to_save,
+    sanitize_curve_points,
+    save_pitch_curves,
     save_settings,
     save_voice_settings,
 )
@@ -68,6 +72,7 @@ from causalvc import merge as voice_merge
 from tools import asio as asio_driver
 from tools import hushwire, rnnoise
 from tools.limiter import SAFETY_KNEE, PeakLimiter, soft_clip
+from tools.lowpass import OutputLowPass
 from tools.noise_gate import NoiseGate
 from tools.treble_softener import TrebleSoftener, DELAY_SECONDS as TREBLE_SOFTENER_DELAY
 from tools.loudness import TARGETS_LUFS, LoudnessMeter
@@ -226,6 +231,8 @@ class RealtimeEngine:
         self.latest_input_meter = 0.0
         self.latest_output_meter = 0.0
         self.latest_monitor_meter = 0.0
+        self.latest_input_pitch_hz = 0.0
+        self.latest_output_pitch_hz = 0.0
         self.latest_infer_time = 0
         #: Silence dropped to drain a standing output backlog, in frames.
         self.trimmed_frames = 0
@@ -243,6 +250,8 @@ class RealtimeEngine:
         self.denoise_lock = threading.RLock()
         #: The treble softener on the converted voice, or None; read by the audio callback.
         self.treble_softener = None
+        #: The 13 kHz stopband Chebyshev-II output low-pass filter, or None.
+        self.output_lpf = None
         #: Hushwire's model download: None, "downloading" or "failed".
         self.hushwire_download = None
         self.recorder = WavRecorder()
@@ -253,6 +262,8 @@ class RealtimeEngine:
         self.model_settings_save_due = 0.0
         #: Every voice's saved settings (configs/voice_settings.json), by name.
         self.voice_settings = load_voice_settings()
+        #: Saved named custom pitch curve presets (configs/pitch_curves.json).
+        self.pitch_curves = load_pitch_curves()
         self.ffmpeg_path = shutil.which("ffmpeg") or os.path.join(
             PROJECT_ROOT, "tools", "ffmpeg", "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
         )
@@ -293,6 +304,7 @@ class RealtimeEngine:
                 for model in self.models
             ],
             "voices": self.state_voices(),
+            "pitch_curves": dict(getattr(self, "pitch_curves", {})),
             "devices": self.devices.to_dict(),
             "gpus": self.gpu_options,
             "samplerate": self.samplerate if self.running else None,
@@ -736,6 +748,13 @@ class RealtimeEngine:
             self.voice.change_key(self.settings.pitch)
         if set(PITCH_MAP_KEYS) & set(changed):
             self.voice.change_pitch_map(*(getattr(self.settings, key) for key in PITCH_MAP_KEYS))
+        if set(PITCH_CURVE_KEYS) & set(changed) and hasattr(self.voice, "change_pitch_curve"):
+            self.voice.change_pitch_curve(
+                self.settings.pitch_curve_mode,
+                self.settings.pitch_curve_strength,
+                self.settings.pitch_baseline_hz,
+                self.settings.pitch_curve_points,
+            )
         if "index_rate" in changed and hasattr(self.voice, "change_index_rate"):
             self.voice.change_index_rate(self.settings.index_rate)
         if "input_gain_db" in changed and getattr(self, "loudness", None) is not None:
@@ -745,6 +764,8 @@ class RealtimeEngine:
             self.refresh_denoiser()
         if "soften_treble" in changed:
             self.refresh_treble_softener()
+        if "output_lpf" in changed:
+            self.refresh_output_lpf()
 
     def reset_settings(self, group):
         defaults = EngineSettings()
@@ -756,9 +777,30 @@ class RealtimeEngine:
             keys = CLEANUP_DEFAULT_KEYS
         else:
             raise EngineError("bad_request", "group must be general, performance or cleanup")
-        self.update_settings({key: getattr(defaults, key) for key in keys})
+        updates = {key: getattr(defaults, key) for key in keys}
+        if group == "general" and hasattr(self, "voice"):
+            updates["output_lpf"] = not getattr(self.voice, "is_antialiased", False)
+        self.update_settings(updates)
         if group == "general":
             self.flush_model_settings_save(force=True)
+
+    def save_pitch_curve(self, name, points=None):
+        clean_name = str(name).strip()[:64]
+        if not clean_name:
+            raise EngineError("bad_request", "Pitch curve preset name cannot be empty.")
+        pts = sanitize_curve_points(self.settings.pitch_curve_points if points is None else points)
+        self.pitch_curves[clean_name] = pts
+        self.pitch_curves = dict(sorted(self.pitch_curves.items(), key=lambda item: item[0].casefold()))
+        save_pitch_curves(self.pitch_curves)
+        self.emit_state()
+        return clean_name
+
+    def delete_pitch_curve(self, name):
+        clean_name = str(name).strip()
+        if clean_name in self.pitch_curves:
+            del self.pitch_curves[clean_name]
+            save_pitch_curves(self.pitch_curves)
+            self.emit_state()
 
     def schedule_model_settings_save(self):
         if self.settings.model_name not in self.models_by_name:
@@ -879,6 +921,8 @@ class RealtimeEngine:
             "input": self.latest_input_meter if self.running else 0.0,
             "output": self.latest_output_meter if self.running else 0.0,
             "monitor": self.latest_monitor_meter if self.running else 0.0,
+            "input_pitch_hz": self.latest_input_pitch_hz if self.running else 0.0,
+            "output_pitch_hz": self.latest_output_pitch_hz if self.running else 0.0,
             "infer_ms": self.latest_infer_time if self.running else None,
             "queued_ms": self.queued_ms(),
             "underruns": self.output_underruns if self.running else None,
@@ -930,6 +974,7 @@ class RealtimeEngine:
             self.delay_time = self.compute_initial_delay()
         self.refresh_denoiser()  # prepare_inference cleared the last stream's denoiser
         self.refresh_treble_softener()
+        self.refresh_output_lpf()
         save_settings(self.settings)
         self.status(
             "passthrough_started" if self.function == "im" else "conversion_started"
@@ -1056,15 +1101,28 @@ class RealtimeEngine:
         self.status("loading_model")
         torch.cuda.empty_cache()
         self.voice = self.build_voice(model)
+        if not self._has_saved_output_lpf(model):
+            self.settings.output_lpf = not getattr(self.voice, "is_antialiased", False)
+
+    def _has_saved_output_lpf(self, model):
+        saved = self.voice_settings.get(model.voice) if hasattr(self, "voice_settings") else None
+        if isinstance(saved, dict) and "output_lpf" in saved:
+            return True
+        embedded = embedded_settings(model)
+        return isinstance(embedded, dict) and "output_lpf" in embedded
 
     def build_voice(self, model, voice_settings=None):
         get = voice_settings.__getitem__ if voice_settings is not None else lambda key: getattr(self.settings, key)
         try:
-            return causalvc_backend.CausalVC(
+            voice = causalvc_backend.CausalVC(
                 get("pitch"), str(model.model_path), self.config.device,
                 *(get(key) for key in PITCH_MAP_KEYS),
                 cuda_graphs=self.settings.cuda_graphs,
                 index_rate=get("index_rate"),
+                pitch_curve_mode=get("pitch_curve_mode"),
+                pitch_curve_strength=get("pitch_curve_strength"),
+                pitch_curve_pivot_hz=self.settings.pitch_baseline_hz,
+                pitch_curve_points=get("pitch_curve_points"),
             )
         except Exception as error:
             raise EngineError(
@@ -1072,6 +1130,9 @@ class RealtimeEngine:
                 f"Could not load {model.model_path.name}: {error}",
                 model=model.name,
             ) from error
+        if voice_settings is not None and not self._has_saved_output_lpf(model):
+            voice_settings["output_lpf"] = not getattr(voice, "is_antialiased", False)
+        return voice
 
     @property
     def voice_lock(self):
@@ -1115,6 +1176,7 @@ class RealtimeEngine:
             self.delay_time += voice.delay_seconds - old.delay_seconds
         if not checkpoint and getattr(self, "loudness", None) is not None:
             self.loudness.reset()
+        self.refresh_output_lpf()
         if checkpoint:
             printt("Switched to checkpoint %s", model.name)
             self.status("checkpoint_switched", name=model.name)
@@ -1147,6 +1209,7 @@ class RealtimeEngine:
         self.active_denoise_delay = 0.0
         self.denoisers = {}
         self.treble_softener = None  # refresh_treble_softener builds this stream's
+        self.output_lpf = None  # refresh_output_lpf builds this stream's
         # Per-stream counters (see __init__).
         self.trimmed_frames = 0
         self._output_seams = {}
@@ -1665,6 +1728,18 @@ class RealtimeEngine:
         self.delay_time += TREBLE_SOFTENER_DELAY if wanted else -TREBLE_SOFTENER_DELAY
         printt("Treble softener: %s", "on, 5 ms" if wanted else "off")
 
+    def refresh_output_lpf(self):
+        """Enable or disable the 13 kHz stopband Chebyshev-II output LPF with a 1-block crossfade."""
+        if not self.running or getattr(self, "samplerate", None) is None:
+            return
+        wanted = bool(self.settings.output_lpf) and self.function == "vc"
+        lpf = self.output_lpf
+        if lpf is None:
+            self.output_lpf = OutputLowPass(self.samplerate, enabled=wanted)
+        else:
+            lpf.set_enabled(wanted)
+        printt("Output low-pass (13 kHz stop): %s", "on" if wanted else "off")
+
     def download_hushwire(self):
         """Accept Hushwire's download notice and fetch its model in the background."""
         if not hushwire.available():
@@ -1733,6 +1808,9 @@ class RealtimeEngine:
         softener = self.treble_softener
         if softener is not None:
             before_gain = softener.process(before_gain)
+        lpf = self.output_lpf
+        if lpf is not None:
+            before_gain = lpf.process(before_gain)
         self.loudness.process(before_gain)
         # Smooth gain-envelope peak limiter (transparent below -1 dBFS, no low-knee tanh buzz).
         output_limiter = self.__dict__.setdefault("output_limiter", PeakLimiter(self.samplerate))
@@ -1753,6 +1831,13 @@ class RealtimeEngine:
             self.latest_monitor_meter = (
                 0.0 if self.monitor_device_index is None else peak_meter(monitor_mono)
             )
+            if self.function == "vc" and hasattr(self, "voice") and hasattr(self.voice, "latest_pitch_hz"):
+                in_hz, out_hz = self.voice.latest_pitch_hz()
+                self.latest_input_pitch_hz = in_hz
+                self.latest_output_pitch_hz = out_hz
+            else:
+                self.latest_input_pitch_hz = 0.0
+                self.latest_output_pitch_hz = 0.0
             self.last_output_meter_update = meter_now
         self.native_inflight_frames = 0
         self.queue_output(self.output_queue, output_mono)

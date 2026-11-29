@@ -281,6 +281,10 @@ class EngineServer:
             "file_seek": lambda args: engine.file_seek(args.get("seconds")),
             "record_start": lambda args: engine.start_recording(),
             "record_stop": lambda args: {"paths": engine.stop_recording()},
+            "save_pitch_curve": lambda args: {
+                "name": engine.save_pitch_curve(require(args, "name", str), args.get("points"))
+            },
+            "delete_pitch_curve": lambda args: engine.delete_pitch_curve(require(args, "name", str)),
         }
 
     LOG_COMMANDS = ("get_log", "clear_log", "save_log", "shutdown", "ping")

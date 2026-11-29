@@ -14,11 +14,12 @@ grouped are left in the file; ``migrate_voice_settings`` copies one into the voi
 import json
 import math
 import os
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ENGINE_CONFIG_PATH = os.path.join(PROJECT_ROOT, "configs", "engine.json")
 VOICE_SETTINGS_PATH = os.path.join(PROJECT_ROOT, "configs", "voice_settings.json")
+PITCH_CURVES_PATH = os.path.join(PROJECT_ROOT, "configs", "pitch_curves.json")
 DEFAULT_RECORDING_FOLDER = os.path.join(PROJECT_ROOT, "recordings")
 
 INPUT_SOURCES = ("microphone", "file")
@@ -31,8 +32,48 @@ INPUT_DENOISE_METHODS = ("hushwire", "rnnoise")
 PITCH_OFFSET_LIMIT = 300.0
 PITCH_FLOOR_LIMIT = 500.0
 PITCH_CEILING_LIMIT = 1000.0
+PITCH_BASELINE_RANGE = (50.0, 500.0)
+PITCH_CURVE_MODES = ("off", "m2f", "f2m", "custom")
 #: The advanced pitch settings, applied together (CausalVC.change_pitch_map).
 PITCH_MAP_KEYS = ("pitch_offset_hz", "pitch_ceiling_hz", "pitch_ceiling_keep", "pitch_floor_hz", "pitch_floor_keep")
+#: The pitch curve settings, applied together (CausalVC.change_pitch_curve).
+PITCH_CURVE_KEYS = ("pitch_curve_mode", "pitch_curve_strength", "pitch_baseline_hz", "pitch_curve_points")
+
+
+def default_pitch_curve_points():
+    return [[-12.0, -12.0], [-6.0, -6.0], [0.0, 0.0], [6.0, 6.0], [12.0, 12.0]]
+
+
+def sanitize_curve_points(value):
+    """Validate, sort, clamp, deduplicate, and enforce monotonic y on custom curve points."""
+    if not isinstance(value, (list, tuple)):
+        raise SettingError("pitch_curve_points", "pitch_curve_points must be a list of [x, y] pairs")
+    cleaned = []
+    for item in value:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise SettingError("pitch_curve_points", "each curve point must be [x, y]")
+        x, y = item[0], item[1]
+        if isinstance(x, bool) or isinstance(y, bool) or not isinstance(x, (int, float)) or not isinstance(y, (int, float)):
+            raise SettingError("pitch_curve_points", "curve coordinates must be numbers")
+        x, y = float(x), float(y)
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise SettingError("pitch_curve_points", "curve coordinates must be finite")
+        cleaned.append((max(-18.0, min(18.0, x)), max(-24.0, min(24.0, y))))
+    if len(cleaned) < 2:
+        return default_pitch_curve_points()
+    cleaned.sort(key=lambda pt: pt[0])
+    deduped = []
+    for x, y in cleaned:
+        if deduped and abs(x - deduped[-1][0]) < 0.25:
+            deduped[-1][1] = y
+        else:
+            deduped.append([x, y])
+    if len(deduped) < 2:
+        return default_pitch_curve_points()
+    for i in range(1, len(deduped)):
+        if deduped[i][1] < deduped[i - 1][1]:
+            deduped[i][1] = deduped[i - 1][1]
+    return deduped
 #: ASIO buffer sizes (samples) the app can ask the driver for; 0 keeps the driver's own setting.
 ASIO_BUFFER_SIZES = (0, 32, 64, 96, 128, 192, 256, 512, 1024, 2048)
 
@@ -47,6 +88,10 @@ MODEL_SETTING_FILE_KEYS = {
     "pitch_floor_keep": "pitch_floor_keep",
     "pitch_ceiling_hz": "pitch_ceiling_hz",
     "pitch_ceiling_keep": "pitch_ceiling_keep",
+    "pitch_curve_mode": "pitch_curve_mode",
+    "pitch_curve_strength": "pitch_curve_strength",
+    "pitch_curve_points": "pitch_curve_points",
+    "output_lpf": "output_lpf",
     "index_rate": "index_rate",
 }
 MODEL_SETTING_KEYS = tuple(MODEL_SETTING_FILE_KEYS)
@@ -100,6 +145,8 @@ class EngineSettings:
     recording_folder: str = DEFAULT_RECORDING_FOLDER
     recording_mode: str = "separate"
     file_input_volume: float = 1.0
+    #: Speaker's natural speaking pitch baseline (Hz) used as the pivot for pitch curves.
+    pitch_baseline_hz: float = 120.0
     # Per-model settings (realtime_settings.json beside the model).
     input_gain_db: float = 0.0
     output_gain_db: float = 0.0
@@ -114,6 +161,14 @@ class EngineSettings:
     #: 0 is no ceiling. Pulls down peaks while notes below it keep their intervals.
     pitch_ceiling_hz: float = 0.0
     pitch_ceiling_keep: float = 0.25
+    #: Contour-split pitch expressiveness curve: "off", "m2f", "f2m", or "custom".
+    pitch_curve_mode: str = "off"
+    #: Preset strength for m2f/f2m (0..1; 0.35 = mild, 0.65 = medium, 1.0 = strong).
+    pitch_curve_strength: float = 0.35
+    #: Custom monotone control points [[in_st, out_st], ...] relative to pitch_baseline_hz.
+    pitch_curve_points: list = field(default_factory=default_pitch_curve_points)
+    #: 13 kHz stopband Chebyshev-II output low-pass (tames v4 high-end mirroring); defaults on for v4.
+    output_lpf: bool = True
     #: How much of what is said is drawn from the voice's own audio (its index), 0-1; 0 is off.
     index_rate: float = 0.0
 
@@ -197,11 +252,15 @@ def coerce_setting(key, value):
             value = min(max(value, 0.0), PITCH_FLOOR_LIMIT)
         if key == "pitch_ceiling_hz":
             value = min(max(value, 0.0), PITCH_CEILING_LIMIT)
-        if key in ("pitch_floor_keep", "pitch_ceiling_keep", "index_rate"):
+        if key == "pitch_baseline_hz":
+            value = min(max(value, PITCH_BASELINE_RANGE[0]), PITCH_BASELINE_RANGE[1])
+        if key in ("pitch_floor_keep", "pitch_ceiling_keep", "pitch_curve_strength", "index_rate"):
             value = min(max(value, 0.0), 1.0)
         if key == "file_input_volume":
             value = min(max(value, 0.0), 1.0)
         return value
+    if key == "pitch_curve_points":
+        return sanitize_curve_points(value)
     if key == "monitor_device":
         if value is not None and not isinstance(value, str):
             raise SettingError(key, "monitor_device must be a string or null")
@@ -213,6 +272,7 @@ def coerce_setting(key, value):
         "recording_mode": RECORDING_MODES,
         "loudness_target": LOUDNESS_TARGETS,
         "input_denoise_method": INPUT_DENOISE_METHODS,
+        "pitch_curve_mode": PITCH_CURVE_MODES,
     }.get(key)
     if allowed and value not in allowed:
         raise SettingError(key, f"{key} must be one of {', '.join(allowed)}")
@@ -250,16 +310,26 @@ def model_settings_from(saved):
     if not isinstance(saved, dict):
         return values
     for key, file_key in MODEL_SETTING_FILE_KEYS.items():
-        value = saved.get(file_key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
-            values[key] = float(value)
+        if file_key not in saved:
+            continue
+        try:
+            values[key] = coerce_setting(key, saved[file_key])
+        except SettingError:
+            continue
     return values
 
 
 def model_settings_to_save(values):
     """One voice's settings (protocol keys, or an EngineSettings) in their saved form (file keys)."""
     get = values.get if isinstance(values, dict) else lambda key: getattr(values, key)
-    return {file_key: float(get(key)) for key, file_key in MODEL_SETTING_FILE_KEYS.items()}
+    out = {}
+    for key, file_key in MODEL_SETTING_FILE_KEYS.items():
+        val = get(key)
+        if isinstance(val, (bool, str, list)):
+            out[file_key] = val
+        else:
+            out[file_key] = float(val)
+    return out
 
 
 def load_voice_settings(path=VOICE_SETTINGS_PATH):
@@ -313,6 +383,33 @@ def migrate_voice_settings(store, groups, selected=""):
 
 def save_voice_settings(store, path=VOICE_SETTINGS_PATH):
     write_json_atomic(path, dict(sorted(store.items(), key=lambda item: item[0].casefold())))
+
+
+def load_pitch_curves(path=PITCH_CURVES_PATH):
+    """Saved custom pitch curve presets: {name: [[x_st, y_st], ...]}."""
+    try:
+        with open(path, "r", encoding="utf-8") as curves_file:
+            saved = json.load(curves_file)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        print(f"Could not read pitch curves: {path}")
+        return {}
+    if not isinstance(saved, dict):
+        return {}
+    out = {}
+    for name, points in saved.items():
+        if not isinstance(name, str) or not name.strip():
+            continue
+        try:
+            out[name.strip()[:64]] = sanitize_curve_points(points)
+        except SettingError:
+            continue
+    return dict(sorted(out.items(), key=lambda item: item[0].casefold()))
+
+
+def save_pitch_curves(curves, path=PITCH_CURVES_PATH):
+    write_json_atomic(path, dict(sorted(curves.items(), key=lambda item: item[0].casefold())))
 
 
 def write_json_atomic(path, data):

@@ -67,6 +67,8 @@ pub enum Num {
     PitchFloorKeep,
     PitchCeiling,
     PitchCeilingKeep,
+    PitchBaseline,
+    PitchCurveStrength,
     IndexRate,
     BlockTime,
     FileVolume,
@@ -85,6 +87,8 @@ impl Num {
             Num::PitchFloorKeep => "pitch_floor_keep",
             Num::PitchCeiling => "pitch_ceiling_hz",
             Num::PitchCeilingKeep => "pitch_ceiling_keep",
+            Num::PitchBaseline => "pitch_baseline_hz",
+            Num::PitchCurveStrength => "pitch_curve_strength",
             Num::IndexRate => "index_rate",
             Num::BlockTime => "block_time",
             Num::FileVolume => "file_input_volume",
@@ -105,6 +109,8 @@ impl Num {
             Num::PitchFloorKeep => (0.0, 1.0, 0.01),
             Num::PitchCeiling => (0.0, 1000.0, 5.0),
             Num::PitchCeilingKeep => (0.0, 1.0, 0.01),
+            Num::PitchBaseline => (50.0, 500.0, 1.0),
+            Num::PitchCurveStrength => (0.0, 1.0, 0.05),
             Num::IndexRate => (0.0, 1.0, 0.05),
             // Whole 10 ms frames; delay is the model's 50 ms plus one block.
             Num::BlockTime => (0.01, 0.2, 0.01),
@@ -114,7 +120,14 @@ impl Num {
 
     /// Shown and typed in percent, stored as 0-1.
     fn is_percent(self) -> bool {
-        matches!(self, Num::FileVolume | Num::PitchFloorKeep | Num::PitchCeilingKeep | Num::IndexRate)
+        matches!(
+            self,
+            Num::FileVolume
+                | Num::PitchFloorKeep
+                | Num::PitchCeilingKeep
+                | Num::PitchCurveStrength
+                | Num::IndexRate
+        )
     }
 
     /// The value as plain text for the edit field (no unit or sign padding).
@@ -169,6 +182,8 @@ impl Num {
             Num::PitchFloorKeep => settings.pitch_floor_keep,
             Num::PitchCeiling => settings.pitch_ceiling_hz,
             Num::PitchCeilingKeep => settings.pitch_ceiling_keep,
+            Num::PitchBaseline => settings.pitch_baseline_hz,
+            Num::PitchCurveStrength => settings.pitch_curve_strength,
             Num::IndexRate => settings.index_rate,
             Num::BlockTime => settings.block_time,
             Num::FileVolume => settings.file_input_volume,
@@ -187,6 +202,8 @@ impl Num {
             Num::PitchFloorKeep => &mut settings.pitch_floor_keep,
             Num::PitchCeiling => &mut settings.pitch_ceiling_hz,
             Num::PitchCeilingKeep => &mut settings.pitch_ceiling_keep,
+            Num::PitchBaseline => &mut settings.pitch_baseline_hz,
+            Num::PitchCurveStrength => &mut settings.pitch_curve_strength,
             Num::IndexRate => &mut settings.index_rate,
             Num::BlockTime => &mut settings.block_time,
             Num::FileVolume => &mut settings.file_input_volume,
@@ -200,6 +217,7 @@ pub enum Toggle {
     InputDenoise,
     CudaGraphs,
     SoftenTreble,
+    OutputLpf,
 }
 
 impl Toggle {
@@ -208,6 +226,7 @@ impl Toggle {
             Toggle::InputDenoise => "input_denoise",
             Toggle::CudaGraphs => "cuda_graphs",
             Toggle::SoftenTreble => "soften_treble",
+            Toggle::OutputLpf => "output_lpf",
         }
     }
 }
@@ -252,8 +271,17 @@ pub enum Message {
     Merge,
     Num(Num, f32),
     NumReleased(Num),
-    /// Open or close the Model page's advanced pitch panel.
+    /// Open or close the Model page's pitch shaping panel.
     TogglePitchAdvanced,
+    PitchCurveMode(&'static str),
+    PitchCurvePreset(f32),
+    PitchCurvePointsChanged(Vec<[f32; 2]>),
+    PitchCurveReset,
+    SelectPitchCurvePreset(usize),
+    PitchCurveNameInput(String),
+    SavePitchCurvePreset,
+    DeletePitchCurvePreset,
+    LearnBaseline,
     /// Clicked a slider's value to type one instead.
     EditValue(Num),
     EditInput(String),
@@ -385,8 +413,15 @@ pub struct App {
     pub merging: bool,
     /// A typed value to apply once the unfocus is known not to be Escape.
     blur_pending: Option<(Num, String)>,
-    /// The Model page's advanced pitch panel (the pitch offset) is open.
+    /// The Model page's pitch shaping panel is open.
     pub pitch_advanced_open: bool,
+    /// Saved custom pitch curve names, current selection, and name input for saving.
+    pub pitch_curve_names: Vec<String>,
+    pub selected_curve_preset: Option<usize>,
+    pub pitch_curve_name_input: String,
+    pending_saved_curve: Option<String>,
+    /// When learning the user's speaking baseline: (started_at, voiced Hz samples).
+    pub baseline_learn: Option<(std::time::Instant, Vec<f32>)>,
     /// New releases: the backend's state and whether the update window is open.
     pub updates: crate::update::Updates,
 }
@@ -484,6 +519,11 @@ impl cosmic::Application for App {
             merge_slots: vec![(None, 50.0), (None, 50.0)],
             merge_name: String::new(),
             pitch_advanced_open: false,
+            pitch_curve_names: Vec::new(),
+            selected_curve_preset: None,
+            pitch_curve_name_input: String::new(),
+            pending_saved_curve: None,
+            baseline_learn: None,
             merge_labels: Vec::new(),
             merge_families: Vec::new(),
             merging: false,
@@ -536,6 +576,86 @@ impl cosmic::Application for App {
             }
             Message::TogglePitchAdvanced => {
                 self.pitch_advanced_open = !self.pitch_advanced_open;
+            }
+            Message::PitchCurveMode(mode) => {
+                if let Some(state) = &mut self.state {
+                    state.settings.pitch_curve_mode = mode.to_string();
+                }
+                self.send_setting("pitch_curve_mode", json!(mode));
+            }
+            Message::PitchCurvePreset(strength) => {
+                if let Some(state) = &mut self.state {
+                    state.settings.pitch_curve_strength = strength;
+                }
+                self.send_setting("pitch_curve_strength", json!(strength));
+            }
+            Message::PitchCurvePointsChanged(points) => {
+                if let Some(state) = &mut self.state {
+                    state.settings.pitch_curve_points = points.clone();
+                }
+                self.selected_curve_preset = None;
+                self.send_setting("pitch_curve_points", json!(points));
+            }
+            Message::PitchCurveReset => {
+                let pts = engine::default_curve_points();
+                if let Some(state) = &mut self.state {
+                    state.settings.pitch_curve_points = pts.clone();
+                }
+                self.selected_curve_preset = None;
+                self.send_setting("pitch_curve_points", json!(pts));
+            }
+            Message::SelectPitchCurvePreset(index) => {
+                if let Some(name) = self.pitch_curve_names.get(index).cloned()
+                    && let Some(points) = self
+                        .state
+                        .as_ref()
+                        .and_then(|s| s.pitch_curves.get(&name))
+                        .cloned()
+                {
+                    self.selected_curve_preset = Some(index);
+                    self.pitch_curve_name_input = name;
+                    if let Some(state) = &mut self.state {
+                        state.settings.pitch_curve_mode = "custom".to_string();
+                        state.settings.pitch_curve_points = points.clone();
+                    }
+                    self.send(
+                        "update_settings",
+                        json!({"settings": {"pitch_curve_mode": "custom", "pitch_curve_points": points}}),
+                    );
+                }
+            }
+            Message::PitchCurveNameInput(text) => {
+                self.pitch_curve_name_input = text;
+            }
+            Message::SavePitchCurvePreset => {
+                let name: String = self.pitch_curve_name_input.trim().chars().take(64).collect();
+                if !name.is_empty()
+                    && let Some(points) = self
+                        .state
+                        .as_ref()
+                        .map(|s| s.settings.pitch_curve_points.clone())
+                {
+                    self.pending_saved_curve = Some(name.clone());
+                    self.send("save_pitch_curve", json!({"name": name, "points": points}));
+                }
+            }
+            Message::DeletePitchCurvePreset => {
+                if let Some(idx) = self.selected_curve_preset
+                    && let Some(name) = self.pitch_curve_names.get(idx).cloned()
+                {
+                    self.selected_curve_preset = None;
+                    if self.pitch_curve_name_input.trim() == name {
+                        self.pitch_curve_name_input.clear();
+                    }
+                    self.send("delete_pitch_curve", json!({"name": name}));
+                }
+            }
+            Message::LearnBaseline => {
+                if self.baseline_learn.is_some() {
+                    self.baseline_learn = None;
+                } else if self.state.as_ref().is_some_and(|s| s.running) {
+                    self.baseline_learn = Some((std::time::Instant::now(), Vec::new()));
+                }
             }
             Message::NumReleased(num) => {
                 self.dragging = None;
@@ -1041,6 +1161,19 @@ impl App {
             num.set(&mut state.settings, num.get(&old.settings));
         }
         self.model_names = state.models.iter().map(|m| m.name.clone()).collect();
+        let prev_curve_name = self
+            .pending_saved_curve
+            .take()
+            .or_else(|| {
+                self.selected_curve_preset
+                    .and_then(|i| self.pitch_curve_names.get(i))
+                    .cloned()
+            });
+        self.pitch_curve_names = state.pitch_curves.keys().cloned().collect();
+        self.pitch_curve_names
+            .sort_by_key(|name| name.to_lowercase());
+        self.selected_curve_preset = prev_curve_name
+            .and_then(|name| self.pitch_curve_names.iter().position(|n| n == &name));
         if state.voices.is_empty() {
             // An older engine: every model is a voice of its own.
             state.voices = state
@@ -1165,7 +1298,25 @@ impl App {
             Event::Fatal(message) => self.connection = Connection::Failed(message),
             Event::State(state) => self.apply_state(*state),
             Event::Meters(meters) => {
+                let in_hz = meters.input_pitch_hz;
                 self.meters = meters;
+                if let Some((started, samples)) = &mut self.baseline_learn {
+                    if in_hz >= 50.0 && in_hz <= 500.0 {
+                        samples.push(in_hz);
+                    }
+                    if started.elapsed().as_secs_f32() >= 5.0 {
+                        let mut collected = std::mem::take(samples);
+                        self.baseline_learn = None;
+                        if !collected.is_empty() {
+                            collected.sort_by(|a, b| a.total_cmp(b));
+                            let median = collected[collected.len() / 2].round().clamp(50.0, 500.0);
+                            if let Some(state) = &mut self.state {
+                                state.settings.pitch_baseline_hz = median;
+                            }
+                            self.send_setting("pitch_baseline_hz", json!(median));
+                        }
+                    }
+                }
             }
             Event::Status { code, data } => {
                 let text = status_text(&code, &data);
