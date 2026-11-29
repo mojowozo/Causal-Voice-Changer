@@ -14,7 +14,7 @@ using Windows.UI;
 
 namespace CausalVC.Realtime.Ui;
 
-public sealed class PitchCurveCanvas : Border
+public sealed class PitchCurveCanvas : UserControl
 {
     const double InMinHz = 60.0;
     const double InMaxHz = 480.0;
@@ -53,11 +53,14 @@ public sealed class PitchCurveCanvas : Border
     public PitchCurveCanvas(Action<List<double[]>> onPointsChanged)
     {
         _onPointsChanged = onPointsChanged;
-        CornerRadius = new CornerRadius(10);
-        BorderThickness = new Thickness(1);
-        BorderBrush = new SolidColorBrush(Color.FromArgb(32, 180, 180, 180));
-        Background = new SolidColorBrush(Color.FromArgb(40, 128, 128, 128));
-        Child = _canvas;
+        Content = new Border
+        {
+            CornerRadius = new CornerRadius(10),
+            BorderThickness = new Thickness(1),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(32, 180, 180, 180)),
+            Background = new SolidColorBrush(Color.FromArgb(40, 128, 128, 128)),
+            Child = _canvas,
+        };
 
         _canvas.SizeChanged += (_, _) => Redraw();
         _canvas.PointerPressed += OnPointerPressed;
