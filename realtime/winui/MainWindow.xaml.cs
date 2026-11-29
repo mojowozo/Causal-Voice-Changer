@@ -279,7 +279,7 @@ public sealed partial class MainWindow : Window, IHost
             case EngineEvent.Status(var code, var data):
                 var text = S.StatusText(code, data);
                 if (text.Length > 0) _controlBar.Status = text;
-                if (code is "recording_saved" or "stream_stopped" or "model_deleted" or "model_renamed" or "model_exported" or "hushwire_downloaded") Toast(text);
+                if (code is "recording_saved" or "stream_stopped" or "model_deleted" or "voice_deleted" or "model_renamed" or "model_exported" or "hushwire_downloaded") Toast(text);
                 break;
             case EngineEvent.Error(var error):
                 var errorText = S.ErrorText(error);

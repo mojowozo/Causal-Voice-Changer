@@ -7,10 +7,12 @@ block, with no added delay.  This checks the buffer handling end to end.
 import threading
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 import torch
 
+from engine import core
 from engine.core import RealtimeEngine
 from engine.settings import EngineSettings
 from tools.wav_recorder import WavRecorder
@@ -82,6 +84,24 @@ class PassthroughPipelineTest(unittest.TestCase):
         swapped = engine10.swap_voice(SimpleNamespace(name="Legacy50Hz", model_path=SimpleNamespace(name="Legacy50Hz.cvc")))
         self.assertFalse(swapped)
         self.assertIs(engine10.voice, old_voice)
+
+    def test_hot_swap_records_without_holding_up_the_audio_thread(self):
+        # Recording the new voice's graph takes tens of ms; under voice_lock the audio thread would
+        # wait that long and the late audio would stay queued for good (latency up with every swap).
+        engine = passthrough_engine(block_time=0.02)
+        engine.function = "vc"
+        engine.voice.delay_seconds = 0.05
+        engine.delay_time = 0.05
+        held = []
+        engine.build_voice = lambda model: SimpleNamespace(
+            warm=lambda frames, record=True: None,
+            record=lambda frames: held.append(engine.voice_lock.locked()),
+            delay_seconds=0.05,
+        )
+        with mock.patch.object(core, "settle_garbage") as settle:
+            self.assertTrue(engine.swap_voice(SimpleNamespace(name="V2", model_path=SimpleNamespace(name="V2.cvc"))))
+        self.assertEqual(held, [False])
+        settle.assert_called_once()
 
     def test_vc_input_hpf_strips_subsonic_rumble_and_swap_crossfades_without_step_click(self):
         engine = passthrough_engine(block_time=0.02)

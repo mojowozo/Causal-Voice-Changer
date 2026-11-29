@@ -114,6 +114,22 @@ public sealed class SettingsSection : StackPanel
         Children.Add(new Border { Style = Build.Style("SettingsCardStyle"), Child = _rows });
     }
 
+    /// A title with a control at its right end (such as a button acting on the whole section).
+    public SettingsSection(string title, FrameworkElement trailing)
+    {
+        Spacing = 8;
+        var header = new Grid { ColumnSpacing = 8 };
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var text = Build.Text(title, "SectionTitleStyle");
+        text.VerticalAlignment = VerticalAlignment.Center;
+        header.Children.Add(text);
+        Grid.SetColumn(trailing, 1);
+        header.Children.Add(trailing);
+        Children.Add(header);
+        Children.Add(new Border { Style = Build.Style("SettingsCardStyle"), Child = _rows });
+    }
+
     public SettingsSection Add(UIElement row)
     {
         if (_rows.Children.Count > 0) _rows.Children.Add(new Border { Style = Build.Style("SettingsDividerStyle") });

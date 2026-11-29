@@ -482,14 +482,22 @@ class FastStreamingVC:
                 return
         try:
             with torch.cuda.device(self.device):
+                # All on a side stream, so the default stream (another voice converting live audio
+                # during a hot swap) never waits on this. capture_begin/end directly, not
+                # torch.cuda.graph(), which first empties the allocator's cache and syncs the device.
+                # thread_local: only this thread is held to capture's rules.
                 side = torch.cuda.Stream(self.device)
                 side.wait_stream(torch.cuda.current_stream(self.device))
+                graph = torch.cuda.CUDAGraph()
                 with torch.cuda.stream(side):
                     self._step_in_place()
-                torch.cuda.current_stream(self.device).wait_stream(side)
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    self.out = self._step_in_place()
+                    side.synchronize()
+                    graph.capture_begin(capture_error_mode="thread_local")
+                    try:
+                        self.out = self._step_in_place()
+                    finally:
+                        graph.capture_end()
+                side.synchronize()
                 self.graph, self.graph_n = graph, n
         except Exception as error:  # a GPU or driver that cannot record: carry on without
             print(f"CUDA graph not used: {error}", flush=True)

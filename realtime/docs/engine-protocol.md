@@ -65,6 +65,7 @@ translate by `code`.
 | `merge_models` | `{"voices": [{"name": "Kira-1000s", "strength": 60}, {"name": "Mika", "strength": 40}], "name": "Kira-Mika"}` | `{"name": …}`; writes a new voice, `models/<voice>/<name>.cvc`, whose decoder weights are the strength-weighted average of the voices' (strengths are shares; zero leaves a voice out), with the first voice's settings, and selects it. Refused with `merge_incompatible` unless every voice has the same `merge_family` (see `models`), `merge_failed` for fewer than two distinct voices |
 | `export_model` | `{"name": "Voice", "path": "/abs/Voice.cvc"}` | `{"path": …}`; writes the voice with its current settings as one `.cvc` file (`.cvc` is appended if missing) |
 | `delete_model` | `{"name": "Voice"}` | `null`; moves the voice (its `.cvc`, or an older voice's folder) to the desktop Trash, removing its voice's folder once that is empty, (`gio trash` on Linux, the Recycle Bin on Windows; recoverable) and selects another model if it was selected. Refused with `model_in_use` while converting with it |
+| `delete_voice` | `{"voice": "Kira"}` | `null`; moves a voice and all its checkpoints to the desktop Trash (its folder in one piece when that holds nothing else, otherwise each checkpoint) and forgets its settings; another model is selected if one of them was. Refused with `model_in_use` while converting with any of them |
 | `rename_model` | `{"name": "Voice", "new_name": "Voice v2"}` | `null`; renames the voice's file (or an older voice's folder; settings go with it; the selection follows). Names must be unique (ignoring case), not start with `.`, and avoid `/ \ : * ? " < > \|`. Refused with `model_in_use` while converting with it |
 | `reload_devices` | | `null` |
 | `asio_control_panel` | — | `null`; opens the selected ASIO device's own control panel (Windows). Refused while running (`asio_panel_busy`); `asio_panel_failed` when the driver can't show it |
@@ -117,6 +118,7 @@ translate by `code`.
 | `pitch_floor_keep` | number 0–1 (default 0.25): share of the drop below the floor kept, in semitones | live, per voice |
 | `pitch_ceiling_hz` | number (Hz, 0–1000; 0 = none): output pitch above it keeps only `pitch_ceiling_keep` of its rise | live, per voice |
 | `pitch_ceiling_keep` | number 0–1 (default 0.25): share of the rise above the ceiling kept, in semitones | live, per voice |
+| `output_lpf` | bool (default true for v4 voices, false for antialiased ones until set): 13 kHz output low-pass against v4's high-end mirroring; the band it removes is refilled with noise shaped like the voice's own top band (breath, "s"), following its 6–9 kHz loudness; no added latency | live, per voice |
 | `index_rate` | number 0–1 (default 0 = off): how much of each content frame is drawn from the voice's index; does nothing for a voice without one (`has_index`) | live, per voice |
 
 Per-voice settings are shared by every checkpoint of a voice and saved under the voice's
@@ -189,7 +191,7 @@ WASAPI converts to the model's 48 kHz when the Windows mixer runs at another rat
 | `log` | `{"text": "…"}`: engine stdout/stderr as it is written |
 | `update` | [Update](#updates), after every change |
 
-Status codes: `importing_model`, `model_imported` (`names`), `model_exported` (`name`, `path`), `merging_models`, `model_merged` (`name`), `hushwire_downloaded`, `model_deleted` (`name`), `model_renamed` (`name`, `new_name`), `preparing`, `loading_model`, `checkpoint_switched` (`name`), `preparing_inference`,
+Status codes: `importing_model`, `model_imported` (`names`), `model_exported` (`name`, `path`), `merging_models`, `model_merged` (`name`), `hushwire_downloaded`, `model_deleted` (`name`), `voice_deleted` (`voice`, `count`), `model_renamed` (`name`, `new_name`), `preparing`, `loading_model`, `checkpoint_switched` (`name`), `preparing_inference`,
 `starting_audio`, `conversion_started`, `passthrough_started`,
 `conversion_stopped`, `passthrough_stopped`, `settings_changed`,
 `stream_stopped` (the audio device went away), `file_selected` (`name`),

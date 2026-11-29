@@ -105,7 +105,7 @@ pub struct Settings {
     /// Custom monotone control points [[in_st, out_st], ...] relative to pitch_baseline_hz.
     #[serde(default = "default_curve_points")]
     pub pitch_curve_points: Vec<[f32; 2]>,
-    /// 13 kHz stopband Chebyshev-II output low-pass (tames v4 high-end mirroring).
+    /// 13 kHz stopband Chebyshev-II output low-pass (tames v4 high-end mirroring), refilling the band with shaped noise.
     #[serde(default = "default_true")]
     pub output_lpf: bool,
     /// How much of what is said is drawn from the voice's own audio (its index), 0-1; 0 is off.

@@ -73,8 +73,8 @@ static class S
     public const string PitchBaselineLearn = "Learn (5 s)";
     public static string PitchBaselineLearning(int seconds) => $"Listening… {seconds} s";
     public const string PitchBaselineStartHint = "Start converting to learn your baseline pitch";
-    public const string OutputLpf = "High-end low-pass (13 kHz)";
-    public const string OutputLpfDetail = "Steep Chebyshev-II rolloff above 10–13 kHz to tame v4 high-end mirroring. Defaults on for v4 and off for antialiased voices.";
+    public const string OutputLpf = "High-end reshaping";
+    public const string OutputLpfDetail = "Replaces the high-end harmonics with shaped noise to reduce aliasing (on for v4 models by default)";
     public const string PitchOffset = "Pitch offset (Hz)";
     public const string PitchFloor = "Pitch floor";
     public const string PitchFloorDetail = "Output pitch below this is cushioned upward, keeping relaxed phrase endings out of vocal fry while notes above it keep their intervals. Off by default.";
@@ -140,6 +140,13 @@ static class S
     public const string DeleteModelConfirm = "Move to Recycle Bin";
     public const string Cancel = "Cancel";
     public static string StatusModelDeleted(string name) => $"Moved {name} to the Recycle Bin";
+    public const string LibraryDeleteVoice = "Move this voice and all its checkpoints to the Recycle Bin";
+    public const string LibraryDeleteVoiceInUse = "Stop converting to delete this voice";
+    public const string DeleteVoiceTitle = "Move voice to the Recycle Bin?";
+    public static string DeleteVoiceBody(string voice, int count) => count == 1
+        ? $"{voice}, its checkpoint and its saved settings will be moved to the Recycle Bin. You can restore them from there."
+        : $"{voice}, all {count} of its checkpoints and its saved settings will be moved to the Recycle Bin. You can restore them from there.";
+    public static string StatusVoiceDeleted(string voice) => $"Moved {voice} to the Recycle Bin";
     public const string ErrorModelInUse = "Stop converting before deleting this model.";
     public static string ErrorDeleteFailed(string detail) => $"Could not move the model to the Recycle Bin: {detail}";
     public const string LibraryRename = "Rename";
@@ -313,6 +320,7 @@ static class S
             // The toast from the merge response names the voice.
             "model_merged" => "",
             "model_deleted" => StatusModelDeleted(Text("name")),
+            "voice_deleted" => StatusVoiceDeleted(Text("voice")),
             "model_renamed" => StatusModelRenamed(Text("name"), Text("new_name")),
             "model_exported" => StatusModelExported(Text("name"), Text("path")),
             "hushwire_downloaded" => "Hushwire's model is downloaded; noise reduction is ready",

@@ -167,7 +167,8 @@ class EngineSettings:
     pitch_curve_strength: float = 0.35
     #: Custom monotone control points [[in_st, out_st], ...] relative to pitch_baseline_hz.
     pitch_curve_points: list = field(default_factory=default_pitch_curve_points)
-    #: 13 kHz stopband Chebyshev-II output low-pass (tames v4 high-end mirroring); defaults on for v4.
+    #: 13 kHz stopband Chebyshev-II output low-pass (tames v4 high-end mirroring), refilling the band it
+    #: removes with shaped noise (tools/air_fill.py); defaults on for v4.
     output_lpf: bool = True
     #: How much of what is said is drawn from the voice's own audio (its index), 0-1; 0 is off.
     index_rate: float = 0.0

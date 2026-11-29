@@ -13,6 +13,7 @@ JACK worker, and the file decoder only touch the audio buffers and the
 ``latest_*`` meter values.
 """
 
+import gc
 import json
 import os
 import queue
@@ -22,6 +23,7 @@ import threading
 import time
 import traceback
 import zipfile
+from pathlib import Path
 
 import numpy as np
 from scipy.signal import butter, sosfilt, sosfilt_zi
@@ -177,6 +179,17 @@ def _to_mono(indata):
     if arr.shape[1] == 1:
         return arr[:, 0].copy()
     return arr.mean(axis=1, dtype=np.float32)
+
+
+def settle_garbage():
+    """Collect garbage, then exclude everything alive from later collections (``gc.freeze``).
+
+    A full collection walks every object (~75 ms with a voice loaded) while holding the GIL, so
+    one that falls during a stream stalls the audio thread long enough to leave audio queued for
+    good. Frozen, a collection only walks what was made since (well under 1 ms). Called as a
+    stream starts and after a hot swap builds its voice; ``stop`` unfreezes."""
+    gc.collect()
+    gc.freeze()
 
 
 def _voice_block_multiple(voice):
@@ -587,6 +600,45 @@ class RealtimeEngine:
         self.reload_models()
         save_settings(self.settings)
         self.status("model_deleted", name=name)
+
+    def delete_voice(self, voice):
+        """Move a voice and all its checkpoints to the Trash: its folder in one piece when that
+        holds nothing else, otherwise each checkpoint; the voice's settings go with it."""
+        group = self.voice_groups_by_key.get(voice.casefold())
+        if group is None:
+            raise EngineError("no_model", f"Unknown voice: {voice}")
+        names = {entry.name for entry in group.checkpoints}
+        if self.running and self.function == "vc" and self.settings.model_name in names:
+            raise EngineError("model_in_use", "Stop converting before deleting this voice.")
+        self.flush_model_settings_save(force=True)
+        folders = {entry.path.parent for entry in group.checkpoints}
+        try:
+            folder = next(iter(folders))
+            whole = (
+                len(folders) == 1
+                and all(entry.is_file for entry in group.checkpoints)
+                and folder.resolve() != Path(MODELS_ROOT).resolve()
+                and {path.resolve() for path in folder.iterdir() if not path.name.startswith(".")}
+                == {entry.path for entry in group.checkpoints}
+            )
+            targets = [folder] if whole else [entry.path for entry in group.checkpoints]
+            for target in targets:
+                move_to_trash(target)
+                printt("Moved to the Trash: %s", target)
+        except (OSError, subprocess.SubprocessError, TrashError) as error:
+            self.reload_models()  # some checkpoints may be gone already
+            raise EngineError("delete_failed", str(error), model=group.name) from error
+        if not whole:
+            for parent in folders:
+                remove_if_empty(parent, MODELS_ROOT)
+        forgot = False
+        for key in (group.name, *names):
+            forgot = self.voice_settings.pop(key, None) is not None or forgot
+        if forgot:
+            self.save_voice_settings()
+        self.reload_models()
+        save_settings(self.settings)
+        self.status("voice_deleted", voice=group.name, count=len(names))
 
     def rename_model(self, name, new_name):
         """Rename a voice (its .cvc, or an older voice's folder); its settings go with it."""
@@ -1142,8 +1194,10 @@ class RealtimeEngine:
     def swap_voice(self, model, *, checkpoint=True, voice_settings=None):
         """Switch a running stream to another voice or checkpoint while the old one keeps converting.
 
-        The new voice is loaded and warmed on the command thread; its CUDA graph is recorded and
-        handed off atomically under ``voice_lock`` with a 5 ms crossfade on the next block.
+        The new voice is loaded, warmed and its CUDA graph recorded on the command thread while the
+        old one keeps converting; only the handoff (the live history copied across) holds
+        ``voice_lock``, so the audio thread never waits for the recording (tens of ms, which used to
+        leave that much audio queued for good). A 5 ms crossfade follows on the next block.
         """
         self.status("loading_model" if checkpoint else "switching_model", model=model.name, name=model.name)
         voice = self.build_voice(model, voice_settings=voice_settings) if voice_settings is not None else self.build_voice(model)
@@ -1153,8 +1207,9 @@ class RealtimeEngine:
             return False
         try:
             voice.warm(block_frame, record=False)
+            voice.record(block_frame)
+            settle_garbage()  # what building the voice left behind, so no full collection lands mid-stream
             with self.voice_lock:
-                voice.record(block_frame)
                 old, self.voice = self.voice, voice
                 if hasattr(voice, "copy_frontend_state"):
                     voice.copy_frontend_state(old)
@@ -1176,6 +1231,8 @@ class RealtimeEngine:
             self.delay_time += voice.delay_seconds - old.delay_seconds
         if not checkpoint and getattr(self, "loudness", None) is not None:
             self.loudness.reset()
+        if not checkpoint and getattr(self, "output_lpf", None) is not None:
+            self.output_lpf.reset_air_shape()  # the new voice's top band is learned afresh
         self.refresh_output_lpf()
         if checkpoint:
             printt("Switched to checkpoint %s", model.name)
@@ -1229,6 +1286,7 @@ class RealtimeEngine:
     def start_stream(self):
         if self.running:
             return
+        settle_garbage()  # just before audio flows (stop() unfreezes)
         self.running = True
         self.asio_frames = None
         self.asio_latency = self.asio_request()
@@ -1612,6 +1670,7 @@ class RealtimeEngine:
         self.latest_input_meter = 0.0
         self.latest_output_meter = 0.0
         self.latest_monitor_meter = 0.0
+        gc.unfreeze()  # frozen objects are never collected; start_stream freezes afresh
         if was_running:
             self.status(
                 "passthrough_stopped" if self.function == "im" else "conversion_stopped"
@@ -1738,7 +1797,7 @@ class RealtimeEngine:
             self.output_lpf = OutputLowPass(self.samplerate, enabled=wanted)
         else:
             lpf.set_enabled(wanted)
-        printt("Output low-pass (13 kHz stop): %s", "on" if wanted else "off")
+        printt("Output low-pass (13 kHz stop, air refilled): %s", "on" if wanted else "off")
 
     def download_hushwire(self):
         """Accept Hushwire's download notice and fetch its model in the background."""

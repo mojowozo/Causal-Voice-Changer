@@ -342,6 +342,10 @@ pub enum Message {
     AskDeleteModel(String),
     ConfirmDeleteModel,
     CancelDeleteModel,
+    /// Ask before moving a voice and all its checkpoints (their count) to the Trash.
+    AskDeleteVoice(String, usize),
+    ConfirmDeleteVoice,
+    CancelDeleteVoice,
     AskRenameModel(String),
     /// Ask where to save a model as one .cvc file, to share it.
     ExportModel(String),
@@ -402,6 +406,8 @@ pub struct App {
     pub library_sort: usize,
     pub library_sort_labels: Vec<String>,
     pub confirm_delete: Option<String>,
+    /// Voice (and its number of checkpoints) awaiting delete confirmation.
+    pub confirm_delete_voice: Option<(String, usize)>,
     /// Model being renamed and the new name typed so far.
     pub renaming: Option<(String, String)>,
     /// The Merge page: each slot's voice and strength (1-100), the new name, the voices that can
@@ -514,6 +520,7 @@ impl cosmic::Application for App {
             library_sort: 0,
             library_sort_labels: vec![fl!("library-sort-name"), fl!("library-sort-newest")],
             confirm_delete: None,
+            confirm_delete_voice: None,
             renaming: None,
             blur_pending: None,
             merge_slots: vec![(None, 50.0), (None, 50.0)],
@@ -717,6 +724,7 @@ impl cosmic::Application for App {
                 self.blur_pending = None;
                 self.editing = None;
                 self.confirm_delete = None;
+                self.confirm_delete_voice = None;
                 self.renaming = None;
             }
             Message::Toggle(toggle, value) => self.send_setting(toggle.key(), json!(value)),
@@ -910,6 +918,13 @@ impl cosmic::Application for App {
             }
             Message::AskDeleteModel(name) => self.confirm_delete = Some(name),
             Message::CancelDeleteModel => self.confirm_delete = None,
+            Message::AskDeleteVoice(voice, count) => self.confirm_delete_voice = Some((voice, count)),
+            Message::CancelDeleteVoice => self.confirm_delete_voice = None,
+            Message::ConfirmDeleteVoice => {
+                if let Some((voice, _)) = self.confirm_delete_voice.take() {
+                    self.send("delete_voice", json!({"voice": voice}));
+                }
+            }
             Message::AskRenameModel(name) => {
                 self.renaming = Some((name.clone(), name));
                 let id = RENAME_INPUT_ID.clone();
@@ -1046,6 +1061,23 @@ impl cosmic::Application for App {
                     .secondary_action(
                         widget::button::standard(fl!("cancel"))
                             .on_press(Message::CancelRenameModel),
+                    )
+                    .into(),
+            );
+        }
+        if let Some((voice, count)) = &self.confirm_delete_voice {
+            let count: usize = *count;
+            return Some(
+                widget::dialog()
+                    .title(fl!("delete-voice-title"))
+                    .icon(widget::icon::from_name("user-trash-symbolic").size(48))
+                    .body(fl!("delete-voice-body", voice = voice.clone(), count = count))
+                    .primary_action(
+                        widget::button::destructive(fl!("delete-model-confirm"))
+                            .on_press(Message::ConfirmDeleteVoice),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::CancelDeleteVoice),
                     )
                     .into(),
             );
@@ -1329,6 +1361,7 @@ impl App {
                         | "stream_stopped"
                         | "pitch_analyzed"
                         | "model_deleted"
+                        | "voice_deleted"
                         | "model_renamed"
                         | "model_exported"
                         | "hushwire_downloaded"
@@ -1481,6 +1514,7 @@ pub fn status_text(code: &str, data: &Value) -> String {
         // The toast from the merge response names the voice.
         "model_merged" => String::new(),
         "model_deleted" => fl!("status-model-deleted", name = text("name")),
+        "voice_deleted" => fl!("status-voice-deleted", voice = text("voice")),
         "switching_model" => fl!("status-switching-model", name = text("name")),
         "model_switched" => fl!("status-model-switched", name = text("name")),
         "index_added" => {

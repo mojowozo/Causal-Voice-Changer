@@ -24,7 +24,91 @@ from engine.settings import (
     model_settings_to_save,
     save_pitch_curves,
 )
+from tools.air_fill import AirFill
 from tools.lowpass import OutputLowPass
+
+
+def _band_db(x, lo, hi, sr=48000):
+    spec = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
+    f = np.fft.rfftfreq(len(x), 1 / sr)
+    return 10 * math.log10(spec[(f >= lo) & (f < hi)].mean() + 1e-30)
+
+
+def _voice_like_noise(seconds, sr=48000, seed=0):
+    """Noise whose top bands sit where a real voice's do (EARS median), against 6-9 kHz."""
+    n = int(seconds * sr)
+    spec = np.fft.rfft(np.random.default_rng(seed).standard_normal(n))
+    f = np.fft.rfftfreq(n, 1 / sr)
+    centres = [np.sqrt(a * b) for a, b in zip((9000, 11000, 13000, 16000, 20000), (11000, 13000, 16000, 20000, 24000))]
+    db = np.interp(f, [7000] + centres, [0.0, -2.9, -8.6, -14.9, -19.5, -32.8])
+    db[f < 2000] = -40.0
+    return 0.05 * np.fft.irfft(spec * 10 ** (db / 20), n)
+
+
+class AirFillTests(unittest.TestCase):
+    def run_lpf(self, x, air, block=1920):
+        lpf = OutputLowPass(48000, enabled=True, air=air)
+        return np.concatenate([lpf.process(x[i : i + block].astype(np.float32)) for i in range(0, len(x), block)])
+
+    def test_air_off_is_the_plain_low_pass(self):
+        x = _voice_like_noise(1.0)
+        a = self.run_lpf(x, air=False)
+        lpf = OutputLowPass(48000, enabled=True, air=False)
+        b = np.concatenate([lpf.process(x[i : i + 1920].astype(np.float32)) for i in range(0, len(x), 1920)])
+        np.testing.assert_array_equal(a, b)
+
+    def test_air_restores_the_removed_band_to_the_voices_level(self):
+        x = _voice_like_noise(6.0)
+        plain, filled = self.run_lpf(x, air=False), self.run_lpf(x, air=True)
+        tail = slice(3 * 48000, None)  # after the shape has adapted
+        for lo, hi in ((11000, 13000), (13000, 16000), (16000, 20000)):
+            want = _band_db(x[tail], lo, hi) - _band_db(x[tail], 6000, 9000)
+            got = _band_db(filled[tail], lo, hi) - _band_db(filled[tail], 6000, 9000)
+            self.assertLess(_band_db(plain[tail], lo, hi) - _band_db(plain[tail], 6000, 9000), want - 15)
+            self.assertAlmostEqual(got, want, delta=2.5, msg=f"{lo}-{hi} Hz")
+        # Below the low-pass nothing changes
+        self.assertAlmostEqual(_band_db(filled[tail], 1000, 6000), _band_db(plain[tail], 1000, 6000), delta=0.3)
+
+    def test_silence_stays_silent(self):
+        y = self.run_lpf(np.zeros(48000), air=True)
+        self.assertEqual(float(np.abs(y).max()), 0.0)
+
+    def test_learns_a_brighter_voice(self):
+        fill = AirFill(48000, OutputLowPass(48000).sos)
+        start = fill.shape_db.copy()
+        bright = _voice_like_noise(1.0, seed=1)
+        bright = bright + 0.5 * np.diff(bright, prepend=0.0)  # tilt up
+        for i in range(0, 5 * 48000, 1920):
+            fill.observe(np.roll(bright, i)[:1920])
+        self.assertTrue(np.all(fill.shape_db[:4] > start[:4]))
+
+    def test_a_new_voice_and_a_reset_start_from_the_typical_shape(self):
+        lpf = OutputLowPass(48000, enabled=True, air=True)
+        x = _voice_like_noise(2.0, seed=2)
+        x = x + 0.5 * np.diff(x, prepend=0.0)
+        for i in range(0, len(x) - 1920, 1920):
+            lpf.process(x[i : i + 1920].astype(np.float32))
+        self.assertFalse(np.allclose(lpf.air.shape_db, lpf.air.default_db))
+        lpf.reset_air_shape()
+        np.testing.assert_array_equal(lpf.air.shape_db, lpf.air.default_db)
+        lpf.reset()
+        np.testing.assert_array_equal(lpf.air.shape_db, lpf.air.default_db)
+
+    def test_a_dull_6_to_9_khz_band_teaches_nothing(self):
+        """Loud vowels with almost nothing at 6-9 kHz (where v4's mirror would dominate the ratio)."""
+        fill = AirFill(48000, OutputLowPass(48000).sos)
+        t = np.arange(1920) / 48000
+        vowel = 0.3 * np.sin(2 * np.pi * 220 * t) + 1e-5 * np.sin(2 * np.pi * 14000 * t)
+        for _ in range(200):
+            fill.observe(vowel)
+        np.testing.assert_array_equal(fill.shape_db, fill.default_db)
+
+    def test_44k_device_rate(self):
+        x = _voice_like_noise(2.0)[: 2 * 44100]
+        lpf = OutputLowPass(44100, enabled=True, air=True)
+        y = np.concatenate([lpf.process(x[i : i + 1764].astype(np.float32)) for i in range(0, len(x), 1764)])
+        self.assertTrue(np.isfinite(y).all())
+        self.assertTrue(np.isfinite(lpf.air.shape_db).all())
 
 
 class OutputLowPassTests(unittest.TestCase):

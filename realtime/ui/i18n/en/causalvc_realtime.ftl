@@ -63,8 +63,8 @@ pitch-baseline-detail = Your natural speaking pitch. The curve expands or flatte
 pitch-baseline-learn = Learn (5 s)
 pitch-baseline-learning = Listening… { $seconds } s
 pitch-baseline-start-hint = Start converting to learn your baseline pitch
-output-lpf = High-end low-pass (13 kHz)
-output-lpf-detail = Steep Chebyshev-II rolloff above 10–13 kHz to tame v4 high-end mirroring. Defaults on for v4 and off for antialiased voices.
+output-lpf = High-end reshaping
+output-lpf-detail = Replaces the high-end harmonics with shaped noise to reduce aliasing (on for v4 models by default)
 pitch-offset = Pitch offset (Hz)
 pitch-offset-detail = Hz added to your shifted pitch. A positive offset raises low notes more than high ones, so it narrows your range; a negative one widens it. 0 is off.
 pitch-floor = Pitch floor
@@ -130,6 +130,14 @@ delete-model-body = { $name } and its saved settings (pitch, gains) will be move
 delete-model-confirm = Move to Trash
 cancel = Cancel
 status-model-deleted = Moved { $name } to the Trash
+library-delete-voice = Move this voice and all its checkpoints to the Trash
+library-delete-voice-in-use = Stop converting to delete this voice
+delete-voice-title = Move voice to the Trash?
+delete-voice-body = { $count ->
+    [one] { $voice }, its checkpoint and its saved settings will be moved to the Trash. You can restore them from there.
+   *[other] { $voice }, all { $count } of its checkpoints and its saved settings will be moved to the Trash. You can restore them from there.
+}
+status-voice-deleted = Moved { $voice } to the Trash
 status-switching-model = Loading { $name }… (still converting with the current voice)
 status-model-switched = Switched to { $name }
 error-model-in-use = Stop converting before deleting this model.

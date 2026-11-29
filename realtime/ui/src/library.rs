@@ -207,17 +207,54 @@ pub fn page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         sections.push(widget::text::body(fl!("library-no-match")).into());
     }
     for (voice, members) in groups {
-        let mut section = settings::section().title(fl!(
-            "library-voice",
-            voice = voice,
-            count = members.len()
-        ));
+        let mut section = settings::section().header(voice_header(&voice, members.len(), state, converting_with));
         for model in members {
             section = section.add(model_row(model, state, converting_with));
         }
         sections.push(section.into());
     }
     settings::view_column(sections).into()
+}
+
+/// A voice's title with a button that moves the voice and all its checkpoints to the Trash
+/// (all of them, also those a search hides).
+fn voice_header<'a>(
+    voice: &str,
+    shown: usize,
+    state: &'a State,
+    converting_with: Option<&str>,
+) -> Element<'a, Message> {
+    let space = cosmic::theme::spacing();
+    let checkpoints: Vec<&Model> = state
+        .models
+        .iter()
+        .filter(|model| voice_of(model).eq_ignore_ascii_case(voice))
+        .collect();
+    let in_use = checkpoints
+        .iter()
+        .any(|model| converting_with == Some(model.name.as_str()));
+    let tip = if in_use {
+        fl!("library-delete-voice-in-use")
+    } else {
+        fl!("library-delete-voice")
+    };
+    widget::row::with_capacity(3)
+        .push(
+            widget::text::heading(fl!("library-voice", voice = voice.to_string(), count = shown))
+                .width(Length::Fill),
+        )
+        .push(widget::tooltip(
+            widget::button::icon(widget::icon::from_name("user-trash-symbolic"))
+                .class(cosmic::theme::Button::Destructive)
+                .on_press_maybe(
+                    (!in_use).then(|| Message::AskDeleteVoice(voice.to_string(), checkpoints.len())),
+                ),
+            widget::text::caption(tip),
+            widget::tooltip::Position::Top,
+        ))
+        .spacing(space.space_xs)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 fn model_row<'a>(

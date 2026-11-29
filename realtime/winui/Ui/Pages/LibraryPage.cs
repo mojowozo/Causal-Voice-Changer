@@ -71,7 +71,7 @@ public sealed class LibraryPage : PageBase
         else if (groups.Count == 0) _groups.Children.Add(Build.Text(S.LibraryNoMatch));
         foreach (var (voice, models) in groups)
         {
-            var section = new SettingsSection(S.LibraryVoice(voice, models.Count));
+            var section = new SettingsSection(S.LibraryVoice(voice, models.Count), VoiceDeleteButton(voice, state, convertingWith));
             foreach (var model in models) section.Add(ModelRow(model, state, convertingWith));
             _groups.Children.Add(section);
         }
@@ -103,6 +103,35 @@ public sealed class LibraryPage : PageBase
         };
         ToolTipService.SetToolTip(row, model.Name);
         return row;
+    }
+
+    /// Moves the voice and all its checkpoints (also those a search hides) to the Recycle Bin.
+    Border VoiceDeleteButton(string voice, EngineState state, string? convertingWith)
+    {
+        var checkpoints = state.Models
+            .Where(model => string.Equals(Library.VoiceOf(model), voice, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        bool inUse = checkpoints.Any(model => model.Name == convertingWith);
+        string tip = inUse ? S.LibraryDeleteVoiceInUse : S.LibraryDeleteVoice;
+        var delete = Build.IconButton("\uE74D", tip, async (_, _) => await DeleteVoice(voice, checkpoints.Count));
+        ((FontIcon)delete.Content).Foreground = Build.CriticalBrush;
+        delete.IsEnabled = !inUse;
+        return Tip(delete, tip);
+    }
+
+    async Task DeleteVoice(string voice, int count)
+    {
+        var dialog = new ContentDialog
+        {
+            XamlRoot = Host.XamlRoot,
+            Title = S.DeleteVoiceTitle,
+            Content = Build.Text(S.DeleteVoiceBody(voice, count)),
+            PrimaryButtonText = S.DeleteModelConfirm,
+            CloseButtonText = S.Cancel,
+            DefaultButton = ContentDialogButton.Close,
+        };
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            Host.Send("delete_voice", new JsonObject { ["voice"] = voice });
     }
 
     static Border Tip(UIElement child, string tip)

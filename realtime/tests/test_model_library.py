@@ -421,6 +421,59 @@ class CheckpointVoiceTest(ModelFolders):
             engine.delete_model("Kira-early")
         self.assertEqual(self.voice(engine, "Kira")["checkpoint"], "Kira-10000s")
 
+    def test_deleting_a_voice_trashes_its_folder_and_forgets_its_settings(self):
+        engine = self.engine(selected="Kira-2000s")
+        engine.update_settings({"pitch": 3.0})
+        engine.flush_model_settings_save(force=True)
+        with mock.patch.object(core, "move_to_trash", side_effect=self.trash) as trash:
+            engine.delete_voice("kira")  # any case
+        self.assertEqual([call.args[0] for call in trash.call_args_list], [(self.root / "Kira").resolve()])
+        self.assertFalse((self.root / "Kira").exists())
+        self.assertEqual([model.name for model in engine.models], ["Alto", "Bass", "Tenor"])
+        self.assertNotIn(engine.settings.model_name, ("Kira-1000s", "Kira-2000s", "Kira-10000s"))
+        self.assertNotIn("Kira", engine.voice_settings)
+        self.assertNotIn("Kira", self.saved_voice_settings())
+        self.assertIn(("status", {"code": "voice_deleted", "voice": "Kira", "count": 3}), engine.events)
+
+    def test_a_voice_folder_holding_other_files_keeps_them(self):
+        (self.root / "Kira" / "notes.txt").write_text("mine")
+        engine = self.engine()
+        with mock.patch.object(core, "move_to_trash", side_effect=self.trash) as trash:
+            engine.delete_voice("Kira")
+        self.assertEqual(trash.call_count, 3)  # each checkpoint, not the folder
+        self.assertEqual([path.name for path in (self.root / "Kira").iterdir()], ["notes.txt"])
+        self.assertNotIn("Kira", [group.name for group in engine.voice_groups])
+
+    def test_loose_checkpoints_are_trashed_one_by_one(self):
+        voice_files.write_cvc(self.root / "Solo-500s.cvc", "Solo-500s", "Solo", b"decoder")
+        voice_files.write_cvc(self.root / "Solo-1500s.cvc", "Solo-1500s", "Solo", b"decoder")
+        engine = self.engine()
+        with mock.patch.object(core, "move_to_trash", side_effect=self.trash) as trash:
+            engine.delete_voice("Solo")
+        self.assertEqual(sorted(call.args[0].name for call in trash.call_args_list), ["Solo-1500s.cvc", "Solo-500s.cvc"])
+        self.assertTrue(self.root.is_dir())
+        self.assertEqual([model.name for model in engine.models][:2], ["Alto", "Bass"])
+
+    def test_a_voice_cannot_be_deleted_while_converting_with_it(self):
+        engine = self.engine(selected="Kira-1000s")
+        engine.running = True
+        with mock.patch.object(core, "move_to_trash") as trash:
+            with self.assertRaises(core.EngineError) as raised:
+                engine.delete_voice("Kira")
+        self.assertEqual(raised.exception.code, "model_in_use")
+        trash.assert_not_called()
+
+    def test_voice_delete_failures_and_unknown_voices_are_reported(self):
+        engine = self.engine()
+        with self.assertRaises(core.EngineError) as raised:
+            engine.delete_voice("Nobody")
+        self.assertEqual(raised.exception.code, "no_model")
+        with mock.patch.object(core, "move_to_trash", side_effect=TrashError("no trash")):
+            with self.assertRaises(core.EngineError) as raised:
+                engine.delete_voice("Kira")
+        self.assertEqual(raised.exception.code, "delete_failed")
+        self.assertEqual(len(list((self.root / "Kira").glob("*.cvc"))), 3)
+
     def test_switching_checkpoints_while_converting_swaps_only_the_voice(self):
         engine = self.engine(selected="Kira-10000s")
         engine.settings.pitch = 4.0
