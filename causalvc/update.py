@@ -44,9 +44,9 @@ def asset_suffix(platform: str = sys.platform) -> str | None:
     return None
 
 
-def parse_version(text: str) -> tuple[int, int, int] | None:
-    m = re.match(r"^v?(\d+)\.(\d+)(?:\.(\d+))?", (text or "").strip())
-    return (int(m[1]), int(m[2]), int(m[3] or 0)) if m else None
+def parse_version(text: str) -> tuple[int, int, int, int] | None:
+    m = re.match(r"^v?(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?", (text or "").strip())
+    return (int(m[1]), int(m[2]), int(m[3] or 0), int(m[4] or 0)) if m else None
 
 
 def is_newer(candidate: str, current: str) -> bool:
