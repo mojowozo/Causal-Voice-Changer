@@ -26,7 +26,7 @@ INPUT_SOURCES = ("microphone", "file")
 RECORDING_MODES = ("separate", "mix", "stereo")
 #: Output-level indicator targets (tools/loudness.py TARGETS_LUFS).
 LOUDNESS_TARGETS = ("voice_chat", "streaming")
-#: Input noise reduction: Hushwire (Amazon Voice Focus, ~53 ms) or RNNoise (20 ms).
+#: Input noise reduction: Hushwire (Amazon Voice Focus, ~31 ms) or RNNoise (20 ms).
 INPUT_DENOISE_METHODS = ("hushwire", "rnnoise")
 #: The largest pitch offset, in Hz, either way, and the highest pitch floor/ceiling (0 = off).
 PITCH_OFFSET_LIMIT = 300.0
@@ -125,8 +125,10 @@ class EngineSettings:
     output_device: str = ""
     monitor_device: str | None = None
     #: Seconds of audio converted at a time; a multiple of 10 ms (20 ms for custom 50 Hz encoders).
-    #: Delay is the model's 50 ms (60 ms at 50 Hz) plus one block.
-    block_time: float = 0.04
+    #: Delay is the model's 50 ms (60 ms at 50 Hz) plus one block. The output doesn't depend on the
+    #: block length, so the shortest block the GPU keeps up with is best: 20 ms with Fast GPU replay
+    #: (an RTX 5050 converts it in under 5 ms). Without replay, slower GPUs may need 40 ms or more.
+    block_time: float = 0.02
     #: ASIO buffer size to ask the driver for, in samples; 0 keeps the driver's own setting.
     asio_buffer: int = 0
     #: Universal microphone noise gate threshold in dBFS (-60 = off).

@@ -241,7 +241,7 @@ static class S
     public const string DenoiseMethod = "Noise reduction model";
     public const string DenoiseMethodHushwire = "Hushwire (Amazon Voice Focus)";
     public const string DenoiseMethodRnnoise = "RNNoise";
-    public const string DenoiseHushwireReady = "Strongest cleanup, keeps the voice natural. Adds about 55 ms of delay.";
+    public const string DenoiseHushwireReady = "Strongest cleanup, keeps the voice natural. Adds about 31 ms of delay.";
     public const string DenoiseHushwireNeedsDownload = "Hushwire's model comes from Amazon and is downloaded once, after you accept. Until then your mic isn't denoised.";
     public const string DenoiseHushwireDownloading = "Downloading Hushwire's model\u2026";
     public const string DenoiseHushwireFailed = "Hushwire's model could not be downloaded. Check your connection and try again.";

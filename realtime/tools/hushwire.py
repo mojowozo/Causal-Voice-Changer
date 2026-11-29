@@ -1,8 +1,12 @@
 """Hushwire noise suppression (Amazon Voice Focus) for the engine.
 
 A Python port of Hushwire's ``vf-core`` (https://github.com/mojowozo/Hushwire):
-the model is a self-contained WebAssembly module, run here with wasmtime and
-driven in 128-frame quanta exactly like the Chime SDK's AudioWorklet does.
+the model is a self-contained WebAssembly module, run here with wasmtime. The
+Chime SDK's AudioWorklet feeds it 128-frame quanta through a ring buffer that
+regroups them into the model's 10 ms chunks, which costs 1024 frames (21 ms) of
+delay, plus 128 more when a block isn't whole quanta. The engine's blocks are
+always whole 10 ms chunks, so ``Hushwire`` hands each chunk to the model
+directly: the same output, 24 ms sooner.
 
 The model is Amazon's proprietary software and is never bundled. It is fetched
 from Amazon's CDN only after the user accepts ``DOWNLOAD_NOTICE``, and is kept
@@ -131,7 +135,8 @@ def _module(path):
 
 
 class _VoiceFocus:
-    """One mono 48 kHz model instance, one 128-frame quantum at a time (vf-core's VoiceFocus)."""
+    """One mono 48 kHz model instance: ``chunk`` takes 10 ms chunks directly; ``quantum`` takes
+    128-frame quanta through the SDK's ring buffer (vf-core's VoiceFocus)."""
 
     def __init__(self, path):
         engine, module = _module(path)
@@ -174,9 +179,20 @@ class _VoiceFocus:
             self._receive(store, self.buffer, self.chunk_ptr)
         return output
 
+    def chunk(self, samples):
+        """Clean one 10 ms chunk (480 float32 samples) directly, without the SDK's ring buffer.
+        Returns the cleaned chunk with the model's polarity (inverted)."""
+        store = self.store
+        self.memory.write(store, samples.astype("<f4", copy=False).tobytes(), self.chunk_ptr)
+        if self.enabled:
+            self._process(store, self.processor, self.chunk_ptr)
+        end = self.chunk_ptr + PROCESS_FRAMES * 4
+        return np.frombuffer(self.memory.read(store, self.chunk_ptr, end), dtype="<f4")
+
 
 def _buffer_delay(path):
-    """Frames of the model's buffering path, measured with an impulse (vf-core's latency_samples)."""
+    """Frames of the SDK's 128-frame buffering path, measured with an impulse (vf-core's
+    latency_samples). ``Hushwire`` no longer uses that path; the tests compare against it."""
     model = _VoiceFocus(path)
     model.enabled = False
     at = SAMPLE_RATE // 5  # after the buffers have settled; the first chunks behave differently
@@ -192,8 +208,9 @@ def _buffer_delay(path):
 class Hushwire:
     """Streaming noise suppression for consecutive 48 kHz blocks of any length.
 
-    Voice Focus outputs inverted polarity; ``process`` corrects it, so the
-    result lines up with the dry signal apart from ``delay_frames``.
+    Whole 10 ms chunks go straight to the model (see the module docstring). Voice Focus
+    outputs inverted polarity; ``process`` corrects it, so the result lines up with the dry
+    signal apart from ``delay_frames``.
     """
 
     def __init__(self, variant=DEFAULT_VARIANT):
@@ -205,29 +222,31 @@ class Hushwire:
         self.variant = variant
         self._model = _VoiceFocus(path)
         self._pending = np.zeros(0, dtype=np.float32)
-        #: Processed samples not yet handed out; starts with one quantum of zeros so any
-        #: block size can be served (set to empty on the first call when blocks are whole quanta).
+        #: Cleaned samples not yet handed out; starts with one chunk of zeros when blocks
+        #: aren't whole chunks, so any block size can be served (set on the first call).
         self._ready = None
-        self._buffer_frames = _buffer_delay(path)
         self.delay_frames = None
 
-    def delay_seconds(self, block_frames):
+    @staticmethod
+    def delay_seconds(block_frames):
         """Total delay for blocks of ``block_frames`` samples."""
-        pad = 0 if block_frames % QUANTUM == 0 else QUANTUM
-        return (pad + self._buffer_frames + MODEL_DELAY_FRAMES) / SAMPLE_RATE
+        pad = 0 if block_frames % PROCESS_FRAMES == 0 else PROCESS_FRAMES
+        return (pad + MODEL_DELAY_FRAMES) / SAMPLE_RATE
 
     def process(self, audio):
         audio = np.asarray(audio, dtype=np.float32)
         if self._ready is None:
-            pad = 0 if audio.shape[0] % QUANTUM == 0 else QUANTUM
+            pad = 0 if audio.shape[0] % PROCESS_FRAMES == 0 else PROCESS_FRAMES
             self._ready = np.zeros(pad, dtype=np.float32)
-            self.delay_frames = pad + self._buffer_frames + MODEL_DELAY_FRAMES
-        pending = np.concatenate([self._pending, audio])
-        whole = pending.shape[0] - pending.shape[0] % QUANTUM
-        cleaned = [self._model.quantum(pending[i : i + QUANTUM]) for i in range(0, whole, QUANTUM)]
-        self._pending = pending[whole:]
+            self.delay_frames = pad + MODEL_DELAY_FRAMES
+        pending = np.concatenate([self._pending, audio]) if self._pending.size else audio
+        whole = pending.shape[0] - pending.shape[0] % PROCESS_FRAMES
+        cleaned = [self._model.chunk(pending[i : i + PROCESS_FRAMES]) for i in range(0, whole, PROCESS_FRAMES)]
+        self._pending = pending[whole:].copy()
         ready = np.concatenate([self._ready, *cleaned])
-        if ready.shape[0] < audio.shape[0]:  # only if the block size changed mid-stream
+        # Blocks are meant to keep one length; a change mid-stream is served, padded, but
+        # ``delay_frames`` keeps describing the first length.
+        if ready.shape[0] < audio.shape[0]:
             ready = np.concatenate([np.zeros(audio.shape[0] - ready.shape[0], dtype=np.float32), ready])
         self._ready = ready[audio.shape[0] :]
         return -ready[: audio.shape[0]]

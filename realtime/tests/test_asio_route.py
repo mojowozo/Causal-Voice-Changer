@@ -21,6 +21,16 @@ WASAPI_MIC = 2
 WASAPI_SPEAKERS = 3
 
 
+
+def prime_output(engine, stream, frames, channels):
+    """One callback of silence, so the next audio follows on (the first audio a stream plays fades in)."""
+    engine.output_queue.write(np.zeros((frames, 1), dtype=np.float32))
+    if engine.monitor_queue is not None:
+        engine.monitor_queue.write(np.zeros((frames, 1), dtype=np.float32))
+    stream.options["callback"](np.zeros((frames, 2), np.float32), np.zeros((frames, channels), np.float32), frames, None, None)
+    if engine.native_input_fifo is not None:
+        engine.native_input_fifo.clear()
+
 class FakeStream:
     def __init__(self, kind, **options):
         self.kind = kind
@@ -140,6 +150,7 @@ class AsioRouteTest(AsioCase):
 
         # Input goes to the inference FIFO; queued output goes to channels 5 and 6.
         frames = 64
+        prime_output(engine, stream, frames, 6)
         engine.output_queue.write(np.full((frames, 1), 0.5, dtype=np.float32))
         indata = np.full((frames, 2), 0.25, dtype=np.float32)
         outdata = np.ones((frames, 6), dtype=np.float32)
@@ -159,6 +170,7 @@ class AsioRouteTest(AsioCase):
         stream = self.sd.opened[0]
         self.assertIs(engine.monitor_stream, stream)
         frames = 32
+        prime_output(engine, stream, frames, 6)
         engine.output_queue.write(np.full((frames, 1), 0.5, dtype=np.float32))
         engine.monitor_queue.write(np.full((frames, 1), 0.25, dtype=np.float32))
         outdata = np.ones((frames, 6), dtype=np.float32)

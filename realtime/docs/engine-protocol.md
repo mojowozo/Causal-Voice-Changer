@@ -105,7 +105,7 @@ translate by `code`.
 | `asio_buffer` | 0, 32, 64, 96, 128, 192, 256, 512, 1024 or 2048 | restart; the ASIO buffer to ask the driver for, in samples. 0 (default) uses the driver's current size, read at start. PortAudio rounds to a size the driver accepts (state `asio.sizes`) |
 | `cuda_graphs` | bool (default true) | restart: replay each block's recorded GPU work (a CUDA graph), about twice as fast and steadier; the stream then starts from four seconds of recorded silence. Where recording fails the voice converts block by block, and the log says so |
 | `input_denoise` | bool | live: noise reduction on the input, with `input_denoise_method` |
-| `input_denoise_method` | `"hushwire"` (default) or `"rnnoise"` | live: Hushwire (Amazon Voice Focus, adds ~53–55 ms; needs its model, state `hushwire`) or RNNoise (adds 20 ms, state `rnnoise`). A denoiser that can't run leaves the input alone |
+| `input_denoise_method` | `"hushwire"` (default) or `"rnnoise"` | live: Hushwire (Amazon Voice Focus, adds ~31 ms; needs its model, state `hushwire`) or RNNoise (adds 20 ms, state `rnnoise`). A denoiser that can't run leaves the input alone |
 | `loudness_target` | `"voice_chat"` \| `"streaming"` | live (default `"voice_chat"`): the output-level target, -21 or -16 LUFS (see [Output level](#output-level)) |
 | `recording_folder` | string | live |
 | `recording_mode` | `"separate"` \| `"mix"` \| `"stereo"` | live (next recording) |
@@ -192,6 +192,7 @@ WASAPI converts to the model's 48 kHz when the Windows mixer runs at another rat
 | `update` | [Update](#updates), after every change |
 
 Status codes: `importing_model`, `model_imported` (`names`), `model_exported` (`name`, `path`), `merging_models`, `model_merged` (`name`), `hushwire_downloaded`, `model_deleted` (`name`), `voice_deleted` (`voice`, `count`), `model_renamed` (`name`, `new_name`), `preparing`, `loading_model`, `checkpoint_switched` (`name`), `preparing_inference`,
+`block_time_raised` (`block_time`: without Fast GPU replay the device could not keep up, so the chunk was lengthened and saved),
 `starting_audio`, `conversion_started`, `passthrough_started`,
 `conversion_stopped`, `passthrough_stopped`, `settings_changed`,
 `stream_stopped` (the audio device went away), `file_selected` (`name`),

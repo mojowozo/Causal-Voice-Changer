@@ -15,6 +15,7 @@ JACK worker, and the file decoder only touch the audio buffers and the
 
 import gc
 import json
+import math
 import os
 import queue
 import shutil
@@ -59,7 +60,7 @@ from engine.settings import (
 )
 from engine.version import APP_TITLE, BUILD_LABEL
 from infer import causalvc_backend
-from tools.audio_fifo import AudioFrameFifo, enqueue_latest
+from tools.audio_fifo import AudioFrameFifo, BlockQueue, OutputSeam, enqueue_latest
 from tools.audio_routing import (
     ASIO_API,
     check_options,
@@ -112,6 +113,11 @@ BACKLOG_SILENCE_PEAK = 1e-3
 BACKLOG_RAMP_SAMPLES = 96
 #: Smooth cosine crossfade applied on the first block after hot-swapping voices (10 ms at 48 kHz).
 SWAP_FADE_SAMPLES = 480
+#: Without Fast GPU replay, the share of a chunk's length its conversion may take before the chunk
+#: is lengthened (the rest is left for denoising, the output effects and scheduling).
+FIT_BLOCK_SHARE = 0.6
+FIT_BLOCK_MAX_SECONDS = 0.2
+BLOCK_STEP_FRAMES = 960
 #: Gentle subsonic/plosive high-pass cutoff for VC input (keeps 32 Hz vocal fry harmonics intact).
 INPUT_HPF_HZ = 45.0
 #: How often a growing underrun count is logged.
@@ -1282,6 +1288,41 @@ class RealtimeEngine:
         graph = getattr(self.voice, "uses_cuda_graph", None)
         if self.settings.cuda_graphs and graph is not None:
             printt("CUDA graph: %s", "in use" if graph else "not available here; converting block by block")
+        if not graph:
+            self.fit_block_to_device(multiple)
+
+    def fit_block_to_device(self, multiple):
+        """Without Fast GPU replay a short chunk can take most of its own length to convert (an RTX
+        5050: 11.5 ms of a 20 ms chunk), and a slower device none of it: then the output runs dry
+        every chunk. Time a few chunks and lengthen the chunk until conversion fits in 60% of it."""
+        if not hasattr(self.voice, "process"):
+            return
+        silence = torch.zeros(self.block_frame, device=self.config.device)
+        times = []
+        for _ in range(6):
+            start = time.perf_counter()
+            self.voice.process(silence).cpu()  # .cpu() waits for the device
+            times.append(time.perf_counter() - start)
+        self.voice.reset_stream_state()
+        took = sorted(times[1:])[len(times[1:]) // 2]
+        block_seconds = self.block_frame / self.samplerate
+        if took <= FIT_BLOCK_SHARE * block_seconds:
+            return
+        multiple = max(multiple, BLOCK_STEP_FRAMES)  # the apps' chunk steps (20 ms)
+        frames = int(math.ceil(took / FIT_BLOCK_SHARE * self.samplerate / multiple)) * multiple
+        frames = min(frames, int(FIT_BLOCK_MAX_SECONDS * self.samplerate) // multiple * multiple)
+        if frames <= self.block_frame:
+            return
+        printt(
+            "Chunk raised from %d to %d ms: this device takes %.1f ms to convert a %d ms chunk without Fast GPU replay",
+            round(1000 * block_seconds), round(1000 * frames / self.samplerate), 1000 * took, round(1000 * block_seconds),
+        )
+        self.block_frame = frames
+        self.settings.block_time = frames / self.samplerate
+        self.input_wav = torch.zeros(2 * self.block_frame, device=self.config.device, dtype=torch.float32)
+        self.input_wav_denoise = self.input_wav.clone()
+        self.voice.warm(self.block_frame)
+        self.status("block_time_raised", block_time=self.settings.block_time)
 
     def start_stream(self):
         if self.running:
@@ -1332,7 +1373,7 @@ class RealtimeEngine:
         self.output_queue = (
             AudioFrameFifo(1, max_frames=self.block_frame * 4)
             if native
-            else queue.Queue(maxsize=3)
+            else BlockQueue(maxsize=3)
         )
         self.output_stream = sd.OutputStream(
             callback=self.watch_asio(self.output_api, self.output_audio_callback),
@@ -1559,40 +1600,53 @@ class RealtimeEngine:
         self.native_worker_wakeup.set()
 
     def output_audio_callback(self, outdata, frames, times, status):
-        block = self.read_audio_target(self.output_queue, frames)
+        block, dropped = self.read_audio_target(self.output_queue, frames)
         if block is not None:
             self.output_flowing = True
         if self.output_flowing and self.running and (block is None or block.shape[0] < frames):
             self.output_underruns += 1
-        self.write_output_block(outdata, block)
+        mono = self.write_output_block(outdata, block, frames, skipped=bool(dropped))
         # Use the real device callback timeline for recording.  The output
         # can be delayed by the engine's buffers, which is intentionally preserved.
-        if block is None:
-            self.recorder.enqueue("output", np.zeros(frames, dtype=np.float32))
-        else:
-            self.recorder.enqueue("output", block[:, 0])
+        self.recorder.enqueue("output", mono)
 
     @staticmethod
     def read_audio_target(target, frames):
+        """(the next audio or None, frames or blocks dropped before it), read in one step."""
         if target is None:
-            return None
+            return None, 0
         if isinstance(target, AudioFrameFifo):
-            return target.read(frames)
-        try:
-            block = target.get_nowait()
-        except queue.Empty:
-            return None
-        if block.ndim == 1:
+            return target.read_with_dropped(frames)
+        if isinstance(target, BlockQueue):
+            block, dropped = target.get_with_dropped()
+        else:
+            dropped = 0
+            try:
+                block = target.get_nowait()
+            except queue.Empty:
+                block = None
+        if block is not None and block.ndim == 1:
             block = block[:, None]
-        return block
+        return block, dropped
 
-    def write_output_block(self, outdata, block):
+    def play_seam(self, role, target, block, frames, skipped=False):
+        """What to play from ``block`` (read from ``target``): faded where the audio broke off or
+        skipped ahead, so an underrun or a dropped block is not a click. Audio callbacks only."""
+        seams = self.__dict__.setdefault("_play_seams", {})
+        entry = seams.get(role)
+        if entry is None or entry[0] is not target:  # a new stream's queue starts from silence
+            entry = (target, OutputSeam())
+            seams[role] = entry
+        mono = None if block is None else (block[:, 0] if block.ndim == 2 else block)
+        return entry[1].apply(mono, frames, skipped)
+
+    def write_output_block(self, outdata, block, frames=None, skipped=False):
+        """Fill the output with the next audio (faded at gaps); returns the mono samples played."""
         outdata.fill(0)
-        if block is None:
-            return
-        sample_count = min(outdata.shape[0], block.shape[0])
-        mono = block[:sample_count, 0] if block.ndim == 2 else block[:sample_count]
-        scatter_mono(outdata, mono, self.output_selectors)
+        frames = outdata.shape[0] if frames is None else frames
+        mono = self.play_seam("output", self.output_queue, block, frames, skipped)
+        scatter_mono(outdata, mono[: outdata.shape[0]], self.output_selectors)
+        return mono
 
     def start_monitor_stream(self):
         if self.monitor_shares_asio:
@@ -1638,11 +1692,10 @@ class RealtimeEngine:
 
     def write_monitor_block(self, outdata, frames):
         """Write the next monitor audio to its channels, leaving the others."""
-        block = self.read_audio_target(self.monitor_queue, frames)
-        if block is None:
-            return
-        sample_count = min(frames, block.shape[0])
-        mono = block[:sample_count, 0] if block.ndim == 2 else block[:sample_count]
+        block, dropped = self.read_audio_target(self.monitor_queue, frames)
+        mono = self.play_seam("monitor", self.monitor_queue, block, frames, bool(dropped))
+        if block is None and not mono.any():
+            return  # nothing to fade out either: leave the channels alone
         scatter_mono(outdata, mono, self.monitor_selectors)
 
     def stop(self):

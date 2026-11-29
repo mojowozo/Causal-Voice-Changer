@@ -46,14 +46,17 @@ run voices on the processor: set Chunk to 60 ms or more.
   their .cvc (about 12 MB more); for an older voice the row says it has none,
   and `python -m causalvc.index VOICE.cvc ... --audio FOLDER` adds one from
   its audio.
-- **Chunk**: how much audio is converted at a time, in steps of 20 ms. Delay is
-  the model's fixed 60 ms plus one chunk, plus the sound card's buffers.
+- **Chunk**: how much audio is converted at a time, in steps of 20 ms (20 ms by
+  default). Delay is the model's fixed 50 ms (60 ms for voices with a 50 Hz
+  encoder) plus one chunk, plus the sound card's buffers. A longer chunk
+  doesn't sound any different; raise it only if the output drops out (the log
+  reports output underruns), as can happen with Fast GPU replay off.
 - **Fast GPU replay** (Performance, on by default): the model's GPU work for a
   chunk is recorded once and replayed for every chunk after, about twice as fast
   and much steadier (an RTX 5050 converts a 20 ms chunk in 4.4 ms instead of
   9.7 ms). Turn it off if a graphics card converts wrongly or not at all with it.
 - **Input noise reduction**: [Hushwire](https://github.com/mojowozo/Hushwire)
-  (Amazon Voice Focus; the default, strongest, adds about 55 ms) or RNNoise
+  (Amazon Voice Focus; the default, strongest, adds about 31 ms) or RNNoise
   (lighter, adds 20 ms). Hushwire's model is Amazon's and isn't included: the
   app asks before downloading it once from Amazon, and shares it with the
   Hushwire plugin if that's installed.

@@ -178,5 +178,88 @@ class UnderrunCounterTest(unittest.TestCase):
         self.assertEqual(self.engine.output_underruns, 0)
 
 
+
+class OutputGapTest(unittest.TestCase):
+    """An output that runs dry, or skips ahead past dropped frames, glides instead of clicking."""
+
+    def setUp(self):
+        self.engine = engine_with_fifo(block_time=0.02)
+        self.engine.output_selectors = None
+        self.engine.recorder = type("Recorder", (), {"enqueue": lambda *_: None})()
+        self.tone = (0.5 * np.sin(np.arange(48000) * 2 * np.pi * 220 / RATE)).astype(np.float32)
+
+    def play(self, frames):
+        outdata = np.zeros((frames, 1), np.float32)
+        self.engine.output_audio_callback(outdata, frames, None, None)
+        return outdata[:, 0]
+
+    def largest_step(self, played):
+        return float(np.max(np.abs(np.diff(played))))
+
+    def test_an_underrun_and_the_recovery_have_no_step(self):
+        fifo = self.engine.output_queue
+        smooth = float(np.max(np.abs(np.diff(self.tone))))  # the tone's own largest sample step
+        fifo.write(self.tone[:960])
+        played = [self.play(256) for _ in range(5)]  # the 5th callback finds only 192 frames
+        fifo.write(self.tone[2000:2960])  # audio resumes mid-waveform
+        played += [self.play(256) for _ in range(3)]
+        played = np.concatenate(played)[300:]  # after the stream's own first fade-in
+        self.assertGreater(self.engine.output_underruns, 0)
+        self.assertLess(self.largest_step(played), 2 * smooth)
+
+    def test_frames_dropped_from_a_full_queue_are_blended_over(self):
+        fifo = self.engine.output_queue
+        smooth = float(np.max(np.abs(np.diff(self.tone))))
+        fifo.write(self.tone[:512])
+        played = [self.play(256)]
+        fifo.write(self.tone[1000 : 1000 + fifo.max_frames])  # overflows: the oldest frames are dropped
+        played += [self.play(256) for _ in range(3)]
+        played = np.concatenate(played)[100:]
+        self.assertLess(self.largest_step(played), 2 * smooth)
+
+
+class FitBlockTest(unittest.TestCase):
+    """Without Fast GPU replay, a chunk the device can't convert in time is lengthened."""
+
+    def engine(self, seconds_per_block):
+        import torch
+
+        engine = engine_with_fifo(block_time=0.02)
+        engine.config = type("Config", (), {"device": "cpu"})()
+        engine.status = lambda *_, **__: None
+        calls = []
+
+        class Voice:
+            def process(self, block):
+                calls.append(block.shape[0])
+                core.time.sleep(seconds_per_block)
+                return block
+
+            def reset_stream_state(self):
+                pass
+
+            def warm(self, frames):
+                calls.append(("warm", frames))
+
+        engine.voice = Voice()
+        engine.calls = calls
+        engine.input_wav = torch.zeros(2 * engine.block_frame)
+        return engine
+
+    def test_a_device_that_keeps_up_keeps_its_chunk(self):
+        engine = self.engine(0.002)
+        engine.fit_block_to_device(480)
+        self.assertEqual(engine.block_frame, 960)
+        self.assertAlmostEqual(engine.settings.block_time, 0.02)
+
+    def test_a_slow_device_gets_a_longer_chunk(self):
+        engine = self.engine(0.018)  # 18 ms for a 20 ms chunk: needs 30 ms at 60%
+        engine.fit_block_to_device(480)
+        self.assertGreaterEqual(engine.block_frame, 1440)
+        self.assertEqual(engine.block_frame % 960, 0)  # whole 20 ms steps, as the apps offer
+        self.assertAlmostEqual(engine.settings.block_time, engine.block_frame / RATE)
+        self.assertEqual(engine.input_wav.shape[0], 2 * engine.block_frame)
+        self.assertIn(("warm", engine.block_frame), engine.calls)
+
 if __name__ == "__main__":
     unittest.main()

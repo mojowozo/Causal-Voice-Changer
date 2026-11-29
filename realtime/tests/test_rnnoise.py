@@ -125,11 +125,25 @@ class DenoiserSelectionTest(unittest.TestCase):
 @unittest.skipUnless(hushwire.available() and hushwire.model_ready(), "Hushwire's model is not downloaded")
 class HushwireTest(unittest.TestCase):
     def test_delay_matches_hushwire(self):
-        # 100 ms blocks are not whole 128-frame quanta: one quantum of padding, like Hushwire's plugin.
+        # Whole 10 ms chunks (every engine block) go straight to the model: only its own delay.
         engine = denoising_engine("hushwire")
-        self.assertEqual(round(engine.active_denoiser.delay_seconds(engine.block_frame) * RATE), 2651)
-        # Whole quanta (the default 40 ms blocks) need none.
-        self.assertEqual(round(hushwire.Hushwire().delay_seconds(1920) * RATE), 2523)
+        self.assertEqual(round(engine.active_denoiser.delay_seconds(engine.block_frame) * RATE), hushwire.MODEL_DELAY_FRAMES)
+        self.assertEqual(round(hushwire.Hushwire.delay_seconds(960) * RATE), 1499)
+        # Other block sizes wait for one chunk of padding.
+        self.assertEqual(round(hushwire.Hushwire.delay_seconds(1000) * RATE), 1499 + 480)
+
+    def test_direct_chunks_match_the_sdk_ring_buffer_path(self):
+        # The SDK's 128-frame path gives the same cleaned audio, only later by its ring buffer.
+        speech = voice_like(3.0) + (np.random.default_rng(1).standard_normal(3 * RATE) * 0.01).astype(np.float32)
+        sdk = hushwire._VoiceFocus(hushwire.model_path())
+        quantum = hushwire.QUANTUM
+        via_sdk = -np.concatenate([sdk.quantum(speech[i : i + quantum]) for i in range(0, speech.shape[0] - quantum + 1, quantum)])
+        denoiser = hushwire.Hushwire()
+        direct = np.concatenate([denoiser.process(speech[i : i + 960]) for i in range(0, speech.shape[0] - 959, 960)])
+        lag = hushwire._buffer_delay(hushwire.model_path())
+        self.assertEqual(lag, 1024)
+        n = min(direct.shape[0], via_sdk.shape[0] - lag)
+        np.testing.assert_allclose(via_sdk[lag : lag + n], direct[:n], atol=1e-6)
 
     def test_blocks_of_any_size_line_up(self):
         # With the network bypassed the model is a pure delay, so an impulse shows the
