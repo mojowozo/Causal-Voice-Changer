@@ -76,6 +76,23 @@ public sealed partial class MainWindow : Window, IHost
 
     // -- window ---------------------------------------------------------------
 
+    void OnPageTapped(object sender, Microsoft.UI.Xaml.Input.TappedRoutedEventArgs args)
+    {
+        // Compact NumberBox arrows disappear when its editor loses focus.
+        if (Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(Content.XamlRoot) is not TextBox)
+            return;
+
+        for (var node = args.OriginalSource as DependencyObject; node != null && node != sender;
+             node = VisualTreeHelper.GetParent(node))
+        {
+            if (node is TextBox or NumberBox or ComboBox or ToggleSwitch
+                or Microsoft.UI.Xaml.Controls.Primitives.ButtonBase
+                or Microsoft.UI.Xaml.Controls.Primitives.RangeBase)
+                return;
+        }
+        PageHost.Focus(FocusState.Programmatic);
+    }
+
     void SetUpWindow()
     {
         // Desktop acrylic, as in the voice changer: a blur of whatever is behind the window.
