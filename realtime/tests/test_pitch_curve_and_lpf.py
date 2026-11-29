@@ -135,10 +135,15 @@ class PitchCurveTests(unittest.TestCase):
         torch.testing.assert_close(streamed, full, atol=1e-5, rtol=1e-5)
 
     def test_pitch_meter_helper(self):
-        meter = torch.zeros(2)
+        meter = torch.zeros(3)
         update_pitch_meter(meter, torch.tensor([0.0, 100.0, 140.0]), torch.tensor([0.0, 200.0, 280.0]))
         self.assertAlmostEqual(float(meter[0]), 120.0, places=4)
         self.assertAlmostEqual(float(meter[1]), 240.0, places=4)
+        # Hold across 5 consecutive 3-frame (30 ms) unvoiced blocks (150 ms total), clear on the 6th
+        for _ in range(5):
+            update_pitch_meter(meter, torch.zeros(3), torch.zeros(3))
+            self.assertAlmostEqual(float(meter[0]), 120.0, places=4)
+            self.assertAlmostEqual(float(meter[1]), 240.0, places=4)
         update_pitch_meter(meter, torch.zeros(3), torch.zeros(3))
         self.assertEqual(float(meter[0]), 0.0)
         self.assertEqual(float(meter[1]), 0.0)

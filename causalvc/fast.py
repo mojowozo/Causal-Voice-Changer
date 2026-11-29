@@ -127,7 +127,7 @@ class FastStreamingVC:
         self.pitch_lut = torch.zeros(PITCH_CURVE_LUT_SIZE, device=device)
         self.curve_pivot = torch.tensor(120.0, device=device)
         self.curve_enabled = torch.zeros((), device=device)
-        self.meter_f0 = torch.zeros(2, device=device)
+        self.meter_f0 = torch.zeros(3, device=device)
         # The voice's index (causalvc.index), if it has one, and how strongly it is blended in (0-1).
         self.index = self.index_unit = None
         self.index_rate, self.rate = torch.zeros((), device=device), 0.0
@@ -187,7 +187,7 @@ class FastStreamingVC:
         self.curve_enabled.fill_(active)
 
     def latest_pitch_hz(self) -> tuple[float, float]:
-        """Most recent block's mean voiced (input_hz, output_hz); 0.0 when unvoiced."""
+        """Most recent block's mean voiced (input_hz, output_hz); held up to 150 ms after the last voiced frame."""
         vals = self.meter_f0.detach().cpu().tolist()
         return float(vals[0]), float(vals[1])
 

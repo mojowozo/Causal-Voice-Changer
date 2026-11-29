@@ -213,14 +213,22 @@ def apply_pitch_curve(
 
 
 def update_pitch_meter(meter: torch.Tensor, f0_in: torch.Tensor, f0_out: torch.Tensor) -> None:
-    """Record mean voiced input & output Hz for this block in-place (CUDA-graph safe)."""
+    """Record mean voiced input & output Hz for this block in-place (CUDA-graph safe).
+
+    Holds the most recent voiced reading for up to 15 frames (150 ms) across brief
+    unvoiced consonants so 10 Hz UI polling never flickers or misses speech.
+    """
     v = f0_in > 0
     cnt = v.to(f0_in.dtype).sum()
+    has_v = cnt > 0
     zero = meter.new_zeros(())
-    in_hz = torch.where(cnt > 0, (f0_in * v).sum() / cnt.clamp_min(1.0), zero)
-    out_hz = torch.where(cnt > 0, (f0_out * v).sum() / cnt.clamp_min(1.0), zero)
-    meter[0] = in_hz
-    meter[1] = out_hz
+    in_hz = (f0_in * v).sum() / cnt.clamp_min(1.0)
+    out_hz = (f0_out * v).sum() / cnt.clamp_min(1.0)
+    age = torch.where(has_v, zero, meter[2] + float(f0_in.shape[0]))
+    keep = age <= 15.0
+    meter[0] = torch.where(has_v, in_hz, torch.where(keep, meter[0], zero))
+    meter[1] = torch.where(has_v, out_hz, torch.where(keep, meter[1], zero))
+    meter[2] = age.clamp_max(100.0)
 
 
 def _ref_tone(device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
@@ -324,7 +332,7 @@ class StreamingVC:
         self.pitch_lut = torch.zeros(PITCH_CURVE_LUT_SIZE, device=device)
         self.curve_pivot = torch.tensor(120.0, device=device)
         self.curve_enabled = torch.zeros((), device=device)
-        self.meter_f0 = torch.zeros(2, device=device)
+        self.meter_f0 = torch.zeros(3, device=device)
         self.index, self.rate = None, 0.0  # the voice's index (causalvc.index) and its strength
         self.reset()
 
@@ -343,7 +351,7 @@ class StreamingVC:
         self.curve_enabled.fill_(active)
 
     def latest_pitch_hz(self) -> tuple[float, float]:
-        """Most recent block's mean voiced (input_hz, output_hz); 0.0 when unvoiced."""
+        """Most recent block's mean voiced (input_hz, output_hz); held up to 150 ms after the last voiced frame."""
         vals = self.meter_f0.detach().cpu().tolist()
         return float(vals[0]), float(vals[1])
 

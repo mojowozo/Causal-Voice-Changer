@@ -492,18 +492,64 @@ impl canvas::Program<Message, Theme, Renderer> for PitchCurveView {
             }
         }
 
-        // Live pitch glowing dot + readout
+        // Live input & output pitch crosshairs, axis markers, curve-delta connector, and readout
+        let in_color = Color::from_rgb(0.22, 0.74, 0.97); // crisp cyan for input pitch
         if self.live_in_hz >= 32.0 && self.live_out_hz >= 32.0 {
             let live_pt = hz_to_point(self.live_in_hz, self.live_out_hz, r);
-            frame.fill(&Path::circle(live_pt, 10.0), Color { a: 0.20, ..accent });
-            frame.fill(&Path::circle(live_pt, 5.5), Color::WHITE);
-            frame.fill(&Path::circle(live_pt, 3.8), accent);
+            let axis_x_pt = Point::new(live_pt.x, r.y + r.height);
+            let axis_y_pt = Point::new(r.x, live_pt.y);
+
+            // Vertical crosshair down to Input Hz axis
+            frame.stroke(
+                &Path::line(live_pt, axis_x_pt),
+                Stroke::default()
+                    .with_color(Color { a: 0.55, ..in_color })
+                    .with_width(1.3),
+            );
+            // Horizontal crosshair left to Output Hz axis
+            frame.stroke(
+                &Path::line(live_pt, axis_y_pt),
+                Stroke::default()
+                    .with_color(Color { a: 0.55, ..accent })
+                    .with_width(1.3),
+            );
+
+            // Connector between flat-shift reference and live shaped output
+            let ref_pt = hz_to_point(self.live_in_hz, self.map_linear(self.live_in_hz), r);
+            if (ref_pt.y - live_pt.y).abs() > 2.0 {
+                frame.stroke(
+                    &Path::line(ref_pt, live_pt),
+                    Stroke::default()
+                        .with_color(Color { a: 0.45, ..text_col })
+                        .with_width(1.5),
+                );
+                frame.fill(&Path::circle(ref_pt, 3.0), Color { a: 0.55, ..text_col });
+            }
+
+            // Input marker on bottom axis & Output marker on left axis
+            frame.fill(&Path::circle(axis_x_pt, 4.0), in_color);
+            frame.fill(&Path::circle(axis_y_pt, 4.0), accent);
+
+            // Glowing live intersection dot
+            frame.fill(&Path::circle(live_pt, 11.0), Color { a: 0.22, ..accent });
+            frame.fill(&Path::circle(live_pt, 6.0), Color::WHITE);
+            frame.fill(&Path::circle(live_pt, 4.0), accent);
 
             frame.fill_text(Text {
-                content: format!("{:.0} Hz → {:.0} Hz", self.live_in_hz, self.live_out_hz),
+                content: format!("In {:.0} Hz  →  Out {:.0} Hz", self.live_in_hz, self.live_out_hz),
                 position: Point::new(r.x + 8.0, r.y + 4.0),
                 color: text_col,
                 size: 11.5.into(),
+                align_x: Horizontal::Left.into(),
+                align_y: Vertical::Top,
+                ..Text::default()
+            });
+        } else {
+            frame.fill_text(Text {
+                content: "In — Hz  →  Out — Hz".to_string(),
+                position: Point::new(r.x + 8.0, r.y + 4.0),
+                color: muted,
+                size: 11.0.into(),
                 align_x: Horizontal::Left.into(),
                 align_y: Vertical::Top,
                 ..Text::default()

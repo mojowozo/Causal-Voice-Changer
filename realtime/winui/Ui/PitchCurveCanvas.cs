@@ -396,19 +396,67 @@ public sealed class PitchCurveCanvas : Border
             }
         }
 
-        // Live pitch indicator + readout
+        // Live input & output pitch crosshairs, axis markers, curve-delta connector, and readout
+        var inColor = Color.FromArgb(255, 56, 189, 248);
         if (_liveInHz >= 32.0 && _liveOutHz >= 32.0)
         {
             var lp = HzToPoint(_liveInHz, _liveOutHz, r);
-            var halo = new Ellipse { Width = 18, Height = 18, Fill = new SolidColorBrush(Color.FromArgb(55, accent.R, accent.G, accent.B)) };
-            Canvas.SetLeft(halo, lp.X - 9); Canvas.SetTop(halo, lp.Y - 9);
+            double axisX_y = r.Y + r.Height;
+
+            // Vertical crosshair down to Input Hz axis
+            _canvas.Children.Add(new Line
+            {
+                X1 = lp.X, Y1 = lp.Y, X2 = lp.X, Y2 = axisX_y,
+                Stroke = new SolidColorBrush(Color.FromArgb(140, inColor.R, inColor.G, inColor.B)),
+                StrokeThickness = 1.3,
+            });
+            // Horizontal crosshair left to Output Hz axis
+            _canvas.Children.Add(new Line
+            {
+                X1 = r.X, Y1 = lp.Y, X2 = lp.X, Y2 = lp.Y,
+                Stroke = new SolidColorBrush(Color.FromArgb(140, accent.R, accent.G, accent.B)),
+                StrokeThickness = 1.3,
+            });
+
+            // Connector between flat-shift reference and live shaped output
+            var refPt = HzToPoint(_liveInHz, MapLinear(_liveInHz), r);
+            if (Math.Abs(refPt.Y - lp.Y) > 2.0)
+            {
+                _canvas.Children.Add(new Line
+                {
+                    X1 = refPt.X, Y1 = refPt.Y, X2 = lp.X, Y2 = lp.Y,
+                    Stroke = new SolidColorBrush(Color.FromArgb(120, 180, 180, 180)),
+                    StrokeThickness = 1.5,
+                });
+                var refDot = new Ellipse { Width = 6, Height = 6, Fill = new SolidColorBrush(Color.FromArgb(140, 180, 180, 180)) };
+                Canvas.SetLeft(refDot, refPt.X - 3); Canvas.SetTop(refDot, refPt.Y - 3);
+                _canvas.Children.Add(refDot);
+            }
+
+            // Input marker on bottom axis & Output marker on left axis
+            var inMark = new Ellipse { Width = 8, Height = 8, Fill = new SolidColorBrush(inColor) };
+            Canvas.SetLeft(inMark, lp.X - 4); Canvas.SetTop(inMark, axisX_y - 4);
+            _canvas.Children.Add(inMark);
+
+            var outMark = new Ellipse { Width = 8, Height = 8, Fill = new SolidColorBrush(accent) };
+            Canvas.SetLeft(outMark, r.X - 4); Canvas.SetTop(outMark, lp.Y - 4);
+            _canvas.Children.Add(outMark);
+
+            var halo = new Ellipse { Width = 20, Height = 20, Fill = new SolidColorBrush(Color.FromArgb(55, accent.R, accent.G, accent.B)) };
+            Canvas.SetLeft(halo, lp.X - 10); Canvas.SetTop(halo, lp.Y - 10);
             _canvas.Children.Add(halo);
 
-            var dot = new Ellipse { Width = 10, Height = 10, Fill = new SolidColorBrush(accent), Stroke = new SolidColorBrush(Microsoft.UI.Colors.White), StrokeThickness = 2.0 };
-            Canvas.SetLeft(dot, lp.X - 5); Canvas.SetTop(dot, lp.Y - 5);
+            var dot = new Ellipse { Width = 11, Height = 11, Fill = new SolidColorBrush(accent), Stroke = new SolidColorBrush(Microsoft.UI.Colors.White), StrokeThickness = 2.0 };
+            Canvas.SetLeft(dot, lp.X - 5.5); Canvas.SetTop(dot, lp.Y - 5.5);
             _canvas.Children.Add(dot);
 
-            var badge = new TextBlock { Text = $"{_liveInHz:0} Hz → {_liveOutHz:0} Hz", FontSize = 11.5 };
+            var badge = new TextBlock { Text = $"In {_liveInHz:0} Hz  →  Out {_liveOutHz:0} Hz", FontSize = 11.5 };
+            Canvas.SetLeft(badge, r.X + 8); Canvas.SetTop(badge, r.Y + 4);
+            _canvas.Children.Add(badge);
+        }
+        else
+        {
+            var badge = new TextBlock { Text = "In — Hz  →  Out — Hz", FontSize = 11, Foreground = labelBrush };
             Canvas.SetLeft(badge, r.X + 8); Canvas.SetTop(badge, r.Y + 4);
             _canvas.Children.Add(badge);
         }
