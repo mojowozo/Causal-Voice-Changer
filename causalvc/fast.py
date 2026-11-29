@@ -382,7 +382,7 @@ class FastStreamingVC:
                     for k, (c1, c2, s1, s2) in enumerate(zip(r.c1, r.c2, r.s1, r.s2)):
                         t = self._cconv(c1, s1(y), ("g.r", i, j, k, 1))
                         y = y + self._cconv(c2, s2(t), ("g.r", i, j, k, 2))
-                elif r.soft is not None:
+                elif getattr(r, "soft", None) is not None:
                     for k, (c1, c2) in enumerate(zip(r.c1, r.c2)):
                         t = self._cconv(c1, r.soft(y), ("g.r", i, j, k, 1))
                         y = y + self._cconv(c2, r.soft(t), ("g.r", i, j, k, 2))
