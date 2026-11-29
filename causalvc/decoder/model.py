@@ -85,11 +85,29 @@ _SNAKE_FUSED: tuple | None = None
 _SNAKE_FUSED_OK: bool = True
 
 
+def _can_use_triton() -> bool:
+    """Whether TorchInductor/Triton kernel fusion is safe to use on this platform."""
+    import os
+    import sys
+
+    if sys.platform == "win32" and os.environ.get("CAUSALVC_SNAKE_COMPILE") != "1":
+        return False
+    try:
+        from torch._inductor.utils import has_triton
+
+        return bool(has_triton())
+    except Exception:
+        return False
+
+
 def _get_snake_fused():
     global _SNAKE_FUSED, _SNAKE_FUSED_OK
     if not _SNAKE_FUSED_OK:
         return None
     if _SNAKE_FUSED is None:
+        if not _can_use_triton():
+            _SNAKE_FUSED_OK = False
+            return None
         try:
             _SNAKE_FUSED = (torch.compile(_snake_fwd_eager), torch.compile(_snake_bwd_eager))
         except Exception:

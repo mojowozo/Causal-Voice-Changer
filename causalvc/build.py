@@ -35,7 +35,10 @@ DEFAULT_BASES = (
     "runs/models/dec-s6",
 )
 LOCAL_BASES: dict[str, tuple[str, ...]] = {
-    "v5": ("runs/models/dec-s16-100hz-v5-aa3-hi4k",),
+    "v4-aa": ("runs/models/dec-s16-100hz-v5-aa3-hi4k",),
+}
+BASE_ALIASES: dict[str, str] = {
+    "v5": "v4-aa",
 }
 CUSTOM = ROOT / "custom-base"
 
@@ -59,6 +62,7 @@ def bases() -> dict[str, Path]:
 def resolve_base(value: str) -> Path:
     from causalvc.weights import PRETRAINED_BASES, ensure_base
 
+    value = BASE_ALIASES.get(value, value)
     known = bases()
     path = known.get(value) or Path(value)
     if value == "default" and not (path / "last.pt").is_file():

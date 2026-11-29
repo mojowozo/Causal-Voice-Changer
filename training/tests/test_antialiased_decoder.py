@@ -463,7 +463,7 @@ class AntiAliasedDecoderTest(unittest.TestCase):
             ys.append(torch.nn.functional.conv1d(z, src.breath_fir, groups=5) * src.amp)
         self.assertLess(float((y_whole - torch.cat(ys, dim=-1)).abs().max().item()), 1e-6)
 
-    def test_pretrained_v4_default_and_v5_opt_in_side_by_side(self) -> None:
+    def test_pretrained_v4_default_and_v4_aa_opt_in_side_by_side(self) -> None:
         import tempfile
         from pathlib import Path
         from unittest.mock import patch
@@ -473,15 +473,15 @@ class AntiAliasedDecoderTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             wdir = root / "weights"
-            v5_files = weights.PRETRAINED_BASES["v5"][2]
-            fake_args = b"fake-v5-args"
+            aa_files = weights.PRETRAINED_BASES["v4-aa"][2]
+            fake_args = b"fake-v4-aa-args"
             fake_sha = weights.hashlib.sha256(fake_args).hexdigest()
             patched_pre = {
-                "v5": ("causalvc-base-v5", "https://example.invalid/v5.zip", {**v5_files, "args.json": fake_sha})
+                "v4-aa": ("causalvc-base-v4-aa", "https://example.invalid/v4-aa.zip", {**aa_files, "args.json": fake_sha})
             }
             old_base = wdir / weights.BASE_NAME
             old_base.mkdir(parents=True)
-            for fname in v5_files:
+            for fname in aa_files:
                 (old_base / fname).write_bytes(fake_args if fname == "args.json" else b"stub")
 
             with (
@@ -490,17 +490,39 @@ class AntiAliasedDecoderTest(unittest.TestCase):
                 patch.object(build, "ROOT", root),
                 patch.object(build, "CUSTOM", root / "custom-base"),
             ):
-                # Switching default back preserves an already-downloaded v5 install in weights/causalvc-base-v5.
+                # Switching default back preserves an already-downloaded v4-aa install in weights/causalvc-base-v4-aa.
                 weights._preserve_previous_base(old_base)
                 self.assertFalse(old_base.exists())
-                self.assertTrue((wdir / "causalvc-base-v5" / "last.pt").is_file())
+                self.assertTrue((wdir / "causalvc-base-v4-aa" / "last.pt").is_file())
 
-                # Both default (v4) and v5 appear in build.bases() and resolve cleanly.
+                # Both default (v4) and v4-aa appear in build.bases() and resolve cleanly (with legacy "v5" alias).
                 found = build.bases()
                 self.assertIn("default", found)
-                self.assertIn("v5", found)
-                self.assertEqual(found["v5"], wdir / "causalvc-base-v5")
-                self.assertEqual(build.resolve_base("v5"), wdir / "causalvc-base-v5")
+                self.assertIn("v4-aa", found)
+                self.assertNotIn("v5", found)
+                self.assertEqual(found["v4-aa"], wdir / "causalvc-base-v4-aa")
+                self.assertEqual(build.resolve_base("v4-aa"), wdir / "causalvc-base-v4-aa")
+                self.assertEqual(build.resolve_base("v5"), wdir / "causalvc-base-v4-aa")
+
+    def test_snake_skips_triton_compile_on_windows(self) -> None:
+        import sys
+        from unittest.mock import patch
+
+        from causalvc.decoder import model as dec_model
+
+        with (
+            patch.object(sys, "platform", "win32"),
+            patch.object(dec_model, "_SNAKE_FUSED", None),
+            patch.object(dec_model, "_SNAKE_FUSED_OK", True),
+            patch.object(torch, "compile", side_effect=AssertionError("should not call torch.compile on win32")),
+        ):
+            self.assertFalse(dec_model._can_use_triton())
+            self.assertIsNone(dec_model._get_snake_fused())
+            # Forward/backward still works cleanly via eager _SnakeBetaFn.
+            x = torch.randn(1, 4, 16, requires_grad=True)
+            s = dec_model.SnakeBeta(4)
+            s(x).sum().backward()
+            self.assertIsNotNone(x.grad)
 
 
 if __name__ == "__main__":

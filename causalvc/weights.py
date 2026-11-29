@@ -38,8 +38,8 @@ BASE_FILES = {
 
 # Additional official pretrained bases selectable alongside Default, each downloaded on demand into weights/.
 PRETRAINED_BASES: dict[str, tuple[str, str, dict[str, str]]] = {
-    "v5": (
-        "causalvc-base-v5",
+    "v4-aa": (
+        "causalvc-base-v4-aa",
         "https://huggingface.co/buckets/Mojobigbones/cvc/resolve/causalvc-base-v5-100hz.zip?download=true",
         {
             "last.pt": "beff4858e9020506e95a8a65770f37e527c2e5988be874671ac279d81310ad77",
