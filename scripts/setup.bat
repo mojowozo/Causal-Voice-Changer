@@ -19,6 +19,19 @@ if "%~1"=="" (
 pushd "%~dp0.."
 rem A Windows environment of its own: the default .venv may belong to Linux when this folder is shared between systems.
 set "UV_PROJECT_ENVIRONMENT=.venv-win"
+rem uv's own Python, never one installed on the system. The Microsoft Store's Python runs in a package
+rem container that silently moves what it writes under %LOCALAPPDATA% into its own folder: the engine's
+rem connection file then never reaches the voice changer window ("The engine is not available").
+set "UV_PYTHON_PREFERENCE=only-managed"
+rem An environment an older setup made from the Store's Python is made again from uv's own.
+if exist ".venv-win\pyvenv.cfg" (
+    findstr /i /c:"PythonSoftwareFoundation" /c:"WindowsApps" ".venv-win\pyvenv.cfg" >nul
+    if not errorlevel 1 (
+        echo The Python environment was made from the Microsoft Store's Python, which the voice changer
+        echo cannot use. Making it again with uv's own Python ^(PyTorch downloads again, once^)...
+        rmdir /s /q ".venv-win"
+    )
+)
 
 where uv >nul 2>nul
 if errorlevel 1 set "PATH=%USERPROFILE%\.local\bin;%PATH%"
