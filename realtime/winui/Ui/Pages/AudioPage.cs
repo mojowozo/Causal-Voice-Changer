@@ -30,9 +30,14 @@ public sealed class AudioPage : PageBase
     readonly SliderSetting _fileVolume;
     readonly SliderSetting _noiseGate;
     readonly SettingRow _inputRow;
-    readonly Action<IReadOnlyList<string>, int> _setInput;
-    readonly Action<IReadOnlyList<string>, int> _setOutput;
-    readonly Action<IReadOnlyList<string>, int> _setMonitor;
+    readonly DevicePicker _inputPicker;
+    readonly DevicePicker _outputPicker;
+    readonly DevicePicker _monitorPicker;
+    readonly SettingRow _listenRow;
+    readonly ToggleSwitch _listen = new() { OnContent = "", OffContent = "", MinWidth = 0 };
+    readonly SettingRow _hotkeyRow;
+    readonly Button _hotkey;
+    bool _updatingListen;
     readonly TextBlock _rate = Build.Caption("");
     readonly SettingsSection _asio = new(S.SectionAsio);
     readonly Action<IReadOnlyList<string>, int> _setAsioBuffer;
@@ -45,8 +50,6 @@ public sealed class AudioPage : PageBase
     readonly Button _download;
     bool _updatingCleanup;
     List<int> _asioBuffers = [];
-    List<string> _inputs = [];
-    List<string> _outputs = [];
     string _layout = "";
     bool _seeking;
     bool _updatingSeek;
@@ -80,14 +83,32 @@ public sealed class AudioPage : PageBase
         _fileVolume = new SliderSetting(S.FileVolume, Num.FileVolume, SendNum);
         _noiseGate = new SliderSetting(S.NoiseGate, Num.NoiseGate, SendNum);
 
-        _inputRow = new SettingRow(S.InputDevice, S.InputDeviceDetail,
-            Choice(index => Host.SendSetting("input_device", _inputs[index]), out _setInput));
+        // Each device is picked by driver, then device, then channels (Ui/DevicePicker.cs).
+        _inputPicker = new DevicePicker(label =>
+        {
+            if (label is not null) Host.SendSetting("input_device", label);
+        });
+        _inputRow = new SettingRow(S.InputDevice, S.InputDeviceDetail, _inputPicker, stacked: true);
+        _outputPicker = new DevicePicker(label =>
+        {
+            if (label is not null) Host.SendSetting("output_device", label);
+        });
+        // The monitor's first driver entry is "Disabled".
+        _monitorPicker = new DevicePicker(label => Host.SendSetting("monitor_device", label), S.MonitorDisabled);
+
+        // Listening on the monitor: muted live, also by the monitor shortcut from any app.
+        _listen.Toggled += (_, _) =>
+        {
+            if (!_updatingListen) Host.SetMonitorListening(_listen.IsOn);
+        };
+        _listenRow = new SettingRow(S.MonitorListen, S.MonitorListenDetail, _listen);
+        _hotkey = Build.Button(S.HotkeyNotSet, async (_, _) => await ChangeHotkey(), "\uE765");
+        _hotkeyRow = new SettingRow(S.MonitorHotkey, S.MonitorHotkeyDetail, _hotkey);
         var output = new SettingsSection(S.SectionOutput)
-            .Add(new SettingRow(S.OutputDevice, S.OutputDeviceDetail,
-                Choice(index => Host.SendSetting("output_device", _outputs[index]), out _setOutput)))
-            .Add(new SettingRow(S.MonitorDevice, S.MonitorDeviceDetail,
-                // Index 0 is "Disabled"; the rest mirror the output list.
-                Choice(index => Host.SendSetting("monitor_device", index == 0 ? null : _outputs[index - 1]), out _setMonitor)));
+            .Add(new SettingRow(S.OutputDevice, S.OutputDeviceDetail, _outputPicker, stacked: true))
+            .Add(new SettingRow(S.MonitorDevice, S.MonitorDeviceDetail, _monitorPicker, stacked: true))
+            .Add(_listenRow)
+            .Add(_hotkeyRow);
 
         // Shown when the route uses an ASIO device (Update).
         _asioInfo.TextWrapping = TextWrapping.Wrap;
@@ -154,19 +175,56 @@ public sealed class AudioPage : PageBase
         _fileVolume.Update(settings.FileInputVolume);
         _noiseGate.Update(settings.NoiseGateDb);
 
-        _inputs = state.Inputs;
-        _outputs = state.Outputs;
-        _setInput(_inputs, _inputs.IndexOf(settings.InputDevice));
-        _setOutput(_outputs, _outputs.IndexOf(settings.OutputDevice));
-        int monitor = settings.MonitorDevice is null ? -1 : _outputs.IndexOf(settings.MonitorDevice);
-        // Index 0 is "Disabled"; an output that is gone shows nothing selected.
-        _setMonitor([S.MonitorDisabled, .. _outputs],
-            settings.MonitorDevice is null ? 0 : monitor >= 0 ? monitor + 1 : -1);
+        _inputPicker.Update(state.InputDevices, NullIfEmpty(settings.InputDevice));
+        _outputPicker.Update(state.OutputDevices, NullIfEmpty(settings.OutputDevice));
+        _monitorPicker.Update(state.OutputDevices, settings.MonitorDevice);
+        UpdateMonitor(state);
 
         UpdateAsio(state);
         UpdateCleanup(state);
         _rate.Text = (state.SampleRate is int rate ? S.SampleRateValue(rate) : S.SampleRateIdle) + "\n" + S.DeviceHint;
         UpdateMeters(state, Host.Meters);
+    }
+
+    static string? NullIfEmpty(string text) => string.IsNullOrEmpty(text) ? null : text;
+
+    void UpdateMonitor(EngineState state)
+    {
+        var settings = state.Settings;
+        bool hasMonitor = settings.MonitorDevice is not null;
+        _updatingListen = true;
+        _listen.IsOn = !settings.MonitorMuted;
+        _updatingListen = false;
+        _listen.IsEnabled = hasMonitor;
+        _listenRow.Description = hasMonitor ? S.MonitorListenDetail : S.MonitorListenNoDevice;
+        var hotkey = Hotkey.Parse(settings.MonitorHotkey);
+        ((TextBlock)((StackPanel)_hotkey.Content).Children[1]).Text = hotkey?.Display ?? S.HotkeyNotSet;
+        _hotkeyRow.Description = Host.HotkeyTaken && hotkey is { } taken
+            ? S.MonitorHotkeyTaken(taken.Display)
+            : S.MonitorHotkeyDetail;
+    }
+
+    async Task ChangeHotkey()
+    {
+        if (Host.XamlRoot is not { } root || Host.State is not { } state) return;
+        // Let go of the current shortcut while the dialog is open, so pressing it again records it.
+        Host.PauseHotkey(true);
+        try
+        {
+            var (changed, hotkey) = await HotkeyDialog.ShowAsync(root, Hotkey.Parse(state.Settings.MonitorHotkey));
+            if (changed)
+            {
+                string text = hotkey?.ToString() ?? "";
+                // Registered at once below; the engine saves it.
+                if (Host.State is { } now) now.Settings.MonitorHotkey = text;
+                Host.SendSetting("monitor_hotkey", text);
+            }
+        }
+        finally
+        {
+            Host.PauseHotkey(false);
+            if (Host.State is { } latest) UpdateMonitor(latest);
+        }
     }
 
     void UpdateCleanup(EngineState state)

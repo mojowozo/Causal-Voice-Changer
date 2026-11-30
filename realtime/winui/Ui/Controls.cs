@@ -147,18 +147,22 @@ public sealed class SettingsSection : StackPanel
     }
 }
 
-/// Title and description on the left, a control on the right; below each other when narrow.
+/// Title and description on the left, a control on the right; below each other when narrow,
+/// or always for a stacked row, whose control then takes the row's whole width.
 public sealed class SettingRow : Grid
 {
     const double WrapWidth = 560;
+    readonly bool _stacked;
     readonly StackPanel _text = new() { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
     readonly TextBlock _title;
     readonly TextBlock _description;
     readonly ContentPresenter _control = new() { VerticalAlignment = VerticalAlignment.Center };
     readonly FontIcon _icon = new() { FontSize = 16, Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
 
-    public SettingRow(string title, string? description = null, UIElement? control = null)
+    public SettingRow(string title, string? description = null, UIElement? control = null, bool stacked = false)
     {
+        _stacked = stacked;
+        if (stacked) _control.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         Padding = new Thickness(16, 12, 16, 12);
         ColumnSpacing = 12;
         RowSpacing = 8;
@@ -209,11 +213,12 @@ public sealed class SettingRow : Grid
 
     void Arrange(double width)
     {
-        bool narrow = width < WrapWidth;
+        bool narrow = _stacked || width < WrapWidth;
         SetRow(_control, narrow ? 1 : 0);
         SetColumn(_control, narrow ? 1 : 2);
         SetColumnSpan(_control, narrow ? 2 : 1);
-        _control.HorizontalAlignment = narrow ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+        _control.HorizontalAlignment = _stacked ? HorizontalAlignment.Stretch
+            : narrow ? HorizontalAlignment.Left : HorizontalAlignment.Right;
     }
 }
 

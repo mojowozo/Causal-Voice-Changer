@@ -202,11 +202,37 @@ static class S
     public const string MonitorDevice = "Monitor device";
     public const string MonitorDeviceDetail = "An optional second output so you can hear yourself, such as your headphones.";
     public const string MonitorDisabled = "Disabled";
+    public const string MonitorListen = "Listen on the monitor";
+    public const string MonitorListenDetail = "Hear yourself on the monitor device. Turning it off mutes the monitor at once, without stopping the voice changer; others still hear you.";
+    public const string MonitorListenNoDevice = "Choose a monitor device above to hear yourself.";
+    public const string MonitorMuted = "Monitor muted";
+    public const string MonitorListening = "Monitor on";
+    // Windows only: the monitor shortcut (registered with Windows, so it works in other apps).
+    public const string MonitorHotkey = "Monitor shortcut";
+    public const string MonitorHotkeyDetail = "Turns listening on the monitor on or off, even while another app such as a game or Discord is in front.";
+    public static string MonitorHotkeyTaken(string keys) => $"{keys} is already used by another app; choose another shortcut.";
+    public const string HotkeyNotSet = "Set shortcut…";
+    public const string HotkeyDialogTitle = "Monitor shortcut";
+    public const string HotkeyDialogBody = "Press the keys to use, such as Ctrl + Alt + M. Letters and numbers need Ctrl, Alt or Shift with them; F1 to F24 and Pause also work alone.";
+    public const string HotkeyWaiting = "Press a shortcut…";
+    public const string HotkeySave = "Save";
+    public const string HotkeyRemove = "Remove shortcut";
+    public const string HotkeyUnsupported = "That key can't be used in a shortcut.";
+    public const string HotkeyNeedsModifier = "Add Ctrl, Alt or Shift to that key.";
+    public static string MonitorToggleTip(bool listening, string? keys) =>
+        (listening ? "Listening on the monitor: click to mute it" : "The monitor is muted: click to listen")
+        + (keys is null ? "" : $" ({keys})");
+    // Windows only: the device pickers (driver, device, channels).
+    public const string DriverDetail = "The audio driver. WASAPI works with every device; ASIO gives the lowest delay, with interfaces that have an ASIO driver.";
+    public static string DeviceMissing(string name) => $"Not connected: {name}";
+    public const string AllChannels = "All channels";
+    public static string ChannelPair(string channels) => $"Channels {channels}";
+    public static string ChannelSingle(string channel) => $"Channel {channel}";
     public const string ReloadDevices = "Reload devices";
     public static string SampleRateValue(int rate) => $"Sample rate: {rate} Hz";
     public const string SampleRateIdle = "Sample rate: — (not running)";
     // Windows in place of the Linux JACK hint.
-    public const string DeviceHint = "[ASIO] devices give the lowest latency; their buffer size is set below. [WASAPI] works with every device.";
+    public const string DeviceHint = "ASIO devices give the lowest latency; their buffer size is set below. WASAPI works with every device.";
     public const string SectionAsio = "ASIO";
     public const string AsioBuffer = "Buffer size";
     public const string AsioBufferDetail = "Smaller buffers lower the delay; raise it if the sound crackles. Changing it stops the voice changer.";

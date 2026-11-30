@@ -77,6 +77,9 @@ public sealed class EngineState
     public Dictionary<string, List<double[]>> PitchCurves = [];
     public List<string> Inputs = [];
     public List<string> Outputs = [];
+    /// The same devices with their driver, name and channels, for the grouped device pickers.
+    public List<Device> InputDevices = [];
+    public List<Device> OutputDevices = [];
     public List<Gpu> Gpus = [];
     public int? SampleRate;
     public long? DelayMs;
@@ -105,6 +108,8 @@ public sealed class EngineState
             PitchCurves = ParsePitchCurves(json["pitch_curves"] as JsonObject),
             Inputs = Labels(devices?["inputs"]),
             Outputs = Labels(devices?["outputs"]),
+            InputDevices = Devices(devices?["inputs"]),
+            OutputDevices = Devices(devices?["outputs"]),
             Gpus = (json["gpus"] as JsonArray ?? []).OfType<JsonObject>()
                 .Select(gpu => new Gpu(gpu.Str("id"), gpu.StrOrNull("label"))).ToList(),
             SampleRate = json.IntOrNull("samplerate"),
@@ -126,6 +131,9 @@ public sealed class EngineState
     static List<string> Labels(JsonNode? list) =>
         (list as JsonArray ?? []).OfType<JsonObject>().Select(device => device.Str("label")).ToList();
 
+    static List<Device> Devices(JsonNode? list) =>
+        (list as JsonArray ?? []).OfType<JsonObject>().Select(Device.From).ToList();
+
     static Dictionary<string, List<double[]>> ParsePitchCurves(JsonObject? obj)
     {
         var result = new Dictionary<string, List<double[]>>();
@@ -137,6 +145,39 @@ public sealed class EngineState
             if (pts.Count >= 2) result[name] = pts;
         }
         return result;
+    }
+}
+
+/// One device the engine offers (a channel pair or channel of an ASIO device is one each):
+/// Label is what settings name; Api the driver ("WASAPI", "ASIO"); Channels the 1-based channels
+/// picked on the device, empty for a WASAPI device.
+public sealed record Device(string Label, string Api, string Name, IReadOnlyList<int> Channels)
+{
+    public static Device From(JsonObject json)
+    {
+        string label = json.Str("label");
+        var channels = (json["channels"] as JsonArray ?? []).OfType<JsonValue>()
+            .Select(value => value.TryGetValue(out int channel) ? channel : 0).Where(channel => channel > 0).ToList();
+        // An older engine sends the label alone: "[WASAPI] Speakers (Realtek)".
+        string api = json.StrOrNull("api") ?? ApiOf(label);
+        string name = json.StrOrNull("name") ?? NameOf(label);
+        return new Device(label, api, name, channels);
+    }
+
+    /// "[ASIO] Focusrite USB ASIO — 1 / 2" -> "ASIO".
+    public static string ApiOf(string label)
+    {
+        int end = label.IndexOf("] ", StringComparison.Ordinal);
+        return label.StartsWith('[') && end > 0 ? label[1..end] : "";
+    }
+
+    /// "[ASIO] Focusrite USB ASIO — 1 / 2" -> "Focusrite USB ASIO".
+    public static string NameOf(string label)
+    {
+        int end = label.IndexOf("] ", StringComparison.Ordinal);
+        string rest = label.StartsWith('[') && end > 0 ? label[(end + 2)..] : label;
+        int dash = rest.LastIndexOf(" — ", StringComparison.Ordinal);
+        return dash > 0 ? rest[..dash] : rest;
     }
 }
 
@@ -166,6 +207,10 @@ public sealed class Settings
     public string InputDevice = "";
     public string OutputDevice = "";
     public string? MonitorDevice;
+    /// The monitor is silenced without closing its device (the monitor shortcut flips this).
+    public bool MonitorMuted;
+    /// The monitor shortcut, such as "Ctrl+Alt+M" (Ui/Hotkey.cs); empty for none.
+    public string MonitorHotkey = "";
     public double BlockTime = 0.1;
     /// Samples; 0 keeps the driver's own setting.
     public int AsioBuffer;
@@ -226,6 +271,8 @@ public sealed class Settings
         InputDevice = json.Str("input_device"),
         OutputDevice = json.Str("output_device"),
         MonitorDevice = json.StrOrNull("monitor_device"),
+        MonitorMuted = json.Bool("monitor_muted"),
+        MonitorHotkey = json.Str("monitor_hotkey"),
         BlockTime = json.DoubleOrNull("block_time") ?? 0.1,
         AsioBuffer = json.IntOrNull("asio_buffer") ?? 0,
         InputDenoise = json.Bool("input_denoise"),
