@@ -187,6 +187,10 @@ class EngineServer:
 
     @staticmethod
     def default_engine_factory(emit):
+        # PyTorch first, on its own: if another thread is still importing it, this waits for it
+        # (instead of scipy, imported first by engine.core, finding it half loaded: "module 'torch'
+        # has no attribute 'Tensor'"), and if it can't load, its own error is the one reported.
+        import torch  # noqa: F401
         from engine.core import RealtimeEngine
 
         return RealtimeEngine(emit)
@@ -646,5 +650,5 @@ if __name__ == "__main__":
     try:
         import torch  # noqa: F401
     except Exception:
-        pass
+        print("PyTorch did not load on the main thread (the engine tries again):\n" + traceback.format_exc())
     main()

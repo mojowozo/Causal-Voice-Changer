@@ -36,7 +36,6 @@ public sealed class ModelPage : PageBase
     List<string> _voiceCheckpoints = [];
     List<string> _checkpointNames = [];
     bool? _checkpointShown;
-    readonly TextBlock _modelsEmpty = Build.Text(S.ModelsEmpty);
     readonly TextBlock _files = Build.Caption("");
     readonly List<SliderSetting> _sliders = [];
     readonly SettingRow _levelRow;
@@ -352,7 +351,10 @@ public sealed class ModelPage : PageBase
         _modelNames = voices.Select(voice => voice.Name).ToList();
         _voiceCheckpoints = voices.Select(voice => voice.Checkpoint).ToList();
         bool empty = state.Models.Count == 0;
-        _modelRow.Control = empty ? _modelsEmpty : _model;
+        // The note goes under the title, where it wraps; in the control slot (sized to its content)
+        // it would take its full length and run past the window's edge.
+        _modelRow.Control = empty ? null : _model;
+        _modelRow.Description = empty ? S.ModelsEmpty : "";
         _setModels(_modelNames, selectedVoice is null ? -1 : _modelNames.IndexOf(selectedVoice.Name));
         _checkpointNames = selectedVoice?.Checkpoints ?? [];
         var checkpoints = _checkpointNames
