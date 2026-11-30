@@ -126,6 +126,9 @@ def main() -> None:
     ap.add_argument("--smooth-in", default=None, help="override base input smoothing (default: cp when base has none)")
     ap.add_argument("--index-bank", type=int, default=0, help="content frames kept for index-aware training (default 0 on voice builds)")
     ap.add_argument("--energy-loss", type=float, default=0.0, help="experimental: see causalvc.decoder.train")
+    ap.add_argument("--tilt-loss", type=float, default=None, help="per-vowel spectral balance loss (see causalvc.decoder.train); default: the base's")
+    ap.add_argument("--h-smooth", type=float, default=None, help="smoother held vowels (see causalvc.decoder.train); default: the base's")
+    ap.add_argument("--ps-loudness", action=argparse.BooleanOptionalAction, default=None, help="train on pitch-synchronous loudness, as conversion uses (default: on; --no-ps-loudness for the old plain 10 ms RMS)")
     ap.add_argument("--decorr", type=float, default=0.0, help="experimental: see causalvc.decoder.train")
     ap.add_argument("--noise-aug", type=float, default=0.0, help="experimental: see causalvc.decoder.train")
     ap.add_argument("--colour-aug", type=float, default=0.0, help="share of inputs given a random microphone colour (the training window uses 0.5); see causalvc.decoder.train")
@@ -188,15 +191,29 @@ def main() -> None:
     argv += ["--rates", *(str(r) for r in base["rates"])] if base.get("rates") else []
     argv += ["--antialias"] if base.get("antialias") else []
     argv += ["--snake"] if base.get("snake") else []
+    argv += ["--silu"] if base.get("silu") else []
     argv += ["--aa-filter", str(base["aa_filter"])] if base.get("aa_filter", 1) != 1 else []
+    argv += ["--aa-ups-only"] if base.get("aa_ups_only") else []
+    argv += ["--aa-res-min-hz", str(base["aa_res_min_hz"])] if base.get("aa_res_min_hz") else []
+    argv += ["--aa-ups-min-hz", str(base["aa_ups_min_hz"])] if base.get("aa_ups_min_hz") else []
+    argv += ["--vocoder", "spec", "--spec-ch", str(base["spec_ch"]), "--spec-blocks", str(base["spec_blocks"]), "--spec-sr", str(base.get("spec_sr", 48000)),
+                                      "--spec-lifter-ms", str(base.get("spec_lifter_ms", 0.0))] if base.get("vocoder") == "spec" else []
+    argv += ["--soft-act", str(base["soft_act"])] if base.get("soft_act") else []
     argv += ["--glide-next"] if base.get("glide_next") else ["--glide"] if base.get("glide") else []
     argv += ["--smooth-in", smooth_in] if smooth_in else []
     argv += ["--tone", str(base["tone"])] if base.get("tone") else []
     argv += ["--expressive"] if base.get("expressive") else []
+    tilt = base.get("tilt_loss", 0.0) if a.tilt_loss is None else a.tilt_loss
+    argv += ["--tilt-loss", str(tilt)] if tilt else []
+    h_smooth = base.get("h_smooth", 0.0) if a.h_smooth is None else a.h_smooth
+    argv += ["--h-smooth", str(h_smooth)] if h_smooth else []
+    argv += ["--ps-loudness"] if a.ps_loudness is not False else []  # what conversion uses (ADR 0002)
     argv += ["--aper"] if base.get("aper") else []
-    argv += ["--breath-from", str(base["breath_from"])] if base.get("aper") and base.get("breath_from", 4000.0) != 4000.0 else []
+    breathy = base.get("aper") or base.get("vowel_breath")  # bases whose vowels were asked for fresh noise
+    argv += ["--vowel-breath"] if base.get("vowel_breath") and a.decorr else []  # it rides on --decorr's second render
+    argv += ["--breath-from", str(base["breath_from"])] if breathy and base.get("breath_from", 4000.0) != 4000.0 else []
     argv += ["--breath-bands", base["breath_bands"]] if base.get("aper") and base.get("breath_bands", "coarse") != "coarse" else []
-    argv += ["--breath-cap", str(base["breath_cap"])] if base.get("aper") and base.get("breath_cap") else []
+    argv += ["--breath-cap", str(base["breath_cap"])] if breathy and base.get("breath_cap") and (base.get("aper") or a.decorr) else []
     argv += ["--crossfade"] if base.get("aper") and base.get("crossfade") else []
     base_reg = (25.0 if base.get("expressive") else 0.0) if a.base_reg is None else a.base_reg
     argv += ["--base-reg", str(base_reg)] if base_reg > 0 else []

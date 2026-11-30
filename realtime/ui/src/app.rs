@@ -218,6 +218,7 @@ pub enum Toggle {
     CudaGraphs,
     SoftenTreble,
     OutputLpf,
+    VowelSmoothing,
 }
 
 impl Toggle {
@@ -227,6 +228,7 @@ impl Toggle {
             Toggle::CudaGraphs => "cuda_graphs",
             Toggle::SoftenTreble => "soften_treble",
             Toggle::OutputLpf => "output_lpf",
+            Toggle::VowelSmoothing => "vowel_smoothing",
         }
     }
 }

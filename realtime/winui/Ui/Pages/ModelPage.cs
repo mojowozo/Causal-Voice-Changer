@@ -51,6 +51,8 @@ public sealed class ModelPage : PageBase
     readonly ToggleSwitch _lpf = new() { OnContent = "", OffContent = "", MinWidth = 0 };
     readonly SettingRow _lpfRow;
     bool _updatingLpf;
+    readonly ToggleSwitch _smoothing = new() { OnContent = "", OffContent = "", MinWidth = 0 };
+    readonly SettingRow _smoothingRow;
     readonly SettingRow _advancedRow;
     readonly StackPanel _shapingPanel = new() { Spacing = 10, Padding = new Thickness(16, 12, 16, 12) };
     readonly Dictionary<string, Button> _modeButtons = [];
@@ -105,6 +107,11 @@ public sealed class ModelPage : PageBase
             if (!_updatingLpf) Host.SendSetting("output_lpf", _lpf.IsOn);
         };
         _lpfRow = new SettingRow(S.OutputLpf, S.OutputLpfDetail, _lpf);
+        _smoothing.Toggled += (_, _) =>
+        {
+            if (!_updatingLpf) Host.SendSetting("vowel_smoothing", _smoothing.IsOn);
+        };
+        _smoothingRow = new SettingRow(S.VowelSmoothing, S.VowelSmoothingDetail, _smoothing);
         _indexRow = Slider(S.IndexRate, Num.IndexRate);
 
         _strengthRow = Slider(S.PitchCurveStrength, Num.PitchCurveStrength);
@@ -306,7 +313,7 @@ public sealed class ModelPage : PageBase
     void RenderVoice()
     {
         _voice.Clear();
-        _voice.Add(_pitchRow).Add(_lpfRow).Add(_hasIndex ? _indexRow : _noIndexRow).Add(_advancedRow);
+        _voice.Add(_pitchRow).Add(_lpfRow).Add(_smoothingRow).Add(_hasIndex ? _indexRow : _noIndexRow).Add(_advancedRow);
         if (_advancedOpen)
         {
             _voice.Add(_shapingPanel);
@@ -378,6 +385,7 @@ public sealed class ModelPage : PageBase
 
         _updatingLpf = true;
         _lpf.IsOn = settings.OutputLpf;
+        _smoothing.IsOn = settings.VowelSmoothing;
         _updatingLpf = false;
 
         foreach (var slider in _sliders) slider.Update(slider.Num.Get(settings));

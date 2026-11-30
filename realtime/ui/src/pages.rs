@@ -321,10 +321,16 @@ fn voice_section<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         .toggler(settings_.output_lpf, |value| {
             Message::Toggle(Toggle::OutputLpf, value)
         });
+    let smoothing_toggle = settings::item::builder(fl!("vowel-smoothing"))
+        .description(fl!("vowel-smoothing-detail"))
+        .toggler(settings_.vowel_smoothing, |value| {
+            Message::Toggle(Toggle::VowelSmoothing, value)
+        });
     let mut section = settings::section()
         .title(fl!("section-voice"))
         .add(slider_item(app, fl!("pitch"), Num::Pitch, state, signed(1)))
         .add(lpf_toggle)
+        .add(smoothing_toggle)
         .add(index_item(app, state))
         .add(advanced);
 

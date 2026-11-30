@@ -33,6 +33,19 @@ class LoudnessStabilityAndClarityTest(unittest.TestCase):
         rumble30 = math.sqrt(2.0) * (10 ** (-18.0 / 20.0)) * torch.sin(2 * math.pi * 30.0 * t)
         self.assertLess(loudness(rumble30[None])[0, 4:].median().item(), -24.5)
 
+    def test_pitch_sync_loudness_is_steady_above_100hz_too(self):
+        # A 10 ms window holds 1.1 cycles at 110 Hz and flickers between one glottal pulse and two; whole cycles don't.
+        t = torch.arange(SR) / SR
+        for f0 in (110.0, 150.0, 230.0):
+            phase = (f0 * t) % 1.0
+            pulses = torch.exp(-phase * 5.5) * torch.sin(2 * math.pi * (8.0 * f0) * t)
+            pulses = pulses / pulses.pow(2).mean().sqrt() * (10 ** (-22.0 / 20.0))
+            ps = dec_model.pitch_sync_loudness(pulses[None], torch.full((1, 100), f0))[0]
+            self.assertLess((ps[8:] - ps[7:-1]).abs().max().item(), 0.25, f"{f0} Hz")
+            self.assertAlmostEqual(ps[8:].median().item(), -22.0, delta=0.5)
+        raw = loudness(((110.0 * t) % 1.0).mul(-5.5).exp()[None] * torch.sin(2 * math.pi * 880.0 * t)[None])[0]
+        self.assertGreater((raw[8:] - raw[7:-1]).abs().max().item(), 1.0)  # the fixed window did flicker
+
     def test_pitch_sync_loudness_cancels_76hz_strobe_and_82hz_ripple_while_keeping_20ms_flaps_crisp(self):
         self.assertTrue(hasattr(dec_model, "pitch_sync_loudness"), "pitch_sync_loudness is not implemented yet")
         t = torch.arange(SR) / SR

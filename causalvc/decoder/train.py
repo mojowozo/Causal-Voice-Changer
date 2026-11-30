@@ -22,8 +22,8 @@ import torch
 import torch.nn.functional as F
 import torchaudio
 
-from causalvc.decoder.disc import Discriminators, EnergyLoss, MelLoss, SpecLoss, d_loss, g_loss
-from causalvc.decoder.model import FRAME, SR, CausalMel, Decoder, Source, aperiodicity
+from causalvc.decoder.disc import Discriminators, EnergyLoss, MelLoss, SpecLoss, TiltLoss, d_loss, g_loss
+from causalvc.decoder.model import FRAME, SR, CausalMel, Decoder, Source, aperiodicity, pitch_sync_loudness
 from causalvc.augment import add_noise, add_silent_transients, colour
 from causalvc.decoder.model import tone as tone_of
 from causalvc.infer import CausalVC, extract_all, load_encoder
@@ -290,6 +290,11 @@ def _quiet_worker(_: int) -> None:
     signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl-C is handled by the main process, which saves first
 
 
+def _seeded_worker(_: int) -> None:
+    _quiet_worker(_)
+    random.seed(torch.initial_seed() % (2**32))
+
+
 #: Bands of the breath penalty (--aper); --breath-from picks the lowest.
 BREATH_BANDS = ((1000.0, 2000.0), (2000.0, 4000.0), (4000.0, 8000.0), (8000.0, 16000.0))
 
@@ -299,6 +304,31 @@ def breath_edges(from_hz: float) -> tuple[float, ...]:
     bands = [b for b in BREATH_BANDS if b[0] >= from_hz]
     assert bands and bands[0][0] == from_hz, f"--breath-from must be one of {[b[0] for b in BREATH_BANDS]}"
     return tuple(b[0] for b in bands) + (bands[-1][1],)
+
+
+def h_smooth_penalty(h: torch.Tensor, f0: torch.Tensor, loud: torch.Tensor) -> torch.Tensor:
+    """Frame-to-frame wobble of the hidden sequence h [B, D, T] on steady voiced frames (three voiced frames in a row,
+    loudness within 3 dB and pitch within 3 % from one to the next): the second difference h_t - 2 h_{t-1} + h_{t-2},
+    which passes 20-50 Hz flutter and hardly any slow (< 10 Hz) movement, squared and divided by each channel's
+    variance over those same steady frames: scaling h can't lower it, nor can swinging h wider elsewhere (dividing by
+    the whole crop's variance let a build do exactly that). Pass only the frames that are synthesised. Held vowels converted from another voice are
+    heard as rougher than the target's own recordings; nothing in reconstruction asks for less of this."""
+    h = h.float()
+    t = h.shape[-1]
+    f, lo = f0[:, :t].float(), loud[:, :t].float()
+    v = f > 0
+    near = lambda a, b: ((lo[:, a:t - 2 + a] - lo[:, b:t - 2 + b]).abs() < 3.0) & (  # noqa: E731
+        (f[:, a:t - 2 + a] / f[:, b:t - 2 + b].clamp_min(1.0) - 1.0).abs() < 0.03)
+    steady = v[:, 2:] & v[:, 1:-1] & v[:, :-2] & near(2, 1) & near(1, 0)
+    d2 = h[..., 2:] - 2.0 * h[..., 1:-1] + h[..., :-2]
+    w = steady.float()[:, None]  # [B, 1, T - 2]
+    n = w.sum(-1, keepdim=True).clamp_min(1.0)
+    mid = h[..., 1:-1]
+    mean = (mid * w).sum(-1, keepdim=True) / n
+    var = ((mid - mean).pow(2) * w).sum(-1, keepdim=True) / n
+    e = (d2.pow(2) / var.clamp_min(1e-6)).mean(1)  # [B, T - 2]
+    w = w[:, 0] * (n[:, 0] >= 3.0)  # a crop with under 3 steady frames has no variance to speak of
+    return (e * w).sum() / w.sum().clamp_min(1.0)
 
 
 def breath_penalty(fake: torch.Tensor, again: torch.Tensor, ap_t: torch.Tensor, weight: torch.Tensor,
@@ -367,9 +397,9 @@ def breath_inputs(old: torch.Tensor, shape: torch.Size, base: int, old_edges: tu
 
 
 def own_key(key: str, own: dict) -> str:
-    """A base's tensor name as this decoder calls it: a plain pre-upsampler Snake (pre_acts.N.a) that
-    --aa-filter 3 wraps in its oversampling filters is pre_acts.N.act.a."""
-    if key not in own and key.startswith("pre_acts."):
+    """A base's tensor name as this decoder calls it: a plain Snake (pre_acts.N.a / post_act.a) that
+    --aa-filter 3/4 wraps in its oversampling filters is pre_acts.N.act.a / post_act.act.a."""
+    if key not in own and key.startswith(("pre_acts.", "post_act.")):
         head, _, leaf = key.rpartition(".")
         if f"{head}.act.{leaf}" in own:
             return f"{head}.act.{leaf}"
@@ -377,11 +407,17 @@ def own_key(key: str, own: dict) -> str:
 
 
 def vocoder_arch_changed(old_cfg: dict, new_cfg: dict) -> bool:
-    """Whether the waveform upsampler/activation backbone changed (e.g. LeakyReLU -> SnakeBeta or stage rates),
+    """Whether the waveform upsampler/activation backbone changed (e.g. LeakyReLU -> SnakeBeta/SiLU or stage rates),
     in which case --init transfers the trained speaker/conditioning front-end while starting the vocoder + D clean."""
     old_rates = tuple(old_cfg.get("rates", (10, 6, 4, 2)))
     new_rates = tuple(new_cfg.get("rates", (10, 6, 4, 2)))
-    return bool(old_cfg.get("snake", False)) != bool(new_cfg.get("snake", False)) or old_rates != new_rates
+    return (
+        bool(old_cfg.get("snake", False)) != bool(new_cfg.get("snake", False))
+        or bool(old_cfg.get("silu", False)) != bool(new_cfg.get("silu", False))
+        or old_rates != new_rates
+        or old_cfg.get("vocoder", "hifigan") != new_cfg.get("vocoder", "hifigan")
+        or any(old_cfg.get(k) != new_cfg.get(k) for k in ("spec_ch", "spec_blocks", "spec_sr", "spec_lifter_ms"))
+    )
 
 
 def main(on_save=None) -> None:
@@ -406,6 +442,7 @@ def main(on_save=None) -> None:
     ap.add_argument("--rates", type=int, nargs="+", default=[10, 6, 4, 2], help="upsampling factors multiplying to 480 (e.g. 12 10 2 2)")
     ap.add_argument("--antialias", action="store_true", help="causal low-pass anti-imaging on upsamplers and 2x oversampled activations")
     ap.add_argument("--snake", action="store_true", help="periodic C^inf SnakeBeta activations instead of LeakyReLU")
+    ap.add_argument("--silu", action="store_true", help="smooth non-periodic C^inf SiLU activations (fast native cuDNN on Windows, zero metallic overtones)")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--init", help="another run's last.pt to start from (fine-tuning); the step count restarts")
     ap.add_argument("--disc", type=int, default=1, help="1: magnitude spectrogram discriminators; 2: banded complex ones; 3: +longer 48 kHz periods")
@@ -418,10 +455,15 @@ def main(on_save=None) -> None:
     ap.add_argument("--index-bank", type=int, default=0, help="content frames kept per speaker; >0 trains on looked-up content as conversion does")
     ap.add_argument("--stft-loss", type=float, default=0.0, help="weight of a linear-frequency log-STFT loss (resolves high harmonics)")
     ap.add_argument("--exc", default="full", choices=["full", "bandlimit", "fundamental", "multirate"], help="which excitation partials each decoder stage is fed")
-    ap.add_argument("--smooth-in", default="", help="letters: c interpolate content, p blend pitch buckets, h average hidden frames")
+    ap.add_argument("--smooth-in", default="", help="letters: c interpolate content, p blend pitch buckets, h average hidden frames, g the same on steady voiced frames only (causalvc.decoder.model.gate_hidden)")
     ap.add_argument("--only", nargs="+", help="train on these speakers only; the speaker table is kept")
     ap.add_argument("--perturb", type=float, default=0.0, help="share of steps whose content comes from a spectrally warped copy of the crop")
     ap.add_argument("--energy-loss", type=float, default=0.0, help="weight of a loss on each band's segment-averaged power (long-term tone)")
+    ap.add_argument("--tilt-loss", type=float, default=0.0, help="weight of a loss on each voiced frame's spectral balance (fundamental and bands up to 8 kHz against the frame total): holds vowels' tilt, which --energy-loss only holds on average")
+    ap.add_argument("--h-smooth", type=float, default=0.0, help="weight of a penalty on frame-to-frame wobble of the hidden "
+                    "features on steady held vowels (h_smooth_penalty), ramped in over 500 steps: smoother vowels than the recordings")
+    ap.add_argument("--ps-loudness", action="store_true", help="condition on pitch-synchronous loudness (whole glottal cycles), "
+                    "as conversion does, instead of a plain 10 ms RMS")
     ap.add_argument("--decorr", type=float, default=0.0, help="weight of a loss that makes unvoiced output depend on the random noise input (breaths, whispers, sibilants)")
     ap.add_argument("--noise-aug", type=float, default=0.0, help="experimental: share of examples whose input gets background noise, clicks, snaps or thumps "
                     "while the target stays clean (some are noise alone with a silent target), so non-voice sounds come out quiet")
@@ -438,8 +480,26 @@ def main(on_save=None) -> None:
     ap.add_argument("--expressive", action="store_true", help="continuous voicing confidence (0..1), 32-1400 Hz log-F0 register conditioning, and silence/click floor training")
     ap.add_argument("--silence-share", type=float, default=-1.0, help="share of crops that are digital silence or fade-to-silence (default: 0.06 with --expressive, else 0)")
     ap.add_argument("--aa-filter", type=int, default=1, help="2: anti-aliasing filters with 50-70 dB of attenuation (default 1: ~35 dB); "
-                    "3: also oversample the activation before each audio-rate upsampler. Fixed filters only, so a "
-                    "checkpoint trained with 1 or 2 can continue with a higher one")
+                    "3: also oversample the activation before each audio-rate upsampler; 4: also oversample the final 48 kHz ResBlocks "
+                    "and post-activation. Fixed filters only, so a checkpoint trained with a lower level can continue with a higher one")
+    ap.add_argument("--aa-ups-only", action="store_true", help="with --antialias --aa-filter 2: low-pass only the audio-rate upsamplers "
+                    "(ups[1..3]), leaving ResBlocks un-oversampled to avoid residual skip-delay phase smearing")
+    ap.add_argument("--aa-res-min-hz", type=int, default=0, help="with --antialias --aa-filter 2: minimum post-upsampler stage sample rate "
+                    "(Hz, e.g. 24000) at which ResBlocks use 2x oversampled activations; lower-rate stages stay un-oversampled")
+    ap.add_argument("--vocoder", choices=("hifigan", "spec"), default="hifigan", help="spec: Wavehax-style vocoder on the excitation's "
+                    "complex spectrogram (causal 2D ConvNeXt, overlap-add output): no upsampling, so no aliasing; a stream emits 10 ms later")
+    ap.add_argument("--spec-ch", type=int, default=64, help="with --vocoder spec: channels of the 2D blocks")
+    ap.add_argument("--spec-blocks", type=int, default=8, help="with --vocoder spec: number of 2D ConvNeXt blocks")
+    ap.add_argument("--spec-lifter-ms", type=float, default=0.0, help="with --vocoder spec: limit every frame's "
+                    "filter to +-this many ms (smooth across frequency) so it cannot wrap around its window; 0 = off")
+    ap.add_argument("--lr-warmup", type=int, default=0, help="steps of linear learning-rate warm-up (new layers)")
+    ap.add_argument("--spec-sr", type=int, choices=(24000, 32000, 48000), default=48000, help="with --vocoder spec: the rate it works "
+                    "at (output resampled to 48 kHz, empty above half of it; the target is cut there too)")
+    ap.add_argument("--aa-ups-min-hz", type=int, default=0, help="with --aa-ups-only: low-pass only the upsamplers whose output "
+                    "rate is at least this (48000: ups[3] alone, cutoff 11.4 kHz, above the voice band)")
+    ap.add_argument("--seed", type=int, default=None, help="optional RNG seed for deterministic crop order in controlled A/B runs")
+    ap.add_argument("--soft-act", type=float, default=0.0, help="smooth C^inf LeakyReLU sharpness beta (e.g. 2.0): strictly monotonic "
+                    "(no periodic overtones), native PyTorch/cuDNN on Windows, and weight-compatible with v4")
     ap.add_argument("--aper", action="store_true", help="experimental: breath-noise channels per band, as noisy as the input is there "
                     "(fixes metallic highs); from a base without them, the new inputs start at zero")
     ap.add_argument("--breath-from", type=float, default=4000.0, help="with --aper: the lowest band (Hz: 1000, 2000, "
@@ -452,13 +512,31 @@ def main(on_save=None) -> None:
                     "harmonics down in that band (by a learned depth that starts at 0)")
     ap.add_argument("--breath-cap", type=float, default=0.0, help="with --aper and --decorr: weight of a loss that keeps the "
                     "output no noisier than the target in the --breath-from bands")
+    ap.add_argument("--vowel-breath", action="store_true", help="with --decorr: ask vowels for fresh noise per band from "
+                    "--breath-from up, as --aper does, but without breath channels (the spectrogram vocoder shapes its own "
+                    "noise channel per bin)")
     ap.add_argument("--base-reg", type=float, default=0.0, help="L2-SP weight anchoring shared layers toward --init during single-voice builds so laughs, whispers and extreme registers do not drift")
     ap.add_argument("--voice", nargs="+", help="NAME=folder-or-file: new voices added to the base's speaker table (use with --init and --only)")
     args = ap.parse_args()
-    if args.breath_cap and not (args.aper and args.decorr):
-        ap.error("--breath-cap needs --aper and --decorr")
+    if args.breath_cap and not ((args.aper or args.vowel_breath) and args.decorr):
+        ap.error("--breath-cap needs --aper or --vowel-breath, and --decorr")
+    if args.vowel_breath and not args.decorr:
+        ap.error("--vowel-breath needs --decorr")
     if args.crossfade and not args.aper:
         ap.error("--crossfade needs --aper")
+    if args.aa_ups_only and not (args.antialias and args.aa_filter == 2):
+        ap.error("--aa-ups-only needs --antialias --aa-filter 2")
+    if args.aa_res_min_hz < 0 or (args.aa_res_min_hz and not (args.antialias and args.aa_filter == 2)):
+        ap.error("--aa-res-min-hz needs --antialias --aa-filter 2")
+    if args.aa_ups_min_hz and not args.aa_ups_only:
+        ap.error("--aa-ups-min-hz needs --aa-ups-only")
+    if args.aa_ups_only and args.aa_res_min_hz > 0:
+        ap.error("--aa-ups-only and --aa-res-min-hz are mutually exclusive")
+    if args.seed is not None:
+        random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(args.seed)
 
     torch.backends.cudnn.benchmark = True
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
@@ -494,6 +572,9 @@ def main(on_save=None) -> None:
         f_max = detect_fmax(target_audio)
         if f_max is not None:
             print(f"target audio bandwidth ~{f_max / 1000:.1f} kHz: capping spectral losses there", flush=True)
+    if args.vocoder == "spec" and args.spec_sr < 48000:  # the output is empty above the vocoder's Nyquist
+        f_max = min(f_max or 24000.0, 0.475 * args.spec_sr)
+        print(f"spectrogram vocoder at {args.spec_sr} Hz: target cut and spectral losses capped at {f_max / 1000:.1f} kHz", flush=True)
     cfg = {
         "channels": args.channels,
         "dim": args.dim,
@@ -506,6 +587,7 @@ def main(on_save=None) -> None:
         **(({"rates": list(args.rates)}) if list(args.rates) != [10, 6, 4, 2] else {}),
         **(({"antialias": True}) if args.antialias else {}),
         **(({"snake": True}) if args.snake else {}),
+        **(({"silu": True}) if args.silu else {}),
         **(({"content_hz": 100}) if content_hz == 100 else {}),
         **(({"tone": 2}) if args.tone else {}),
         **(({"expressive": True}) if args.expressive else {}),
@@ -516,6 +598,12 @@ def main(on_save=None) -> None:
            if args.aper and args.breath_bands == "high" else {}),
         **(({"crossfade": True}) if args.aper and args.crossfade else {}),
         **(({"aa_filter": args.aa_filter}) if args.aa_filter != 1 else {}),
+        **(({"aa_ups_only": True}) if args.aa_ups_only else {}),
+        **(({"aa_res_min_hz": args.aa_res_min_hz}) if args.aa_res_min_hz else {}),
+        **(({"aa_ups_min_hz": args.aa_ups_min_hz}) if args.aa_ups_min_hz else {}),
+        **(({"vocoder": "spec", "spec_ch": args.spec_ch, "spec_blocks": args.spec_blocks, "spec_sr": args.spec_sr,
+                **({"spec_lifter_ms": args.spec_lifter_ms} if args.spec_lifter_ms else {})}) if args.vocoder == "spec" else {}),
+        **(({"soft_act": args.soft_act}) if args.soft_act else {}),
     }
     gen, disc, mel_loss = Decoder(len(spk), **cfg).to(dev), Discriminators(args.disc).to(dev), MelLoss(f_max=f_max).to(dev)
     print(f"generator {sum(p.numel() for p in gen.parameters()) / 1e6:.1f}M params", flush=True)
@@ -599,7 +687,7 @@ def main(on_save=None) -> None:
         ema = {a: (saved_ema or {}).get(a, own[a]).detach().clone().float() for a in names}
         if saved_ema is None and step:
             print("the checkpoint has no weight average: it starts from the current weights", flush=True)
-    decay = lambda s: 0.999996**s  # noqa: E731  (halves every ~170k steps)
+    decay = lambda s: 0.999996**s * min(1.0, (s + 1) / max(args.lr_warmup, 1))  # noqa: E731  (halves every ~170k steps)
     sch_g = torch.optim.lr_scheduler.LambdaLR(opt_g, decay, last_epoch=-1)
     sch_d = torch.optim.lr_scheduler.LambdaLR(opt_d, decay, last_epoch=-1)
     for _ in range(step):
@@ -624,9 +712,11 @@ def main(on_save=None) -> None:
                 print(f"L2-SP base anchor active on {len(base_anchor)} shared tensors ({anchor_numel / 1e6:.1f}M params, weight={args.base_reg})", flush=True)
 
     silence_share = (0.06 if args.expressive else 0.0) if args.silence_share < 0 else args.silence_share
+    loader_gen = torch.Generator().manual_seed(args.seed) if args.seed is not None else None
     loader = torch.utils.data.DataLoader(
         Crops(spk, args.seconds, args.steps * args.batch, args.only, silence_share=silence_share), batch_size=args.batch,
-        num_workers=args.workers, drop_last=True, persistent_workers=True, worker_init_fn=_quiet_worker,
+        num_workers=args.workers, drop_last=True, persistent_workers=True,
+        worker_init_fn=_seeded_worker if args.seed is not None else _quiet_worker, generator=loader_gen,
     )
     # Reconstruct frames that end before the encoder's zero-padded lookahead region.
     t_total = int(args.seconds * 100)
@@ -636,6 +726,7 @@ def main(on_save=None) -> None:
     cmel = CausalMel().to(dev)
     spec_loss = SpecLoss(f_max=f_max).to(dev)
     energy_loss = EnergyLoss(f_max=f_max).to(dev)
+    tilt_loss = TiltLoss().to(dev)
     bank = None
     if args.index_bank:
         bank_cache = (
@@ -660,6 +751,7 @@ def main(on_save=None) -> None:
         return torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16)
 
     prog = Progress(args.steps, step)
+    first_step = step  # --h-smooth ramps in from here
     stop = {"now": False}  # set by Ctrl-C or a terminate signal: save a checkpoint, then leave
 
     def _stop(*_):
@@ -682,6 +774,8 @@ def main(on_save=None) -> None:
         if args.colour_aug:
             src = colour(src, args.colour_aug)
         content, f0, voicing, loud = extract_all(enc, rmvpe, src)
+        if args.ps_loudness:  # what conversion feeds the decoder (pitch_sync_loudness), not a plain 10 ms RMS
+            loud = pitch_sync_loudness(src, f0)[:, : loud.shape[1]]
         warp_k = None
         if args.perturb and random.random() < args.perturb:
             warp_k = random.choice(WARP_STEPS)
@@ -696,10 +790,22 @@ def main(on_save=None) -> None:
         # measured on what the microphone hears, as a stream can (each frame from the audio up to its end)
         breath = aperiodicity(src, f0, causal=gen.causal_aper, edges=gen.source.breath_edges)[:, :th] if gen.source.aper else None
         exc = gen.source(f0[:, :th], voicing=None if v_in is None else v_in[:, :th], ap=breath)
-        reg = gen.register_vec(f0[:, lo:hi], None if v_in is None else v_in[:, lo:hi]) if gen.reg_cond is not None else None
+        # The spectrogram vocoder gets the audio before the crop (frame lo's window covers it) and one frame
+        # after it (the crop's last hop needs frame hi), so the crop's edges come out as a stream makes them.
+        sl = 1 if gen.spec is not None else 0
+        assert lo >= sl and hi + sl <= th, "the crop needs a frame of room on each side"
+        reg = (gen.register_vec(f0[:, lo : hi + sl], None if v_in is None else v_in[:, lo : hi + sl])
+               if gen.reg_cond is not None else None)
+
+        def synth(e):
+            y = gen.generate(h[..., lo : hi + sl], g, e[..., (lo - sl) * FRAME : (hi + sl) * FRAME], reg=reg, hist=bool(sl))
+            return y[..., : (hi - lo) * FRAME]
+
         with amp():
-            fake = gen.generate(h[..., lo:hi], g, exc[..., lo * FRAME : hi * FRAME], reg=reg).float()
+            fake = synth(exc).float()
         real = wav[:, None, lo * FRAME : hi * FRAME]
+        if gen.spec is not None and gen.spec.sr < 48000:  # the same band as the output, for the discriminators too
+            real = gen.spec.up(gen.spec.down(real))[..., : real.shape[-1]]
 
         # Real and generated audio in one pass: the discriminators treat every example on its own, so
         # this is the same as two passes, with half the kernel launches.
@@ -732,16 +838,16 @@ def main(on_save=None) -> None:
             # time; without this the decoder computes one fixed noise-like pattern from the features and
             # ignores the noise it is given. Penalise the per-frame correlation of the two outputs where unvoiced
             # (or half-voiced in laughs/sighs), but never on silent target frames where the output should be 0.
-            exc2 = gen.source(f0[:, :th], voicing=None if v_in is None else v_in[:, :th], ap=breath)[..., lo * FRAME : hi * FRAME]
+            exc2 = gen.source(f0[:, :th], voicing=None if v_in is None else v_in[:, :th], ap=breath)
             with amp():
-                again = gen.generate(h[..., lo:hi], g, exc2, reg=reg).float()
+                again = synth(exc2).float()
             a, b = (y[:, 0].unflatten(1, (-1, FRAME)) for y in (fake, again))
             a, b = a - a.mean(-1, keepdim=True), b - b.mean(-1, keepdim=True)
             corr = (a * b).sum(-1) / (a.norm(dim=-1) * b.norm(dim=-1) + 1e-5)
             audible = (real[:, 0].unflatten(1, (-1, FRAME)).pow(2).mean(-1).sqrt() > 3e-4).float()
             quiet = ((1.0 - v_in[:, lo:hi]).pow(2) if v_in is not None else (f0[:, lo:hi] == 0).float()) * audible
             loss_dc = (corr.pow(2) * quiet).sum() / quiet.sum().clamp_min(1.0)
-            if breath is not None:
+            if breath is not None or args.vowel_breath:
                 # Vowels too: per band from --breath-from up, the output may be no more regular than the
                 # target is there. With (1 - voicing)^2 above, vowels are never asked for fresh noise, and
                 # the spectral losses reward a fixed, clean answer (a buzzy, robotic voice).
@@ -773,6 +879,16 @@ def main(on_save=None) -> None:
             loss_en = energy_loss(fake, real)
             loss_g = loss_g + args.energy_loss * loss_en
             log["energy"] = log.get("energy", 0.0) + loss_en.item() / 100
+        if args.h_smooth:
+            loss_hs = h_smooth_penalty(h[..., lo:hi], f0[:, lo:hi], loud[:, lo:hi])  # only what's synthesised
+            loss_g = loss_g + args.h_smooth * min(1.0, (step - first_step + 1) / 500) * loss_hs
+            log["hsmooth"] = log.get("hsmooth", 0.0) + loss_hs.item() / 100
+        if args.tilt_loss:
+            audible_t = (real[:, 0].unflatten(1, (-1, FRAME)).pow(2).mean(-1).sqrt() > 3e-4).float()
+            vw = (v_in[:, lo:hi] if v_in is not None else (f0[:, lo:hi] > 0).float()) * audible_t
+            loss_tl = tilt_loss(fake, real, f0[:, lo:hi], vw)
+            loss_g = loss_g + args.tilt_loss * loss_tl
+            log["tilt"] = log.get("tilt", 0.0) + loss_tl.item() / 100
         opt_g.zero_grad(set_to_none=True)
         loss_g.backward()
         disc.requires_grad_(True)

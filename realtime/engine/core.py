@@ -815,6 +815,8 @@ class RealtimeEngine:
             )
         if "index_rate" in changed and hasattr(self.voice, "change_index_rate"):
             self.voice.change_index_rate(self.settings.index_rate)
+        if "vowel_smoothing" in changed and hasattr(self.voice, "change_vowel_smoothing"):
+            self.voice.change_vowel_smoothing(self.settings.vowel_smoothing)
         if "input_gain_db" in changed and getattr(self, "loudness", None) is not None:
             # The model follows the input level: earlier readings no longer apply.
             self.loudness.reset()
@@ -838,6 +840,7 @@ class RealtimeEngine:
         updates = {key: getattr(defaults, key) for key in keys}
         if group == "general" and hasattr(self, "voice"):
             updates["output_lpf"] = not getattr(self.voice, "is_antialiased", False)
+            updates["vowel_smoothing"] = bool(getattr(self.voice, "default_smoothing", False))
         self.update_settings(updates)
         if group == "general":
             self.flush_model_settings_save(force=True)
@@ -1161,13 +1164,19 @@ class RealtimeEngine:
         self.voice = self.build_voice(model)
         if not self._has_saved_output_lpf(model):
             self.settings.output_lpf = not getattr(self.voice, "is_antialiased", False)
+        if not self._has_saved_setting(model, "vowel_smoothing"):
+            self.settings.vowel_smoothing = bool(getattr(self.voice, "default_smoothing", False))
 
     def _has_saved_output_lpf(self, model):
+        return self._has_saved_setting(model, "output_lpf")
+
+    def _has_saved_setting(self, model, key):
+        """Whether this voice's saved or embedded settings choose ``key`` (else its default comes from the voice)."""
         saved = self.voice_settings.get(model.voice) if hasattr(self, "voice_settings") else None
-        if isinstance(saved, dict) and "output_lpf" in saved:
+        if isinstance(saved, dict) and key in saved:
             return True
         embedded = embedded_settings(model)
-        return isinstance(embedded, dict) and "output_lpf" in embedded
+        return isinstance(embedded, dict) and key in embedded
 
     def build_voice(self, model, voice_settings=None):
         get = voice_settings.__getitem__ if voice_settings is not None else lambda key: getattr(self.settings, key)
@@ -1181,6 +1190,8 @@ class RealtimeEngine:
                 pitch_curve_strength=get("pitch_curve_strength"),
                 pitch_curve_pivot_hz=self.settings.pitch_baseline_hz,
                 pitch_curve_points=get("pitch_curve_points"),
+                # unless this voice's settings choose it, the voice decides (on when trained with it)
+                vowel_smoothing=get("vowel_smoothing") if self._has_saved_setting(model, "vowel_smoothing") else None,
             )
         except Exception as error:
             raise EngineError(
@@ -1190,6 +1201,8 @@ class RealtimeEngine:
             ) from error
         if voice_settings is not None and not self._has_saved_output_lpf(model):
             voice_settings["output_lpf"] = not getattr(voice, "is_antialiased", False)
+        if voice_settings is not None and not self._has_saved_setting(model, "vowel_smoothing"):
+            voice_settings["vowel_smoothing"] = bool(getattr(voice, "default_smoothing", False))
         return voice
 
     @property

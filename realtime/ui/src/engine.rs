@@ -111,6 +111,9 @@ pub struct Settings {
     /// How much of what is said is drawn from the voice's own audio (its index), 0-1; 0 is off.
     #[serde(default)]
     pub index_rate: f32,
+    /// Gated smoothing of held, voiced sounds (smoother vowels, consonants untouched, no added delay).
+    #[serde(default = "default_true")]
+    pub vowel_smoothing: bool,
 }
 
 fn default_pitch_baseline() -> f32 {

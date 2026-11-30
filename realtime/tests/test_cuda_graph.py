@@ -96,6 +96,47 @@ class CudaGraphTest(unittest.TestCase):
         half = moved.shape[0] // 2 + RATE // 5
         self.assertGreater(float((moved[half:] - plain[half:]).abs().max()), 1e-2)
 
+    def test_vowel_smoothing_reaches_a_recorded_graph(self):
+        """Off sounds exactly as before, on matches block by block, and switching it changes the
+        output without recording again."""
+        from engine.settings import MODEL_SETTING_KEYS, EngineSettings
+
+        self.assertIn("vowel_smoothing", MODEL_SETTING_KEYS)
+        self.assertTrue(EngineSettings().vowel_smoothing)
+        device = torch.device(f"cuda:{torch.cuda.device_count() - 1}")
+
+        def run(graphs, on=None, change_to=None):
+            voice = causalvc_backend.CausalVC(0.0, str(find_voice().model_path), device, cuda_graphs=graphs, vowel_smoothing=on)
+            voice.warm(1920)
+            if not graphs:
+                voice.vc.prepare(1920)
+                for _ in range(13):
+                    voice.vc.process(torch.zeros(32 * 480, device=device))
+                for _ in range(3):
+                    voice.vc.process(torch.zeros(1920, device=device))
+            x = speech_like(2.0).to(device)
+            torch.manual_seed(0)
+            out = []
+            for i in range(0, x.shape[0] - 1919, 1920):
+                if change_to is not None and i == x.shape[0] // 2 // 1920 * 1920:
+                    voice.change_vowel_smoothing(change_to)
+                out.append(voice.process(x[i : i + 1920]))
+            return voice, torch.cat(out).cpu()
+
+        rms = lambda t: float(t.pow(2).mean().sqrt())  # noqa: E731
+        default_voice, default = run(True)
+        _, off = run(True, on=default_voice.default_smoothing)
+        self.assertLess(rms(default - off), 1e-3 * rms(off))  # unset: on
+        _, plain = run(True, on=False)
+        _, graph = run(True, on=True)
+        _, eager = run(False, on=True)
+        self.assertLess(rms(graph - eager), 1e-3 * rms(eager))
+        self.assertGreater(rms(graph - plain), 1e-3 * rms(plain))
+        _, moved = run(True, on=False, change_to=True)
+        half = moved.shape[0] // 2 + RATE // 5
+        self.assertLess(rms(moved[: moved.shape[0] // 2] - plain[: moved.shape[0] // 2]), 1e-3 * rms(plain))
+        self.assertGreater(float((moved[half:] - plain[half:]).abs().max()), 1e-3)
+
     def test_reset_starts_the_stream_again(self):
         device = torch.device(f"cuda:{torch.cuda.device_count() - 1}")
         voice = causalvc_backend.CausalVC(0.0, str(find_voice().model_path), device, cuda_graphs=True)
@@ -304,6 +345,63 @@ class CudaGraphTest(unittest.TestCase):
             self.assertLess(float((y_whole - y_blocks).abs().max().item()), 1e-6)
 
             # 2) Full 10 ms (480-sample) CUDA Graph recording and replay parity.
+            x = speech_like(1.0).to(device)
+            graph_vc = FastStreamingVC(dec_path, spec["pitch"], str(device), None, graphs=True)
+            graph_vc.set_voice(spec["speaker"], semitones=4.0)
+            torch.manual_seed(1)
+            graph_vc.prepare(480)
+            self.assertIsNotNone(graph_vc.graph)
+            ref_vc = FastStreamingVC(dec_path, spec["pitch"], str(device), None, graphs=False)
+            ref_vc.set_voice(spec["speaker"], semitones=4.0)
+            torch.manual_seed(1)
+            for _ in range(13):
+                ref_vc.process(torch.zeros(32 * 480, device=device))
+            for _ in range(3):
+                ref_vc.process(torch.zeros(480, device=device))
+            torch.manual_seed(0)
+            yg = torch.cat([graph_vc.process(x[i : i + 480]) for i in range(0, len(x), 480)]).cpu()
+            torch.manual_seed(0)
+            ye = torch.cat([ref_vc.process(x[i : i + 480]) for i in range(0, len(x), 480)]).cpu()
+            self.assertLess(float((yg - ye).abs().max().item()), 1e-4)
+
+
+    def test_gated_hidden_smoothing_streams_like_the_whole_sequence(self):
+        # smooth_in "g": FastStreamingVC._features block by block must equal Decoder.features on the whole sequence
+        # (the gate's previous frame carried across blocks), and the 10 ms CUDA graph must replay the eager path.
+        import tempfile
+        from pathlib import Path
+        from causalvc.decoder.model import Decoder
+        from causalvc.fast import FastStreamingVC
+        from causalvc.voice import load
+
+        device = torch.device(f"cuda:{torch.cuda.device_count() - 1}")
+        spec = load(find_voice().model_path)
+        cfg = {"channels": 128, "dim": 96, "rates": [12, 10, 2, 2], "bands": 4, "glide": "next", "lookahead": 0,
+               "mel_cond": False, "exc": "bandlimit", "smooth_in": "pg", "content_hz": 100}
+        torch.manual_seed(11)
+        dec = Decoder(1, **cfg).eval()
+        with tempfile.TemporaryDirectory() as tmp:
+            dec_path = str(Path(tmp) / "decoder.pt")
+            torch.save({"generator": dec.state_dict(), "cfg": cfg, "speakers": [spec["speaker"]], "step": 1}, dec_path)
+            vc = FastStreamingVC(dec_path, spec["pitch"], str(device), None, graphs=False)
+            vc.set_voice(spec["speaker"], semitones=0.0)
+            T = 24
+            torch.manual_seed(2)
+            content = torch.randn(T, 768, device=device)
+            f0 = torch.where(torch.rand(T, device=device) > 0.25, torch.full((T,), 210.0, device=device), torch.zeros(T, device=device))
+            loud = -30.0 + 3.0 * torch.randn(T, device=device)
+            g = vc.dec.speaker(vc.spk)
+            tf32 = torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32
+            torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = False
+            try:
+                with torch.no_grad():
+                    whole, _ = vc.dec.features(content[None], f0[None], loud[None], vc.spk, content_hz=100)
+                    vc.reset()
+                    blocks = torch.cat([vc._features(content[t : t + 2], f0[t : t + 2], loud[t : t + 2], g) for t in range(0, T, 2)], -1)
+            finally:
+                torch.backends.cudnn.allow_tf32, torch.backends.cuda.matmul.allow_tf32 = tf32
+            self.assertLess(float((whole - blocks).abs().max().item()), 1e-5)
+
             x = speech_like(1.0).to(device)
             graph_vc = FastStreamingVC(dec_path, spec["pitch"], str(device), None, graphs=True)
             graph_vc.set_voice(spec["speaker"], semitones=4.0)

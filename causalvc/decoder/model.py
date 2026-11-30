@@ -14,6 +14,8 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint
+import torchaudio
 from torch.nn.utils.parametrizations import weight_norm
 
 SR = 48000
@@ -118,11 +120,12 @@ def _get_snake_fused():
 
 class _SnakeBetaFn(torch.autograd.Function):
     """Memory-lean & Triton-fused autograd for SnakeBeta: saves only x (in x.dtype, e.g. bf16)
-    and fuses all elementwise trig ops into a single kernel (~8x lower VRAM, ~3x faster step time)."""
+    and fuses all elementwise trig ops into a single kernel (~8x lower VRAM, ~3x faster step time).
+    Falls back cleanly to eager PyTorch on Windows or when Triton is unavailable."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-        global _SNAKE_FUSED_OK
+        global _SNAKE_FUSED, _SNAKE_FUSED_OK
         ctx.save_for_backward(x, a, b)
         if x.is_cuda and x.dtype != torch.float64:
             fused = _get_snake_fused()
@@ -130,12 +133,13 @@ class _SnakeBetaFn(torch.autograd.Function):
                 try:
                     return fused[0](x, a, b)
                 except Exception:
+                    _SNAKE_FUSED = None
                     _SNAKE_FUSED_OK = False
         return _snake_fwd_eager(x, a, b)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        global _SNAKE_FUSED_OK
+        global _SNAKE_FUSED, _SNAKE_FUSED_OK
         x, a, b = ctx.saved_tensors
         if x.is_cuda and x.dtype != torch.float64:
             fused = _get_snake_fused()
@@ -143,6 +147,7 @@ class _SnakeBetaFn(torch.autograd.Function):
                 try:
                     return fused[1](grad_out, x, a, b)
                 except Exception:
+                    _SNAKE_FUSED = None
                     _SNAKE_FUSED_OK = False
         return _snake_bwd_eager(grad_out, x, a, b)
 
@@ -164,15 +169,40 @@ class SnakeBeta(nn.Module):
         return (xf + ib * torch.sin(a * xf).pow(2)).to(x.dtype)
 
 
-class AntiAliasAct(nn.Module):
-    """Causal 2x polyphase oversampled activation (SnakeBeta or LeakyReLU): suppresses nonlinear harmonic folding."""
+class SoftLeakyReLU(nn.Module):
+    """Smooth C^inf LeakyReLU(0.1) with f(0) = 0: strictly monotonic (no periodic overtones),
+    native PyTorch/cuDNN (fast on Windows without Triton), and zero trainable parameters."""
 
-    def __init__(self, channels: int, taps: int = 16, snake: bool = False, cutoff: float = 0.50, beta: float = 7.0):
+    def __init__(self, beta: float = 2.0, slope: float = 0.1):
+        super().__init__()
+        assert beta > 0.0
+        self.beta = float(beta)
+        self.slope = float(slope)
+        self._offset = math.log(2.0) / self.beta
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.slope * x + (1.0 - self.slope) * (F.softplus(x, beta=self.beta) - self._offset)
+
+
+class AntiAliasAct(nn.Module):
+    """Causal 2x polyphase oversampled activation (SnakeBeta, SiLU, SoftLeakyReLU, or LeakyReLU): suppresses nonlinear harmonic folding."""
+
+    def __init__(self, channels: int, taps: int = 16, snake: bool = False, cutoff: float = 0.50, beta: float = 7.0,
+                 soft_act: float = 0.0, silu: bool = False):
         super().__init__()
         assert taps % 2 == 0
         self.channels, self.pad_up, self.pad_dn = channels, taps // 2 - 1, taps - 2
         self.snake = bool(snake)
-        self.act = SnakeBeta(channels) if self.snake else None
+        self.silu = bool(silu)
+        self.soft_act = float(soft_act)
+        if self.snake:
+            self.act: nn.Module | None = SnakeBeta(channels)
+        elif self.silu:
+            self.act = nn.SiLU()
+        elif self.soft_act > 0.0:
+            self.act = SoftLeakyReLU(self.soft_act)
+        else:
+            self.act = None
         h = min_phase_lpf(cutoff, taps=taps, beta=beta)
         up = torch.stack([2.0 * h[1::2], 2.0 * h[0::2]], dim=0)[:, None, :].repeat(channels, 1, 1)
         dn = h[None, None, :].repeat(channels, 1, 1)
@@ -250,15 +280,19 @@ STRONG_AA = {"taps": 48, "cutoff": 0.46, "beta": 14.0}
 
 class ResBlock(nn.Module):
     def __init__(self, ch: int, k: int, dilations: tuple[int, ...] = (1, 3, 5), antialias: bool = False, snake: bool = False,
-                 strong: bool = False):
+                 strong: bool = False, soft_act: float = 0.0, silu: bool = False):
         super().__init__()
         self.c1 = nn.ModuleList(CConv(ch, ch, k, d) for d in dilations)
         self.c2 = nn.ModuleList(CConv(ch, ch, k, 1) for _ in dilations)
         aa = STRONG_AA if strong else {}
-        self.a1 = nn.ModuleList(AntiAliasAct(ch, snake=snake, **aa) for _ in dilations) if antialias else None
-        self.a2 = nn.ModuleList(AntiAliasAct(ch, snake=snake, **aa) for _ in dilations) if antialias else None
+        self.a1 = nn.ModuleList(AntiAliasAct(ch, snake=snake, soft_act=soft_act, silu=silu, **aa) for _ in dilations) if antialias else None
+        self.a2 = nn.ModuleList(AntiAliasAct(ch, snake=snake, soft_act=soft_act, silu=silu, **aa) for _ in dilations) if antialias else None
         self.s1 = nn.ModuleList(SnakeBeta(ch) for _ in dilations) if (snake and not antialias) else None
         self.s2 = nn.ModuleList(SnakeBeta(ch) for _ in dilations) if (snake and not antialias) else None
+        if not antialias and not snake:
+            self.soft: nn.Module | None = nn.SiLU() if silu else (SoftLeakyReLU(soft_act) if soft_act > 0.0 else None)
+        else:
+            self.soft = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.a1 is not None:
@@ -268,6 +302,10 @@ class ResBlock(nn.Module):
         if self.s1 is not None:
             for c1, c2, s1, s2 in zip(self.c1, self.c2, self.s1, self.s2):
                 x = x + c2(s2(c1(s1(x))))
+            return x
+        if self.soft is not None:
+            for c1, c2 in zip(self.c1, self.c2):
+                x = x + c2(self.soft(c1(self.soft(x))))
             return x
         for c1, c2 in zip(self.c1, self.c2):
             x = x + c2(F.leaky_relu(c1(F.leaky_relu(x, 0.1)), 0.1))
@@ -362,6 +400,153 @@ def _breath_fir_bank(edges: tuple[float, ...], taps: int = BREATH_TAPS, beta: fl
         h = (c_hi * torch.sinc(c_hi * m) - c_lo * torch.sinc(c_lo * m)) * w
         kernels.append((h / h.pow(2).sum().sqrt().clamp_min(1e-12)).float())
     return torch.stack(kernels, dim=0)[:, None, :]
+
+
+class CausalConvNeXt2d(nn.Module):
+    """ConvNeXt block on a spectrogram [B, C, T, F]: depthwise kt x kf conv that looks only at past and
+    present frames (time padded on the left), LayerNorm over channels, pointwise MLP, layer scale."""
+
+    def __init__(self, ch: int, hidden: int, kt: int = 7, kf: int = 7):
+        super().__init__()
+        self.kt, self.kf = kt, kf
+        self.dw = nn.Conv2d(ch, ch, (kt, kf), padding=(0, kf // 2), groups=ch)
+        self.norm = nn.LayerNorm(ch)
+        self.pw1, self.pw2 = nn.Linear(ch, hidden), nn.Linear(hidden, ch)
+        self.scale = nn.Parameter(torch.full((ch,), 0.1))
+
+    def body(self, x: torch.Tensor) -> torch.Tensor:
+        """x already holds kt - 1 frames of history in front: [B, C, T + kt - 1, F] -> [B, C, T, F] update."""
+        y = self.dw(x).permute(0, 2, 3, 1)
+        y = self.pw2(F.gelu(self.pw1(self.norm(y)))) * self.scale
+        return y.permute(0, 3, 1, 2)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        z = F.pad(x, (0, 0, self.kt - 1, 0))
+        if self.training and torch.is_grad_enabled():  # [B, C, T, F] maps are large: recompute in backward
+            return x + torch.utils.checkpoint.checkpoint(self.body, z, use_reentrant=False)
+        return x + self.body(z)
+
+
+class SpecVocoder(nn.Module):
+    """Wavehax-style vocoder (arXiv 2411.06807): the excitation's complex spectrogram (every Source
+    channel, real and imaginary) plus the hidden features become a [C, T, F] map that causal 2D ConvNeXt
+    blocks refine. Unlike Wavehax, the head does not write the spectrum itself: it predicts a complex gain
+    per bin for each excitation channel and sums the filtered channels. Filtering keeps the source's
+    harmonics and their phase from frame to frame, so the output follows the pitch from the start (a
+    directly written spectrum, or a free term added to the filtered one, came out as fixed tones at the
+    bins' own frequencies). Noise has a channel of its own: white noise at a fixed level with a real
+    (phase-free, non-negative) gain, so breathiness can rise without raising the harmonics (the Source's noise sits
+    30 dB under them in vowels, in the same channels). With `lifter_ms`, every gain is smoothed across
+    frequency (its impulse response limited to +-lifter_ms, tapered), so no frame's filter rings past its
+    window and wraps around: that wrap, and frames that disagree, flutter at the 100 Hz frame rate. The
+    result is turned into audio by overlap-add. No upsampling stack and no time-domain nonlinearity, so
+    nothing can alias.
+
+    `sr` (24, 32 or 48 kHz) is the rate it works at: the excitation is resampled down to it and the output
+    back up to 48 kHz, empty above sr / 2. The hop stays 10 ms (`sr // 100` samples). Frame t's window
+    covers that rate's samples [(t - 1) * hop, (t + 1) * hop) (sqrt-Hann, 50 % overlap, so the windows'
+    product sums to exactly 1). Hop t of the output is finished by frame t + 1: a stream emits it one
+    frame later than the time-domain decoder."""
+
+    #: Kaiser sinc resampling, about 80 dB down past Nyquist; reaches 16 samples of the lower rate each way
+    #: (0.5 ms at 32 kHz), which a stream adds as lookahead.
+    RESAMPLE = dict(lowpass_filter_width=16, rolloff=0.94, resampling_method="sinc_interp_kaiser", beta=14.77)
+
+    NOISE = 0.1 / 3  # the Source's unvoiced noise level
+
+    def __init__(self, n_exc: int, dim: int, spk_dim: int, ch: int = 64, blocks: int = 8, kt: int = 7, kf: int = 7,
+                 sr: int = SR, lifter_ms: float = 0.0):
+        super().__init__()
+        assert sr in (24000, 32000, 48000)
+        self.sr, self.hop = sr, sr // 100
+        self.win = 2 * self.hop
+        self.bins = self.win // 2 + 1
+        self.register_buffer("window", torch.hann_window(self.win, periodic=True).sqrt(), persistent=False)
+        self.lifter_ms = float(lifter_ms)
+        if self.lifter_ms > 0:
+            taps = self.lifter_ms * sr / 1000.0
+            k = torch.arange(self.win, dtype=torch.float32)
+            dist = torch.minimum(k, self.win - k)  # circular: negative lags sit at the end
+            lw = torch.where(dist < taps, torch.cos(0.5 * math.pi * dist / taps) ** 2, torch.zeros_like(dist))
+            self.register_buffer("lifter", lw, persistent=False)
+        else:
+            self.lifter = None
+        n_exc = n_exc + 1  # plus the noise channel (last)
+        self.cond_map = nn.Conv1d(dim, self.bins, 1)  # the hidden features as one more input channel per bin
+        self.inp = nn.Conv2d(2 * n_exc + 1, ch, 1)
+        self.cond = nn.Linear(dim, ch)  # and as a per-frame bias on every bin
+        self.spk = nn.Linear(spk_dim, ch)
+        self.reg = nn.Linear(2, ch)
+        self.blocks = nn.ModuleList(CausalConvNeXt2d(ch, 2 * ch, kt, kf) for _ in range(blocks))
+        self.norm = nn.LayerNorm(ch)
+        self.n_exc = n_exc
+        self.out = nn.Linear(ch, 2 * n_exc - 1)  # complex gain per excitation channel, a real one for noise
+        nn.init.normal_(self.out.weight, std=1e-3), nn.init.zeros_(self.out.bias)
+
+    def down(self, x: torch.Tensor) -> torch.Tensor:
+        """48 kHz -> this vocoder's rate."""
+        return x if self.sr == SR else torchaudio.functional.resample(x.float().contiguous(), SR, self.sr, **self.RESAMPLE)
+
+    def up(self, x: torch.Tensor) -> torch.Tensor:
+        """This vocoder's rate -> 48 kHz."""
+        return x if self.sr == SR else torchaudio.functional.resample(x.float().contiguous(), self.sr, SR, **self.RESAMPLE)
+
+    def analyse(self, e: torch.Tensor, hist: torch.Tensor | None = None) -> torch.Tensor:
+        """e [B, C, T * hop] at this vocoder's rate (after `hist` [B, C, hop], zeros if None) -> [B, 2C, T, F]
+        (real, imaginary)."""
+        with torch.autocast(e.device.type, enabled=False):
+            e = e.float()
+            z = torch.cat([e.new_zeros(*e.shape[:2], self.hop) if hist is None else hist.float(), e], dim=-1)
+            fr = z.unfold(-1, self.win, self.hop) * self.window  # [B, C, T, win]
+            X = torch.fft.rfft(fr, dim=-1) / math.sqrt(self.win)
+            return torch.cat([X.real, X.imag], dim=1)
+
+    def spectrum(self, X: torch.Tensor, h: torch.Tensor, g: torch.Tensor, reg: torch.Tensor | None, step=None) -> torch.Tensor:
+        """X [B, 2C, T, F], h [B, D, T] -> complex frames [B, T, F]. `step(i, x)` replaces block i's call
+        (streaming keeps each block's time history)."""
+        x = torch.cat([X.to(h.dtype), self.cond_map(h)[:, None].transpose(2, 3)], dim=1)
+        x = self.inp(x)
+        bias = self.cond(h.transpose(1, 2)) + self.spk(g)[:, None]
+        if reg is not None:
+            bias = bias + self.reg(reg.to(bias.dtype))
+        x = x + bias.transpose(1, 2)[..., None]
+        for i, b in enumerate(self.blocks):
+            x = b(x) if step is None else step(i, x)
+        y = self.out(self.norm(x.permute(0, 2, 3, 1))).float()  # [B, T, F, 2n - 1]
+        n = self.n_exc
+        with torch.autocast(y.device.type, enabled=False):
+            Xf = X.float()
+            E = torch.complex(Xf[:, :n], Xf[:, n:]).permute(0, 2, 3, 1)  # [B, T, F, n]
+            # The noise gain is a magnitude: a sign that flips between frames would cancel in the crossfade.
+            re = torch.cat([y[..., : n - 1], y[..., n - 1 : n].abs()], dim=-1)  # the noise channel is last
+            gain = torch.complex(re, F.pad(y[..., n:], (0, 1)))  # and its imaginary part is 0
+            if self.lifter is not None:
+                ir = torch.fft.irfft(gain, n=self.win, dim=2) * self.lifter[:, None]
+                gain = torch.fft.rfft(ir, dim=2)
+            return (gain * E).sum(-1)
+
+    def synthesise(self, Y: torch.Tensor) -> torch.Tensor:
+        """Complex frames [B, T, F] -> overlap-added audio at this vocoder's rate [B, (T + 1) * hop], starting
+        one hop before frame 0."""
+        with torch.autocast(Y.device.type, enabled=False):
+            fr = torch.fft.irfft(Y, n=self.win, dim=-1) * math.sqrt(self.win) * self.window  # [B, T, win]
+            b, t, _ = fr.shape
+            return F.fold(fr.transpose(1, 2), (1, (t + 1) * self.hop), (1, self.win), stride=(1, self.hop))[:, 0, 0]
+
+    def with_noise(self, e: torch.Tensor) -> torch.Tensor:
+        """Append the noise channel to an excitation at this vocoder's rate."""
+        return torch.cat([e, torch.randn_like(e[:, :1]) * self.NOISE], dim=1)
+
+    def forward(self, h, g, e, reg=None, hist: bool = False) -> torch.Tensor:
+        """e [B, C, T * FRAME] at 48 kHz -> [B, 1, T * FRAME] at 48 kHz; the last hop is missing frame T's
+        half (a stream finishes it a frame later). With `hist`, e starts one FRAME earlier: the audio before
+        frame 0, which its window covers (training crops pass it instead of zeros)."""
+        e = self.with_noise(self.down(e).float())
+        past = None
+        if hist:
+            past, e = e[..., : self.hop], e[..., self.hop :]
+        y = self.synthesise(self.spectrum(self.analyse(e, past), h, g, reg))[:, self.hop :]
+        return self.up(y)[:, None]
 
 
 class Source(nn.Module):
@@ -623,6 +808,16 @@ class Decoder(nn.Module):
         causal_aper: bool = False,
         breath_edges: tuple[float, ...] | None = None,
         crossfade: bool = False,
+        soft_act: float = 0.0,
+        silu: bool = False,
+        aa_ups_only: bool = False,
+        aa_res_min_hz: int = 0,
+        aa_ups_min_hz: int = 0,
+        vocoder: str = "hifigan",
+        spec_ch: int = 64,
+        spec_blocks: int = 8,
+        spec_sr: int = SR,
+        spec_lifter_ms: float = 0.0,
     ):
         super().__init__()
         assert not aper or (bands == 4 and exc == "bandlimit"), "breath channels need --bands 4 --exc bandlimit"
@@ -633,6 +828,22 @@ class Decoder(nn.Module):
         self.rates = rates
         self.antialias = bool(antialias)
         self.snake = bool(snake)
+        self.silu = bool(silu)
+        self.soft_act = float(soft_act)
+        self.aa_filter = int(aa_filter)
+        self.aa_ups_only = bool(aa_ups_only)
+        self.aa_res_min_hz = int(aa_res_min_hz)
+        # With aa_ups_only: low-pass only the upsamplers whose output rate is at least this (48000: ups[3]
+        # alone, whose 11.4 kHz cutoff sits above the voice band; the lower ones cut into it).
+        self.aa_ups_min_hz = int(aa_ups_min_hz)
+        assert not self.aa_ups_min_hz or self.aa_ups_only, "aa_ups_min_hz needs aa_ups_only"
+        assert not self.aa_ups_only or (self.antialias and self.aa_filter == 2), "--aa-ups-only needs --antialias --aa-filter 2"
+        assert self.aa_res_min_hz >= 0 and (not self.aa_res_min_hz or (self.antialias and self.aa_filter == 2)), (
+            "--aa-res-min-hz needs --antialias --aa-filter 2"
+        )
+        assert not (self.aa_ups_only and self.aa_res_min_hz > 0), "--aa-ups-only and --aa-res-min-hz are mutually exclusive"
+        assert vocoder in ("hifigan", "spec")
+        self.vocoder = vocoder
         self.content_hz = content_hz
         self.expressive = bool(expressive)
         self.speaker = nn.Embedding(n_speakers, spk_dim)
@@ -679,38 +890,66 @@ class Decoder(nn.Module):
                                  persistent=False)
         self.stage_rates: list[int] = []
         self.stage_rem: list[int] = []
-        self.pre = CConv(dim, channels, 7)
-        self.pre_cond = nn.Linear(spk_dim, channels)
-        # Without Snake, aa_filter 2 also low-passes the audio-rate upsamplers and 3 oversamples the LeakyReLU
-        # before them, as with Snake. Fixed filters only: a trained LeakyReLU decoder (v4) keeps every weight.
-        plain_pre_aa = self.antialias and not self.snake and aa_filter >= 3
-        self.pre_acts = nn.ModuleList() if (self.snake or plain_pre_aa) else None
-        self.ups, self.src, self.res = nn.ModuleList(), nn.ModuleList(), nn.ModuleList()
-        ch, remaining = channels, FRAME
-        for idx, r in enumerate(rates):
-            if self.pre_acts is not None:
-                # aa_filter 3: the activation before each audio-rate upsampler is oversampled too (the
-                # first one works on 100 Hz features, not audio, and stays plain).
-                pre_aa = aa_filter >= 3 and self.antialias and idx > 0
-                if self.snake:
-                    self.pre_acts.append(AntiAliasAct(ch, snake=True, **STRONG_AA) if pre_aa else SnakeBeta(ch))
+        if vocoder == "spec":
+            assert exc != "multirate", "the spectrogram vocoder takes the full-rate excitation"
+            self.spec = SpecVocoder(self.source.n_in, dim, spk_dim, spec_ch, spec_blocks, sr=spec_sr,
+                                    lifter_ms=spec_lifter_ms)
+            self.pre = self.pre_cond = self.pre_acts = self.post_act = self.post = None
+            self.ups, self.src, self.res = nn.ModuleList(), nn.ModuleList(), nn.ModuleList()
+        else:
+            self.spec = None
+            self.pre = CConv(dim, channels, 7)
+            self.pre_cond = nn.Linear(spk_dim, channels)
+            # Without Snake, aa_filter 2 also low-passes the audio-rate upsamplers, 3 oversamples the activation
+            # before them, and 4 also oversamples the final 48 kHz ResBlocks and post-activation. Fixed filters
+            # and parameter-free SoftLeakyReLU keep every weight of a trained v4 decoder intact.
+            plain_pre_aa = self.antialias and not self.snake and aa_filter >= 3
+            self.pre_acts = nn.ModuleList() if (self.snake or self.silu or plain_pre_aa or self.soft_act > 0.0) else None
+            self.ups, self.src, self.res = nn.ModuleList(), nn.ModuleList(), nn.ModuleList()
+            ch, remaining = channels, FRAME
+            for idx, r in enumerate(rates):
+                if self.pre_acts is not None:
+                    # aa_filter 3+: the activation before each audio-rate upsampler is oversampled too (the
+                    # first one works on 100 Hz features, not audio, and stays plain).
+                    pre_aa = aa_filter >= 3 and self.antialias and idx > 0
+                    if self.snake:
+                        self.pre_acts.append(AntiAliasAct(ch, snake=True, **STRONG_AA) if pre_aa else SnakeBeta(ch))
+                    elif pre_aa:
+                        self.pre_acts.append(AntiAliasAct(ch, soft_act=self.soft_act, silu=self.silu, **STRONG_AA))
+                    elif self.silu:
+                        self.pre_acts.append(nn.SiLU())
+                    else:
+                        self.pre_acts.append(SoftLeakyReLU(self.soft_act) if self.soft_act > 0.0 else nn.LeakyReLU(0.1))
+                lin_up = self.antialias and (self.snake or self.silu) and idx == 0
+                aa_up = (self.antialias and (self.snake or self.silu or aa_filter >= 2) and idx > 0
+                         and SR // (remaining // r) >= self.aa_ups_min_hz)
+                self.ups.append(CUp(ch, ch // 2, r, antialias=aa_up, linear=lin_up, strong=aa_filter >= 2))
+                ch, remaining = ch // 2, remaining // r
+                self.stage_rates.append(SR // remaining)
+                self.stage_rem.append(remaining)
+                aa_res = (
+                    self.antialias
+                    and not self.aa_ups_only
+                    and self.stage_rates[-1] >= self.aa_res_min_hz
+                    and (idx < len(rates) - 1 or aa_filter >= 4)
+                )
+                if exc == "multirate":
+                    self.src.append(CConv(self.source.n_in, ch, 3))
                 else:
-                    self.pre_acts.append(AntiAliasAct(ch, **STRONG_AA) if pre_aa else nn.LeakyReLU(0.1))
-            lin_up = self.antialias and self.snake and idx == 0
-            aa_up = self.antialias and (self.snake or aa_filter >= 2) and idx > 0
-            aa_res = self.antialias and idx < len(rates) - 1
-            self.ups.append(CUp(ch, ch // 2, r, antialias=aa_up, linear=lin_up, strong=aa_filter >= 2))
-            ch, remaining = ch // 2, remaining // r
-            self.stage_rates.append(SR // remaining)
-            self.stage_rem.append(remaining)
-            if exc == "multirate":
-                self.src.append(CConv(self.source.n_in, ch, 3))
+                    # Each output step sees only the excitation of its own hop.
+                    self.src.append(nn.Conv1d(self.source.n_in, ch, remaining, remaining))
+                self.res.append(nn.ModuleList(ResBlock(ch, k, antialias=aa_res, snake=self.snake, strong=aa_filter >= 2, soft_act=self.soft_act, silu=self.silu) for k in kernels))
+            if self.snake:
+                self.post_act: nn.Module | None = AntiAliasAct(ch, snake=True, **STRONG_AA) if (self.antialias and aa_filter >= 4) else SnakeBeta(ch)
+            elif self.antialias and aa_filter >= 4:
+                self.post_act = AntiAliasAct(ch, soft_act=self.soft_act, silu=self.silu, **STRONG_AA)
+            elif self.silu:
+                self.post_act = nn.SiLU()
+            elif self.soft_act > 0.0:
+                self.post_act = SoftLeakyReLU(self.soft_act)
             else:
-                # Each output step sees only the excitation of its own hop.
-                self.src.append(nn.Conv1d(self.source.n_in, ch, remaining, remaining))
-            self.res.append(nn.ModuleList(ResBlock(ch, k, antialias=aa_res, snake=self.snake, strong=aa_filter >= 2) for k in kernels))
-        self.post_act = SnakeBeta(ch) if self.snake else None
-        self.post = CConv(ch, 1, 7)
+                self.post_act = None
+            self.post = CConv(ch, 1, 7)
 
     @staticmethod
     def pitch_position(f0: torch.Tensor) -> torch.Tensor:
@@ -790,10 +1029,18 @@ class Decoder(nn.Module):
             x = block(x, g)
         if "h" in self.smooth_in:
             x = (x + F.pad(x, (1, 0), mode="replicate")[..., :-1]) / 2
+        if "g" in self.smooth_in:
+            x = gate_hidden(x, f0[:, : x.shape[-1]], loud[:, : x.shape[-1]])
         return x, g
 
-    def generate(self, h: torch.Tensor, g: torch.Tensor, excitation: torch.Tensor, reg: torch.Tensor | None = None) -> torch.Tensor:
-        """h [B, D, T], excitation [B, C, T * FRAME] -> waveform [B, 1, T * FRAME]."""
+    def generate(self, h: torch.Tensor, g: torch.Tensor, excitation: torch.Tensor, reg: torch.Tensor | None = None,
+                 hist: bool = False) -> torch.Tensor:
+        """h [B, D, T], excitation [B, C, T * FRAME] -> waveform [B, 1, T * FRAME]. `hist` (spectrogram
+        vocoder only): the excitation starts one FRAME before h's first frame."""
+        if self.spec is not None:
+            e = excitation[:, :-1] if self.source.with_f0 else excitation
+            return self.spec(h, g, e, reg, hist=hist)
+        assert not hist
         x = self.pre(h) + self.pre_cond(g)[..., None]
         if self.reg_cond is not None and reg is not None:
             x = x + self.reg_cond(reg.to(self.reg_cond.weight.dtype)).transpose(1, 2)
@@ -863,9 +1110,11 @@ def _ps_idx(device: torch.device) -> torch.Tensor:
 
 
 def pitch_sync_loudness(wav: torch.Tensor, raw_f0: torch.Tensor, prepadded: bool = False) -> torch.Tensor:
-    """Causal pitch-synchronous RMS in dB [B, T]: exact 1.0 glottal cycle (SR / raw_f0) when 0 < raw_f0 < 100 Hz
-    (cancelling <100 Hz glottal-pulse beating analytically with zero multi-frame IIR lag on fast speech), and exact
-    10 ms (FRAME) when unvoiced or raw_f0 >= 100 Hz. When `prepadded=True`, `wav` carries `PS_LOOKBACK` lead samples."""
+    """Causal pitch-synchronous RMS in dB [B, T] over the fewest whole glottal cycles that cover a 10 ms frame:
+    one cycle (SR / raw_f0) below 100 Hz, two at 100-200 Hz, three at 200-300 Hz, and so on, so glottal pulses never
+    beat against the frame clock (a fixed 10 ms window holds 1.1 cycles at 110 Hz and flickers between one pulse and
+    two), with zero multi-frame IIR lag on fast speech. Exact 10 ms (FRAME) when unvoiced. When `prepadded=True`,
+    `wav` carries `PS_LOOKBACK` lead samples."""
     max_w = FRAME + PS_LOOKBACK
     if prepadded:
         n = (wav.shape[1] - PS_LOOKBACK) // FRAME
@@ -874,12 +1123,39 @@ def pitch_sync_loudness(wav: torch.Tensor, raw_f0: torch.Tensor, prepadded: bool
         n = wav.shape[1] // FRAME
         x = F.pad(wav[:, : n * FRAME].float(), (PS_LOOKBACK, 0)).unfold(1, max_w, FRAME)
     f = raw_f0[:, :n].float()
-    period = torch.where((f > 0) & (f < 100.0), SR / f.clamp_min(33.4), torch.full_like(f, float(FRAME))).clamp(float(FRAME), float(max_w))
+    cycle = SR / f.clamp_min(33.4)
+    whole = torch.ceil(FRAME / cycle - 1e-4) * cycle  # the fewest whole cycles covering FRAME (<= FRAME + one cycle)
+    period = torch.where(f > 0, whole, torch.full_like(f, float(FRAME))).clamp(float(FRAME), float(max_w))
     w = (_ps_idx(wav.device) - (float(max_w) - period[..., None]) + 1.0).clamp(0.0, 1.0)
     denom = w.sum(dim=-1, keepdim=True).clamp_min(1.0)
     mean = (x * w).sum(dim=-1, keepdim=True) / denom
     ms = (((x - mean).pow(2) * w).sum(dim=-1, keepdim=True) / denom).clamp_min(0.0)[..., 0]
     return 20.0 * torch.log10(ms.sqrt() + 1e-5)
+
+
+HIDDEN_GATE = 0.5  # weight of the previous hidden frame on steady voiced frames (smooth_in "g")
+HIDDEN_GATE_DB = 3.0  # loudness step (dB) between two frames above which the gate stays shut
+
+
+def gate_hidden(h: torch.Tensor, f0: torch.Tensor, loud: torch.Tensor, prev: tuple | None = None,
+                alpha: float = HIDDEN_GATE) -> torch.Tensor:
+    """Gated causal smoothing (smooth_in "g"): h [B, D, T] -> h_t + w (h_{t-1} - h_t), with w = ``alpha`` where frames
+    t and t-1 are both voiced (f0 > 0) and their loudness (dB, [B, T]) differs by less than HIDDEN_GATE_DB, else 0.
+    It steadies held vowels, where frame-to-frame jitter is heard as roughness (front vowels most), and leaves
+    consonants, onsets and voicing edges as they are. h_{t-1} is the unsmoothed frame, so a stream needs only the
+    last one: ``prev`` = (h [B, D, 1], f0 [B, 1], loud [B, 1]) before the first frame (None: the first frame is kept).
+    ``alpha`` may be a 0-d tensor; at 0 h comes back unchanged."""
+    if prev is None:
+        hp = torch.cat([h[..., :1], h[..., :-1]], -1)
+        fp = torch.cat([torch.zeros_like(f0[:, :1]), f0[:, :-1]], 1)
+        lp = torch.cat([loud[:, :1], loud[:, :-1]], 1)
+    else:
+        hp = torch.cat([prev[0].to(h.dtype), h[..., :-1]], -1)
+        fp = torch.cat([prev[1].to(f0.dtype), f0[:, :-1]], 1)
+        lp = torch.cat([prev[2].to(loud.dtype), loud[:, :-1]], 1)
+    alpha = alpha.to(h.dtype) if torch.is_tensor(alpha) else alpha  # a tensor strength (a recorded graph's) keeps h's type
+    w = ((f0 > 0) & (fp > 0) & ((loud.float() - lp.float()).abs() < HIDDEN_GATE_DB)).to(h.dtype) * alpha
+    return h + w[:, None] * (hp - h)
 
 
 TONE_BANDS = ((2000, 8000, 250, 2000), (700, 2000, 250, 700))  # brightness, vowel openness

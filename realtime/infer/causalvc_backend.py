@@ -54,6 +54,7 @@ class CausalVC:
         pitch_curve_strength=0.35,
         pitch_curve_pivot_hz=120.0,
         pitch_curve_points=None,
+        vowel_smoothing=None,
     ):
         if REPOSITORY not in sys.path:  # the causalvc package, when it is not installed in this environment
             sys.path.insert(0, REPOSITORY)
@@ -85,6 +86,9 @@ class CausalVC:
         self.change_pitch_map(pitch_offset, pitch_ceiling, pitch_ceiling_keep, pitch_floor, pitch_floor_keep)
         self.change_pitch_curve(pitch_curve_mode, pitch_curve_strength, pitch_curve_pivot_hz, pitch_curve_points)
         self.change_index_rate(index_rate)
+        # Gated hidden-frame smoothing is on unless told otherwise, for every voice (ADR 0002).
+        self.default_smoothing = True
+        self.change_vowel_smoothing(self.default_smoothing if vowel_smoothing is None else vowel_smoothing)
 
     def change_key(self, key):
         """Pitch shift in semitones; the stream carries on."""
@@ -116,6 +120,12 @@ class CausalVC:
         if hasattr(self.vc, "latest_pitch_hz"):
             return self.vc.latest_pitch_hz()
         return 0.0, 0.0
+
+    def change_vowel_smoothing(self, on):
+        """Gated smoothing of held, voiced sounds on or off; the stream carries on."""
+        self.vowel_smoothing = bool(on)
+        if hasattr(self.vc, "set_hidden_gate"):
+            self.vc.set_hidden_gate(self.vowel_smoothing)
 
     def change_index_rate(self, rate):
         """How much of what is said is drawn from the voice's own audio (0-1); the stream carries on.

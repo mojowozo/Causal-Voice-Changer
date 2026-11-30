@@ -195,6 +195,7 @@ public sealed class Settings
     public List<double[]> PitchCurvePoints = DefaultCurvePoints();
     public bool OutputLpf = true;
     public double IndexRate;
+    public bool VowelSmoothing;
 
     public static List<double[]> DefaultCurvePoints() =>
     [
@@ -251,6 +252,7 @@ public sealed class Settings
         PitchCurvePoints = ParseCurvePoints(json["pitch_curve_points"]),
         OutputLpf = json.BoolOr("output_lpf", true),
         IndexRate = json.DoubleOrNull("index_rate") ?? 0,
+        VowelSmoothing = json.BoolOr("vowel_smoothing", true),
     };
 }
 

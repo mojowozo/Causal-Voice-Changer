@@ -28,6 +28,7 @@ from causalvc.decoder.model import (
     AP_LOOKBACK,
     BREATH_TAPS,
     FRAME,
+    HIDDEN_GATE,
     PS_LOOKBACK,
     SR,
     AntiAliasAct,
@@ -37,6 +38,7 @@ from causalvc.decoder.model import (
     _ps_idx,
     _tone_buffers,
     aperiodicity,
+    gate_hidden,
     pitch_sync_loudness,
     tone,
 )
@@ -72,7 +74,7 @@ def check_tail_capacity(base_delay: int) -> None:
 
 
 def supported(dec: Decoder) -> bool:
-    return dec.lookahead == 0 and set(dec.smooth_in) <= {"c", "p", "h"} and dec.mel is None and dec.exc in ("full", "bandlimit", "multirate")
+    return dec.lookahead == 0 and set(dec.smooth_in) <= {"c", "p", "h", "g"} and dec.mel is None and dec.exc in ("full", "bandlimit", "multirate")
 
 
 def map_f0_tensor(f0: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
@@ -131,6 +133,10 @@ class FastStreamingVC:
         # The voice's index (causalvc.index), if it has one, and how strongly it is blended in (0-1).
         self.index = self.index_unit = None
         self.index_rate, self.rate = torch.zeros((), device=device), 0.0
+        # Gated hidden-frame smoothing (decoder.model.gate_hidden): its strength, read by a recorded graph, so the
+        # app can switch it on any voice while the stream runs (0 = off, exactly as without it). Voices trained
+        # with it (smooth_in "g") start with it on.
+        self.hidden_gate = torch.full((), HIDDEN_GATE if "g" in self.dec.smooth_in else 0.0, device=device)
         _ps_idx(torch.device(device))
         if self.dec.source.aper:
             _ap_buffers(torch.device(device))
@@ -205,6 +211,10 @@ class FastStreamingVC:
         """How much of each content frame comes from the index (0 = none, 1 = all)."""
         self.rate = max(0.0, min(1.0, float(rate)))
         self.index_rate.fill_(self.rate)
+
+    def set_hidden_gate(self, on: bool) -> None:
+        """Switch gated hidden-frame smoothing (steadier held vowels) on or off; the stream carries on."""
+        self.hidden_gate.fill_(HIDDEN_GATE if on else 0.0)
 
     @torch.inference_mode()  # the recorded state tensors were made in inference mode
     def reset(self) -> None:
@@ -341,6 +351,10 @@ class FastStreamingVC:
         if "h" in d.smooth_in:
             z = self._hist("d.h", x, 1)
             x = (z[..., 1:] + z[..., :-1]) / 2
+        # as Decoder.features does for smooth_in "g", with the frame before this block from the last one; at
+        # strength 0 (switched off) it leaves x exactly as it is
+        hz, fz, lz = self._hist("d.g", x, 1), self._hist("d.gf", f0[None].float(), 1), self._hist("d.gl", loud[None].float(), 1)
+        x = gate_hidden(x, f0[None], loud[None], prev=(hz[..., :1], fz[:, :1], lz[:, :1]), alpha=self.hidden_gate)
         return x
 
     def _generate(self, h: torch.Tensor, g: torch.Tensor, exc: torch.Tensor, reg: torch.Tensor | None = None) -> torch.Tensor:
@@ -690,7 +704,7 @@ def streaming(decoder: str, pitch: str, device: str = "cuda:0", encoder: str | N
     cfg = torch.load(decoder, map_location="cpu")["cfg"]
     plain = (
         not cfg.get("lookahead")
-        and set(cfg.get("smooth_in", "")) <= {"c", "p", "h"}
+        and set(cfg.get("smooth_in", "")) <= {"c", "p", "h", "g"}
         and not cfg.get("mel_cond")
         and cfg.get("exc", "full") in ("full", "bandlimit", "multirate")
     )

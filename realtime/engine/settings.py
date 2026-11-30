@@ -93,6 +93,7 @@ MODEL_SETTING_FILE_KEYS = {
     "pitch_curve_points": "pitch_curve_points",
     "output_lpf": "output_lpf",
     "index_rate": "index_rate",
+    "vowel_smoothing": "vowel_smoothing",
 }
 MODEL_SETTING_KEYS = tuple(MODEL_SETTING_FILE_KEYS)
 #: The Model page's reset restores every per-voice setting.
@@ -174,6 +175,10 @@ class EngineSettings:
     output_lpf: bool = True
     #: How much of what is said is drawn from the voice's own audio (its index), 0-1; 0 is off.
     index_rate: float = 0.0
+    #: Gated smoothing of the decoder's 10 ms steps on held, voiced sounds (causalvc.decoder.model.gate_hidden):
+    #: smoother vowels ("ee" most), consonants untouched, no added delay. On by default for every voice (v4, v6, and
+    #: from male and female inputs alike it measured smoother, with onsets and syllable movement kept); a switch-off.
+    vowel_smoothing: bool = True
 
     @property
     def input_gain(self):

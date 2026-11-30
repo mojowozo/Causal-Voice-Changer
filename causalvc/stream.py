@@ -18,10 +18,12 @@ from causalvc.decoder.model import (
     AP_LOOKBACK,
     BREATH_TAPS,
     FRAME,
+    HIDDEN_GATE,
     PS_LOOKBACK,
     SR,
     Decoder,
     aperiodicity,
+    gate_hidden,
     loudness,
     pitch_sync_loudness,
     tone,
@@ -334,6 +336,7 @@ class StreamingVC:
         self.curve_enabled = torch.zeros((), device=device)
         self.meter_f0 = torch.zeros(3, device=device)
         self.index, self.rate = None, 0.0  # the voice's index (causalvc.index) and its strength
+        self.hidden_gate = HIDDEN_GATE if "g" in self.dec.smooth_in else 0.0  # gated hidden-frame smoothing (decoder.model.gate_hidden)
         self.reset()
 
     def set_pitch_curve(
@@ -363,6 +366,10 @@ class StreamingVC:
     def set_index_rate(self, rate: float) -> None:
         """How much of each content frame comes from the index (0 = none, 1 = all)."""
         self.rate = max(0.0, min(1.0, float(rate)))
+
+    def set_hidden_gate(self, on: bool) -> None:
+        """Switch gated hidden-frame smoothing (steadier held vowels) on or off; the stream carries on."""
+        self.hidden_gate = HIDDEN_GATE if on else 0.0
 
     def set_voice(
         self,
@@ -557,6 +564,8 @@ class StreamingVC:
             x = b(x, g)
         if "h" in dec.smooth_in:  # as Decoder.features does
             x = (x + torch.nn.functional.pad(x, (1, 0), mode="replicate")[..., :-1]) / 2
+        if self.hidden_gate:
+            x = gate_hidden(x, self.f0[None, : x.shape[-1]], self.loud[None, : x.shape[-1]], alpha=self.hidden_gate)
         k, a = m + GEN, dec.lookahead + self.late  # the last `a` frames still lack their future input or excitation
         end = x.shape[-1] - a
         e = self.late  # the excitation buffer runs this many frames behind the features

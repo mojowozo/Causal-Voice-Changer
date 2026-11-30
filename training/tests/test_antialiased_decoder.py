@@ -181,6 +181,31 @@ class AntiAliasedDecoderTest(unittest.TestCase):
             self.assertEqual(argv[argv.index("--breath-cap") + 1], "8.0")
             self.assertIn("--crossfade", argv)
 
+            # Also verify build.py forwards aa_res_min_hz from a stage-selective v4-aa2 base.
+            (base_dir / "args.json").write_text(
+                json.dumps(
+                    {
+                        "encoder": "runs/models/enc-100hz-v4/encoder.pt",
+                        "disc": 2,
+                        "bands": 4,
+                        "lookahead": 0,
+                        "channels": 384,
+                        "dim": 256,
+                        "exc": "bandlimit",
+                        "antialias": True,
+                        "aa_filter": 2,
+                        "aa_res_min_hz": 24000,
+                    }
+                )
+            )
+            with patch.object(build, "make_index"), patch("causalvc.decoder.train.main", side_effect=fake_train_main):
+                build.sys.argv = ["build.py", "--name", "TestRes24k", "--audio", str(audio), "--base", str(base_dir)]
+                build.main()
+            argv2 = captured["argv"]
+            self.assertIn("--antialias", argv2)
+            self.assertEqual(argv2[argv2.index("--aa-filter") + 1], "2")
+            self.assertEqual(argv2[argv2.index("--aa-res-min-hz") + 1], "24000")
+
     def test_aa_filter_3_oversamples_pre_upsampler_snakes_and_takes_a_v5_base(self):
         from causalvc.decoder.train import own_key
 
@@ -523,6 +548,185 @@ class AntiAliasedDecoderTest(unittest.TestCase):
             s = dec_model.SnakeBeta(4)
             s(x).sum().backward()
             self.assertIsNotNone(x.grad)
+
+    def test_soft_act_aa4_suppresses_aliasing_transfers_v4_weights_and_streams_identically(self) -> None:
+        from causalvc.decoder.model import FRAME, STRONG_AA, SoftLeakyReLU
+        from causalvc.decoder.train import vocoder_arch_changed
+        from causalvc.fast import FastStreamingVC
+
+        # 1) SoftLeakyReLU: f(0) == 0, strictly monotonic, >25 dB cleaner aliasing than LeakyReLU under STRONG_AA.
+        act = SoftLeakyReLU(2.0)
+        self.assertAlmostEqual(float(act(torch.zeros(1)).item()), 0.0, places=6)
+        grid = torch.linspace(-5.0, 5.0, 201)
+        self.assertTrue((act(grid)[1:] > act(grid)[:-1]).all())
+
+        t = torch.arange(8192, dtype=torch.float32) / 24000.0
+        sine = torch.sin(2.0 * math.pi * 7310.0 * t)[None, None, :]
+        aa_lrelu = AntiAliasAct(1, **STRONG_AA)
+        aa_soft = AntiAliasAct(1, soft_act=2.0, **STRONG_AA)
+
+        def alias_db(y: torch.Tensor) -> float:
+            seg = y[0, 0, 512:-512]
+            spec = torch.fft.rfft(seg * torch.hann_window(len(seg))).abs().pow(2)
+            fr = torch.fft.rfftfreq(len(seg), 1.0 / 24000.0)
+            sig = (fr < 80.0) | ((fr - 7310.0).abs() < 80.0)
+            return float(10.0 * torch.log10(spec[~sig].sum() / spec[(fr - 7310.0).abs() < 80.0].sum()))
+
+        self.assertLess(alias_db(aa_soft(sine)), alias_db(aa_lrelu(sine)) - 25.0)
+
+        # 2) v4 -> v4 + aa_filter=4 + soft_act=2.0 transfers 100% of weights with vocoder_arch_changed == False.
+        v4_cfg = dict(channels=64, dim=48, rates=(10, 6, 4, 2), bands=4, glide="next", exc="bandlimit",
+                      smooth_in="p", tone=2, content_hz=100, expressive=True)
+        aa4_cfg = {**v4_cfg, "antialias": True, "aa_filter": 4, "soft_act": 2.0}
+        self.assertFalse(vocoder_arch_changed(v4_cfg, aa4_cfg))
+        torch.manual_seed(7)
+        v4 = Decoder(2, **v4_cfg)
+        aa4 = Decoder(2, **aa4_cfg).eval()
+        self.assertEqual(set(v4.state_dict()), set(aa4.state_dict()))
+        aa4.load_state_dict(v4.state_dict())
+        self.assertIsInstance(aa4.res[-1][0].a1[0], AntiAliasAct)
+        self.assertIsInstance(aa4.res[-1][0].a1[0].act, SoftLeakyReLU)
+        self.assertIsInstance(aa4.post_act, AntiAliasAct)
+        self.assertIsInstance(aa4.post_act.act, SoftLeakyReLU)
+
+        # 3) FastStreamingVC._generate block-by-block matches offline Decoder.generate bit-closely (incl. post_act AA).
+        for mod in aa4.modules():
+            if torch.nn.utils.parametrize.is_parametrized(mod, "weight"):
+                torch.nn.utils.parametrize.remove_parametrizations(mod, "weight", leave_parametrized=True)
+        fake_fast = object.__new__(FastStreamingVC)
+        fake_fast.dec = aa4
+        fake_fast.st = {}
+        T = 12
+        h = torch.randn(1, 48, T)
+        g = torch.randn(1, 256)
+        f0 = torch.full((1, T), 220.0)
+        exc = aa4.source(f0)
+        reg = aa4.register_vec(f0)
+        with torch.no_grad():
+            y_offline = aa4.generate(h, g, exc, reg=reg)[0, 0]
+            chunks = []
+            for i in range(0, T, 2):
+                chunks.append(
+                    fake_fast._generate(
+                        h[..., i : i + 2],
+                        g,
+                        exc[..., i * FRAME : (i + 2) * FRAME],
+                        reg=reg[:, i : i + 2],
+                    )
+                )
+            y_stream = torch.cat(chunks)
+        self.assertLess(float((y_offline - y_stream).abs().max().item()), 1e-4)
+
+        # 4) SiLU + (12, 10, 2, 2) + aa_filter=3 uses linear ups[0], triggers vocoder_reset from v4, and streams identically.
+        silu_cfg = {**v4_cfg, "rates": (12, 10, 2, 2), "antialias": True, "aa_filter": 3, "silu": True}
+        self.assertTrue(vocoder_arch_changed(v4_cfg, silu_cfg))
+        self.assertFalse(vocoder_arch_changed(silu_cfg, silu_cfg))
+        dec_silu = Decoder(2, **silu_cfg).eval()
+        self.assertTrue(dec_silu.ups[0].linear)
+        self.assertIsInstance(dec_silu.pre_acts[0], torch.nn.SiLU)
+        self.assertIsInstance(dec_silu.pre_acts[1].act, torch.nn.SiLU)
+        self.assertIsInstance(dec_silu.res[-1][0].soft, torch.nn.SiLU)
+        self.assertIsInstance(dec_silu.post_act, torch.nn.SiLU)
+        for mod in dec_silu.modules():
+            if torch.nn.utils.parametrize.is_parametrized(mod, "weight"):
+                torch.nn.utils.parametrize.remove_parametrizations(mod, "weight", leave_parametrized=True)
+        fake_fast.dec = dec_silu
+        fake_fast.st = {}
+        with torch.no_grad():
+            y_off2 = dec_silu.generate(h, g, exc, reg=reg)[0, 0]
+            y_st2 = torch.cat([
+                fake_fast._generate(h[..., i : i + 2], g, exc[..., i * FRAME : (i + 2) * FRAME], reg=reg[:, i : i + 2])
+                for i in range(0, T, 2)
+            ])
+        self.assertLess(float((y_off2 - y_st2).abs().max().item()), 1e-4)
+
+        # 5) aa_ups_only=True requires antialias + aa_filter=2, keeps ResBlocks plain, transfers 100% of v4, and streams bit-closely.
+        self.assertFalse(v4.aa_ups_only)
+        for bad_cfg in (
+            {**v4_cfg, "aa_ups_only": True},
+            {**v4_cfg, "antialias": True, "aa_filter": 1, "aa_ups_only": True},
+            {**v4_cfg, "antialias": True, "aa_filter": 3, "aa_ups_only": True},
+        ):
+            with self.assertRaises(AssertionError):
+                Decoder(2, **bad_cfg)
+        ups_cfg = {**v4_cfg, "antialias": True, "aa_filter": 2, "aa_ups_only": True}
+        self.assertFalse(vocoder_arch_changed(v4_cfg, ups_cfg))
+        dec_ups = Decoder(2, **ups_cfg).eval()
+        self.assertEqual(set(v4.state_dict()), set(dec_ups.state_dict()))
+        dec_ups.load_state_dict(v4.state_dict())
+        self.assertIsNone(dec_ups.ups[0].lpf)
+        for idx in (1, 2, 3):
+            self.assertIsNotNone(dec_ups.ups[idx].lpf)
+        for idx in range(4):
+            self.assertIsNone(dec_ups.res[idx][0].a1)
+        for mod in dec_ups.modules():
+            if torch.nn.utils.parametrize.is_parametrized(mod, "weight"):
+                torch.nn.utils.parametrize.remove_parametrizations(mod, "weight", leave_parametrized=True)
+        fake_fast.dec = dec_ups
+        fake_fast.st = {}
+        with torch.no_grad():
+            y_off3 = dec_ups.generate(h, g, exc, reg=reg)[0, 0]
+            y_st3 = torch.cat([
+                fake_fast._generate(h[..., i : i + 2], g, exc[..., i * FRAME : (i + 2) * FRAME], reg=reg[:, i : i + 2])
+                for i in range(0, T, 2)
+            ])
+        self.assertLess(float((y_off3 - y_st3).abs().max().item()), 1e-6)
+
+        # 5b) aa_ups_min_hz=48000 low-passes ups[3] alone, needs aa_ups_only, transfers v4 exactly and streams bit-closely.
+        with self.assertRaises(AssertionError):
+            Decoder(2, **{**v4_cfg, "antialias": True, "aa_filter": 2, "aa_ups_min_hz": 48000})
+        up3_cfg = {**ups_cfg, "aa_ups_min_hz": 48000}
+        self.assertFalse(vocoder_arch_changed(v4_cfg, up3_cfg))
+        dec_up3 = Decoder(2, **up3_cfg).eval()
+        self.assertEqual(set(v4.state_dict()), set(dec_up3.state_dict()))
+        dec_up3.load_state_dict(v4.state_dict())
+        self.assertEqual([u.lpf is not None for u in dec_up3.ups], [False, False, False, True])
+        for mod in dec_up3.modules():
+            if torch.nn.utils.parametrize.is_parametrized(mod, "weight"):
+                torch.nn.utils.parametrize.remove_parametrizations(mod, "weight", leave_parametrized=True)
+        fake_fast.dec = dec_up3
+        fake_fast.st = {}
+        with torch.no_grad():
+            y_off4 = dec_up3.generate(h, g, exc, reg=reg)[0, 0]
+            y_st4 = torch.cat([
+                fake_fast._generate(h[..., i : i + 2], g, exc[..., i * FRAME : (i + 2) * FRAME], reg=reg[:, i : i + 2])
+                for i in range(0, T, 2)
+            ])
+        self.assertLess(float((y_off4 - y_st4).abs().max().item()), 1e-6)
+
+        # 6) aa_res_min_hz=24000 oversamples only res[2] (24 kHz) on (10,6,4,2), forwards in build.py, and streams bit-closely.
+        for bad_res_cfg in (
+            {**v4_cfg, "aa_res_min_hz": 24000},
+            {**v4_cfg, "antialias": True, "aa_filter": 1, "aa_res_min_hz": 24000},
+            {**v4_cfg, "antialias": True, "aa_filter": 2, "aa_ups_only": True, "aa_res_min_hz": 24000},
+        ):
+            with self.assertRaises(AssertionError):
+                Decoder(2, **bad_res_cfg)
+        res2_cfg = {**v4_cfg, "antialias": True, "aa_filter": 2, "aa_res_min_hz": 24000}
+        self.assertFalse(vocoder_arch_changed(v4_cfg, res2_cfg))
+        dec_res2 = Decoder(2, **res2_cfg).eval()
+        self.assertEqual(dec_res2.stage_rates, [1000, 6000, 24000, 48000])
+        self.assertEqual(set(v4.state_dict()), set(dec_res2.state_dict()))
+        dec_res2.load_state_dict(v4.state_dict())
+        self.assertIsNone(dec_res2.ups[0].lpf)
+        for idx in (1, 2, 3):
+            self.assertIsNotNone(dec_res2.ups[idx].lpf)
+        for idx in (0, 1, 3):
+            self.assertIsNone(dec_res2.res[idx][0].a1)
+        self.assertIsInstance(dec_res2.res[2][0].a1[0], AntiAliasAct)
+        self.assertEqual(dec_res2.res[2][0].a1[0].w_dn.shape[-1], 48)
+        for mod in dec_res2.modules():
+            if torch.nn.utils.parametrize.is_parametrized(mod, "weight"):
+                torch.nn.utils.parametrize.remove_parametrizations(mod, "weight", leave_parametrized=True)
+        fake_fast.dec = dec_res2
+        fake_fast.st = {}
+        with torch.no_grad():
+            y_off4 = dec_res2.generate(h, g, exc, reg=reg)[0, 0]
+            y_st4 = torch.cat([
+                fake_fast._generate(h[..., i : i + 2], g, exc[..., i * FRAME : (i + 2) * FRAME], reg=reg[:, i : i + 2])
+                for i in range(0, T, 2)
+            ])
+        self.assertLess(float((y_off4 - y_st4).abs().max().item()), 1e-6)
 
 
 if __name__ == "__main__":
