@@ -428,9 +428,13 @@ async fn connect() -> Result<UnixStream, String> {
         match UnixStream::connect(&socket).await {
             Ok(stream) => return Ok(stream),
             Err(error) if tokio::time::Instant::now() >= deadline => {
+                // engine.protocol.log_path: everything the engine printed since it started.
+                let mut log = socket.clone().into_os_string();
+                log.push(".log");
                 return Err(format!(
-                    "The engine did not open {}: {error}",
-                    socket.display()
+                    "The engine did not open {}: {error}. Its log: {}",
+                    socket.display(),
+                    Path::new(&log).display()
                 ));
             }
             Err(_) => {}

@@ -7,6 +7,7 @@
 // reconnects forever when it drops.
 
 using System.Diagnostics;
+using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
@@ -18,7 +19,10 @@ public sealed class EngineConnection : IAsyncDisposable
 {
     /// Seconds the engine keeps running after its last client disconnects.
     const string EngineIdleExitSeconds = "10";
-    static readonly TimeSpan SpawnConnectTimeout = TimeSpan.FromSeconds(30);
+    /// The first start after installing PyTorch can take a while (antivirus scanning its files).
+    static readonly TimeSpan SpawnConnectTimeout = TimeSpan.FromSeconds(90);
+    /// Why the last attempt to reach the engine failed (null: no file yet), for the error shown.
+    static string? s_lastConnectError;
     static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(1);
 
     readonly Action<EngineEvent> _post;
@@ -37,6 +41,9 @@ public sealed class EngineConnection : IAsyncDisposable
     public static string EndpointFile { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "CausalVC", ProjectDir() is { } dir ? $"realtime-engine-{AppKey(dir)}.json" : "realtime-engine.json");
+
+    /// Everything the engine printed since it last started (engine.protocol.log_path).
+    public static string LogFile => Path.ChangeExtension(EndpointFile, ".log");
 
     /// engine.protocol.app_key: 64-bit FNV-1a of the folder's full path in UTF-8, lowercased
     /// (as Windows paths are compared), as 16 hex digits.
@@ -145,11 +152,50 @@ public sealed class EngineConnection : IAsyncDisposable
             client = await TryConnectAsync(stop);
             if (client is not null) return client;
             if (process.HasExited)
-                throw new InvalidOperationException(
-                    $"The engine exited during startup (code {process.ExitCode}). Run run-realtime.bat from a terminal to see why.");
+                throw new InvalidOperationException(ExitedMessage(process.ExitCode));
             if (DateTime.UtcNow >= deadline)
-                throw new TimeoutException($"The engine did not start listening within {SpawnConnectTimeout.TotalSeconds:0} s.");
+                throw new TimeoutException(
+                    $"The engine did not start within {SpawnConnectTimeout.TotalSeconds:0} s." + ConnectDetail() + LogDetail());
         }
+    }
+
+    /// Why the engine stopped before this window could connect, from the end of its log.
+    static string ExitedMessage(int code)
+    {
+        var tail = LogTail();
+        if (tail.Contains("No window connected"))
+            return "The engine started, but this window could not connect to it. Security software, a firewall "
+                + "or a VPN may be blocking connections to this computer's own address (127.0.0.1): allow "
+                + "CausalVC.Realtime.exe and the python.exe in .venv-win\\Scripts, or pause it to check."
+                + ConnectDetail() + $"\n\nEngine log: {LogFile}";
+        if (tail.Contains("Another engine is already listening"))
+            return "An engine is already running for this copy of the app, but this window could not connect to it."
+                + ConnectDetail() + LogDetail();
+        return $"The engine stopped while starting (code {code})." + LogDetail();
+    }
+
+    static string ConnectDetail() =>
+        s_lastConnectError is { } error ? $"\n\nLast connection attempt: {error}" : "";
+
+    static string LogDetail()
+    {
+        var tail = LogTail();
+        return tail.Length == 0 ? $"\n\nNo engine log was written ({LogFile})."
+            : $"\n\nLast lines of the engine log ({LogFile}):\n{tail}";
+    }
+
+    /// The last dozen lines the engine printed ("" when there is no log).
+    static string LogTail()
+    {
+        try
+        {
+            using var stream = new FileStream(LogFile, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = new StreamReader(stream, new UTF8Encoding(false));
+            var lines = reader.ReadToEnd().Split('\n').Select(line => line.TrimEnd('\r'))
+                .Where(line => line.Trim().Length > 0).ToArray();
+            return string.Join("\n", lines.Skip(Math.Max(0, lines.Length - 12)));
+        }
+        catch (Exception) { return ""; }
     }
 
     static async Task<TcpClient?> TryConnectAsync(CancellationToken stop)
@@ -163,26 +209,38 @@ public sealed class EngineConnection : IAsyncDisposable
             token = json.RootElement.GetProperty("token").GetString() ?? "";
         }
         catch (OperationCanceledException) { throw; }
-        catch (Exception) { return null; } // no engine yet, or a half-written file
+        catch (FileNotFoundException) { return null; } // no engine yet
+        catch (DirectoryNotFoundException) { return null; }
+        catch (Exception error) // a half-written file, or one this window may not read
+        {
+            s_lastConnectError = $"could not read {EndpointFile}: {error.Message}";
+            return null;
+        }
 
-        var client = new TcpClient { NoDelay = true };
+        // A plain IPv4 socket, like the engine's. The default TcpClient is an IPv6 socket that reaches
+        // 127.0.0.1 as ::ffff:127.0.0.1, which fails on some machines (IPv6 partly turned off, VPN or
+        // network-filter drivers) although IPv4 loopback works.
+        var client = new TcpClient(AddressFamily.InterNetwork) { NoDelay = true };
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
             timeout.CancelAfter(TimeSpan.FromSeconds(2));
-            await client.ConnectAsync("127.0.0.1", port, timeout.Token);
+            await client.ConnectAsync(IPAddress.Loopback, port, timeout.Token);
             var auth = Encoding.UTF8.GetBytes(new JsonObject { ["auth"] = token }.ToJsonString() + "\n");
             await client.GetStream().WriteAsync(auth, stop);
             return client;
         }
         catch (OperationCanceledException) when (!stop.IsCancellationRequested)
         {
+            s_lastConnectError = $"no answer from 127.0.0.1:{port} within 2 s";
             client.Dispose();
             return null;
         }
-        catch (SocketException)
+        catch (SocketException error)
         {
-            client.Dispose(); // a stale file left by an engine that crashed
+            // A stale file left by an engine that crashed, or a connection something refused.
+            s_lastConnectError = $"127.0.0.1:{port}: {error.Message} ({error.SocketErrorCode})";
+            client.Dispose();
             return null;
         }
     }

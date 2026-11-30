@@ -93,6 +93,42 @@ class EngineAddressTest(unittest.TestCase):
         self.assertNotEqual(protocol.default_address("/a/realtime"), protocol.default_address("/b/realtime"))
         self.assertIn(protocol.app_key(protocol.APP_DIR), protocol.default_address())
 
+    def test_the_log_sits_beside_the_address(self):
+        # winui/Engine/EngineConnection.cs reads it from the same place.
+        self.assertEqual(protocol.log_path("tcp:" + os.path.join("x", "realtime-engine-ab.json")),
+                         os.path.join("x", "realtime-engine-ab.log"))
+        self.assertEqual(protocol.log_path("/run/e.sock"), "/run/e.sock.log")
+
+
+class StartupLogTest(unittest.TestCase):
+    def test_everything_printed_from_the_start_lands_in_the_log(self):
+        import faulthandler
+        import sys
+
+        from engine import server as server_module
+
+        directory = tempfile.mkdtemp(prefix="causalvc-")
+        address = "tcp:" + os.path.join(directory, "endpoint.json")
+        out, err, faults = sys.stdout, sys.stderr, faulthandler.is_enabled()
+        try:
+            log = server_module.open_startup_log(["--socket", address, "--exit-when-idle", "10"])
+            print("loading PyTorch")
+            sys.stderr.write("Traceback: something broke\n")
+        finally:
+            sys.stdout, sys.stderr = out, err
+            faulthandler.disable()
+            if faults:
+                faulthandler.enable()
+        log.close()
+        path = os.path.join(directory, "endpoint.log")
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("CausalVC engine log", text)
+        self.assertIn("loading PyTorch", text)
+        self.assertIn("something broke", text)
+        os.remove(path)
+        os.rmdir(directory)
+
 
 class EngineServerTest(unittest.TestCase):
     """Over a Unix socket (Linux); the subclass below repeats every test over TCP (Windows)."""
@@ -251,6 +287,25 @@ class EngineServerTest(unittest.TestCase):
 
         self.thread.join(5)
         self.assertFalse(self.thread.is_alive())
+        self.assertFalse(os.path.exists(self.path))
+        os.rmdir(self.directory)
+
+    def test_waits_longer_for_the_first_client_and_says_why_it_stops(self):
+        import contextlib
+        import io
+        from unittest import mock
+
+        from engine import server as server_module
+
+        printed = io.StringIO()
+        with mock.patch.object(server_module, "FIRST_CLIENT_GRACE_SECONDS", 1.0), contextlib.redirect_stdout(printed):
+            self.start_server(FakeEngine, exit_when_idle=0.1)
+            time.sleep(0.5)
+            self.assertTrue(self.thread.is_alive())  # past the idle limit, inside the grace
+            self.thread.join(5)
+        self.assertFalse(self.thread.is_alive())
+        self.assertIn("No window connected within 1 s", printed.getvalue())
+        self.assertIn("127.0.0.1", printed.getvalue())
         self.assertFalse(os.path.exists(self.path))
         os.rmdir(self.directory)
 

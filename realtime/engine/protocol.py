@@ -79,6 +79,14 @@ def endpoint_path(address):
     return address[len(TCP_PREFIX):]
 
 
+def log_path(address):
+    """Where the engine at ``address`` writes everything it prints, from its first line on (the
+    endpoint file's or socket's name, ending in .log), so a window that started it hidden can
+    say why it stopped."""
+    path = endpoint_path(address) if is_tcp(address) else address
+    return os.path.splitext(path)[0] + ".log" if path.endswith(".json") else path + ".log"
+
+
 def read_endpoint(path):
     """``(port, token)`` from an endpoint file, or ``None`` if it is missing or unreadable."""
     try:

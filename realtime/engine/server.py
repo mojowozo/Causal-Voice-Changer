@@ -37,6 +37,11 @@ MAX_SOCKET_PATH_BYTES = 107
 SHUTDOWN_TIMEOUT_SECONDS = 5.0
 #: How long a TCP client has to send its token before it is dropped.
 AUTH_TIMEOUT_SECONDS = 5.0
+#: With --exit-when-idle, how long the engine waits for its first client before giving up. The
+#: window connects as soon as the engine listens, so this only runs out when it can't (blocked
+#: loopback connections, a window that closed): longer than the idle limit, so a slow first
+#: start never ends before the window is in.
+FIRST_CLIENT_GRACE_SECONDS = 60.0
 
 
 def runtime_description() -> str:
@@ -57,6 +62,56 @@ class CommandError(Exception):
         self.code = code
         self.message = message
         self.details = details
+
+
+class Tee:
+    """Writes to a stream (None: a process without a console) and a file."""
+
+    def __init__(self, stream, file):
+        self.stream = stream
+        self.file = file
+
+    def write(self, text):
+        for out in (self.stream, self.file):
+            if out is not None:
+                try:
+                    out.write(text)
+                    out.flush()
+                except (OSError, ValueError):
+                    pass
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+def open_startup_log(argv=None):
+    """Mirror stdout and stderr into this engine's log file (protocol.log_path), replacing the last
+    run's, and send native crashes there too. Runs before PyTorch loads, so its errors land in it."""
+    import faulthandler
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--socket", default=default_address())
+    address = parser.parse_known_args(argv)[0].socket
+    path = protocol.log_path(address)
+    if address_in_use(address):  # that engine's log stays; this one stops with "already listening"
+        try:
+            with open(path, "a", encoding="utf-8") as log:
+                log.write(f"Another engine is already listening; a second one (pid {os.getpid()}) stopped. "
+                          "A window that can't connect to the first one (127.0.0.1) starts a second.\n")
+        except OSError:
+            pass
+        return None
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        log = open(path, "w", encoding="utf-8", errors="replace", buffering=1)
+    except OSError:
+        return None
+    log.write(f"CausalVC engine log, started {datetime.datetime.now():%Y-%m-%d %H:%M:%S} (pid {os.getpid()})\n")
+    sys.stdout = Tee(sys.stdout, log)
+    sys.stderr = Tee(sys.stderr, log)
+    faulthandler.enable(file=log)
+    return log
 
 
 class LogWriter:
@@ -127,6 +182,8 @@ class EngineServer:
         self.stopping = None
         self.tick_pending = False
         self.idle_since = None
+        #: Whether any client has connected yet (the idle limit is longer until one has).
+        self.had_client = False
 
     @staticmethod
     def default_engine_factory(emit):
@@ -232,12 +289,21 @@ class EngineServer:
     def check_idle(self):
         if self.clients:
             self.idle_since = None
+            self.had_client = True
             return
         now = self.loop.time()
+        limit = self.exit_when_idle if self.had_client else max(self.exit_when_idle, FIRST_CLIENT_GRACE_SECONDS)
         if self.idle_since is None:
             self.idle_since = now
-        elif now - self.idle_since >= self.exit_when_idle:
-            print("No clients connected; shutting down.")
+        elif now - self.idle_since >= limit:
+            if self.had_client:
+                print("No clients connected; shutting down.")
+            else:
+                print(
+                    "No window connected within %.0f s of the engine starting; shutting down. The window "
+                    "could not reach the engine: security software, a firewall or a VPN may be blocking "
+                    "connections to this computer's own address (127.0.0.1)." % limit
+                )
             self.stopping.set()
 
     # -- commands ---------------------------------------------------------
@@ -391,9 +457,13 @@ class EngineServer:
 
     async def handle_client(self, reader, writer):
         if self.token is not None and not await self.authenticate(reader):
+            print("A connection was refused: it did not send this engine's token.")
             writer.close()
             return
+        if not self.had_client:
+            print("Window connected.")
         self.clients.add(writer)
+        self.had_client = True
         state = None
         if self.engine is not None:
             state = await self.on_engine_thread(self.engine.state)
@@ -568,6 +638,7 @@ if __name__ == "__main__":
     os.environ["OMP_NUM_THREADS"] = "4"
     if PROJECT_ROOT not in sys.path:
         sys.path.insert(0, PROJECT_ROOT)
+    open_startup_log()
     # Load PyTorch first, on the main thread. On Windows, AMD's ROCm build can fail to initialise
     # (error 1114) when other libraries' DLLs are loaded before it (NumPy, sounddevice's ASIO
     # build) or when it is loaded from a worker thread, as the engine otherwise does. A failure
