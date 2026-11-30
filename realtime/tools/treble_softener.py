@@ -11,8 +11,8 @@ keeps sounding) and lets the treble climb at most 1 dB per ms through it. Rises 
 isn't acting the audio passes through bit for bit, only delayed. Seeing a rise coming takes
 5 ms of look-ahead, so the output is 5 ms later than the input.
 
-Over 40 test sentences (Kyedae) quality and speaker similarity were unchanged, it acted on 3% of
-the time, and the "Kye model" click's jump fell from 16.5 to 10 dB.
+Over 40 test sentences (one test voice) quality and speaker similarity were unchanged, it acted on 3% of
+the time, and a test voice's click's jump fell from 16.5 to 10 dB.
 """
 
 import numpy as np

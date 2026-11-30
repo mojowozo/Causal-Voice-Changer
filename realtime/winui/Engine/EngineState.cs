@@ -90,6 +90,8 @@ public sealed class EngineState
     public string Hushwire = "";
     /// The ASIO device in the selected route, or null when none is ASIO.
     public AsioInfo? Asio;
+    /// The voice being updated in the background (update_voice), if any.
+    public string? VoiceUpdate;
 
     public static EngineState From(JsonObject json)
     {
@@ -117,6 +119,7 @@ public sealed class EngineState
             RnNoise = json.Bool("rnnoise"),
             Hushwire = json.Str("hushwire"),
             Asio = json["asio"] is JsonObject asio ? AsioInfo.From(asio) : null,
+            VoiceUpdate = json.StrOrNull("voice_update"),
         };
     }
 
@@ -260,14 +263,41 @@ public sealed class Settings
 /// Voice: the voice this model is a checkpoint of (empty from an older engine); Step: the
 /// training step in its name (Kira-1000s: 1000), or null. HasIndex: the voice's file carries an
 /// index, for the Index slider.
+/// Upgrade: what an update or a rebuild would bring it (none from an older engine).
 public sealed record Model(string Name, string ModelFile, long SizeBytes, long Modified, string? MergeFamily = null,
-    string Voice = "", long? Step = null, bool HasIndex = false, string Folder = "")
+    string Voice = "", long? Step = null, bool HasIndex = false, string Folder = "", Upgrade? Upgrade = null)
 {
     public static Model From(JsonObject json) => new(
         json.Str("name"), json.Str("model_file"), json.LongOrNull("size_bytes") ?? 0, json.LongOrNull("modified") ?? 0,
         json.StrOrNull("merge_family"), json.Str("voice"), json.LongOrNull("step"), json.Bool("has_index"),
-        json.Str("folder"));
+        json.Str("folder"), json["upgrade"] is JsonObject upgrade ? Upgrade.From(upgrade) : null);
 }
+
+/// What an update or a rebuild would bring a voice file (causalvc.upgrades). Level: "none", "update" (in
+/// place, about a minute) or "rebuild" (in the trainer). Tracked: the file records how it was built.
+/// CanUpdate: it has an update to make. Dismissed: the user hid what is listed now.
+/// Seen: the user acknowledged the Library's banner (the badge stays, but no longer calls for attention).
+/// Recordings: the voice's training audio is on this machine (else the update estimates from the voice itself).
+public sealed record Upgrade(string Level, bool Tracked, List<UpgradeItem> Items, bool CanUpdate, bool Dismissed, bool Seen = false,
+    bool Recordings = false)
+{
+    public static Upgrade From(JsonObject json) => new(
+        json.Str("level", "none"), json.Bool("tracked"),
+        (json["items"] as JsonArray ?? []).OfType<JsonObject>()
+            .Select(item => new UpgradeItem(item.Str("kind"), item.Str("en"))).ToList(),
+        json.Bool("can_update"), json.Bool("dismissed"), json.Bool("seen"), json.Bool("recordings"));
+
+    /// Worth showing: something is listed and the user hasn't dismissed it.
+    public bool Shows => Level != "none" && Items.Count > 0 && !Dismissed;
+
+    /// Calls for attention: the Library's banner and its navigation count.
+    public bool Calls => Shows && !Seen;
+
+    public bool Has(string kind) => Items.Any(item => item.Kind == kind);
+}
+
+/// Kind: "update" or "rebuild"; Text: the improvement in plain words.
+public sealed record UpgradeItem(string Kind, string Text);
 
 /// A voice and its checkpoints (model names, oldest step first), which share its settings;
 /// Checkpoint is the one picking the voice loads: the one picked last, else the newest.

@@ -357,7 +357,7 @@ merge-remove-slot = Remove this voice
 merge-result = New voice
 merge-name = Name
 merge-name-detail = The new voice's name in the library.
-merge-name-placeholder = e.g. Kira-Mika
+merge-name-placeholder = e.g. Kira-Noor
 merge-button = Merge
 merge-running = Merging…
 merge-need-two = Choose at least two voices.
@@ -397,3 +397,41 @@ update-hide = Hide
 update-failed-title = The update did not finish
 update-try-again = Try again
 update-close = Close
+library-update-badge = Update available
+library-rebuild-badge = Rebuild recommended
+library-upgrade-tip = See what an update or a rebuild would bring this voice
+library-updating = Updating…
+upgrade-title = Improvements for { $voice }
+upgrade-update-heading = Quick update (about a minute, no training)
+upgrade-rebuild-heading = A rebuild would bring
+upgrade-rebuild-how = Rebuild this voice in the trainer from its recordings. The current voice stays until you replace it.
+upgrade-untracked = This voice was built before the app kept track of builds.
+upgrade-in-use = Stop converting with this voice to update it.
+upgrade-update-now = Update now
+upgrade-not-now = Not now
+upgrade-dismiss = Don't show again
+status-voice-updating = Updating { $voice }…
+status-voice-updated = Updated { $voice }. The old files were kept as a backup.
+error-voice-update-failed = Could not update the voice: { $detail }
+error-voice-needs-audio = Choose the folder with this voice's recordings to update it.
+error-voice-update-busy = Another voice is being updated. Try again when it's done.
+error-voice-update-in-use = Stop converting with this voice to update it.
+error-voice-updating = This voice is being updated; it can be used in a moment.
+page-library-attention = Library · Updates
+library-attention-title = { $count ->
+    [one] A voice could be improved
+   *[other] { $count } voices could be improved
+}
+library-attention-dismiss = Dismiss
+upgrade-estimate = This voice's recordings aren't on this computer, so its brightness will be estimated from the voice itself. That's close, but if you have its recordings, using them is closer still.
+upgrade-use-recordings = Use recordings instead…
+upgrade-pick-audio = Choose the folder with this voice's recordings
+library-attention-updates = { $count ->
+    [one] One can take a quick update (about a minute).
+   *[other] { $count } can take a quick update (about a minute).
+}
+library-attention-rebuilds = { $count ->
+    [one] One would gain from a rebuild.
+   *[other] { $count } would gain from a rebuild.
+}
+library-attention-body = Look for the badge next to each voice below to see what it would bring.

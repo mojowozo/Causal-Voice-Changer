@@ -356,6 +356,16 @@ pub enum Message {
     RenameInput(String),
     ConfirmRenameModel,
     CancelRenameModel,
+    /// Library: what an update or a rebuild would bring a voice (its dialog), and its actions.
+    ShowUpgrade(String),
+    CloseUpgrade,
+    UpdateVoice(String),
+    /// Choose a folder of the voice's own recordings when its training audio isn't on this machine.
+    PickUpgradeAudio(String),
+    UpgradeAudioPicked(String, Option<String>),
+    DismissUpgrade(String),
+    /// The Library's banner was dismissed: the voices it names stop calling for attention (they keep their badges).
+    AcknowledgeUpgrades,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -412,6 +422,8 @@ pub struct App {
     pub confirm_delete_voice: Option<(String, usize)>,
     /// Model being renamed and the new name typed so far.
     pub renaming: Option<(String, String)>,
+    /// The voice whose upgrade dialog is open.
+    pub upgrade_voice: Option<String>,
     /// The Merge page: each slot's voice and strength (1-100), the new name, the voices that can
     /// be merged (with their families), and whether a merge is running.
     pub merge_slots: Vec<(Option<String>, f32)>,
@@ -523,6 +535,7 @@ impl cosmic::Application for App {
             library_sort_labels: vec![fl!("library-sort-name"), fl!("library-sort-newest")],
             confirm_delete: None,
             confirm_delete_voice: None,
+            upgrade_voice: None,
             renaming: None,
             blur_pending: None,
             merge_slots: vec![(None, 50.0), (None, 50.0)],
@@ -941,6 +954,35 @@ impl cosmic::Application for App {
                     self.send("delete_voice", json!({"voice": voice}));
                 }
             }
+            Message::ShowUpgrade(voice) => self.upgrade_voice = Some(voice),
+            Message::CloseUpgrade => self.upgrade_voice = None,
+            Message::UpdateVoice(voice) => {
+                self.upgrade_voice = None;
+                self.send("update_voice", json!({"voice": voice}));
+            }
+            Message::PickUpgradeAudio(voice) => {
+                self.upgrade_voice = None;
+                let title = fl!("upgrade-pick-audio");
+                return cosmic::task::future(async move {
+                    let response = file_chooser::open::Dialog::new().title(title).open_folder().await;
+                    let path = response
+                        .ok()
+                        .and_then(|response| response.url().to_file_path().ok())
+                        .map(|path| path.to_string_lossy().into_owned());
+                    Message::UpgradeAudioPicked(voice, path)
+                });
+            }
+            Message::UpgradeAudioPicked(_, None) => {}
+            Message::UpgradeAudioPicked(voice, Some(audio)) => {
+                self.send("update_voice", json!({"voice": voice, "audio": audio}));
+            }
+            Message::AcknowledgeUpgrades => {
+                self.send("acknowledge_upgrades", json!({}));
+            }
+            Message::DismissUpgrade(voice) => {
+                self.upgrade_voice = None;
+                self.send("dismiss_upgrade", json!({"voice": voice}));
+            }
             Message::AskRenameModel(name) => {
                 self.renaming = Some((name.clone(), name));
                 let id = RENAME_INPUT_ID.clone();
@@ -1056,6 +1098,11 @@ impl cosmic::Application for App {
                     )
                     .into(),
             );
+        }
+        if let Some(voice) = &self.upgrade_voice {
+            if let Some(dialog) = upgrade_dialog(self, voice) {
+                return Some(dialog);
+            }
         }
         if let Some((name, new_name)) = &self.renaming {
             let trimmed = new_name.trim();
@@ -1204,6 +1251,23 @@ impl App {
             .map(cosmic::Action::App)
     }
 
+    /// The Library's navigation entry says when voices there could be improved: an update icon and their count.
+    fn mark_library(&mut self, count: usize) {
+        let Some(id) = self.nav.iter().find(|&id| self.nav.data::<Page>(id) == Some(&Page::Library)) else {
+            return;
+        };
+        let text = if count > 0 { fl!("page-library-attention") } else { fl!("page-library") };
+        if self.nav.text(id) != Some(text.as_str()) {
+            let icon = if count > 0 {
+                widget::icon::icon(attention_icon())
+            } else {
+                widget::icon::from_name("view-list-symbolic").into()
+            };
+            self.nav.text_set(id, text);
+            self.nav.icon_set(id, icon);
+        }
+    }
+
     fn apply_state(&mut self, mut state: State) {
         if let (Some(num), Some(old)) = (self.dragging, &self.state) {
             num.set(&mut state.settings, num.get(&old.settings));
@@ -1302,6 +1366,7 @@ impl App {
                 ..Meters::default()
             };
         }
+        self.mark_library(crate::library::attention_count(&state));
         self.state = Some(state);
     }
 
@@ -1378,6 +1443,7 @@ impl App {
                         | "pitch_analyzed"
                         | "model_deleted"
                         | "voice_deleted"
+                        | "voice_updated"
                         | "model_renamed"
                         | "model_exported"
                         | "hushwire_downloaded"
@@ -1460,6 +1526,83 @@ impl App {
     }
 }
 
+/// What an update and a rebuild would bring `voice`, with what can be done about it here.
+fn upgrade_dialog<'a>(app: &'a App, voice: &str) -> Option<Element<'a, Message>> {
+    let state = app.state.as_ref()?;
+    let checkpoints: Vec<&engine::Model> = state
+        .models
+        .iter()
+        .filter(|model| crate::library::voice_of(model).eq_ignore_ascii_case(voice))
+        .collect();
+    let upgrade = &crate::library::upgrade_model(voice, &checkpoints, state)?.upgrade;
+    let space = cosmic::theme::spacing();
+    let list = |kind: &str| {
+        upgrade
+            .items
+            .iter()
+            .filter(|item| item.kind == kind)
+            .fold(widget::column::with_capacity(4).spacing(space.space_xxxs), |column, item| {
+                column.push(widget::text::body(format!("• {}", item.text())))
+            })
+    };
+    let in_use = state.running
+        && state.function == "vc"
+        && checkpoints.iter().any(|model| model.name == state.settings.model_name);
+    let busy = state.voice_update.is_some();
+    let mut body = widget::column::with_capacity(6).spacing(space.space_xs);
+    if upgrade.has("update") {
+        body = body
+            .push(widget::text::heading(fl!("upgrade-update-heading")))
+            .push(list("update"));
+        if !upgrade.recordings {
+            // a voice from someone else: the update estimates its brightness from the voice itself
+            body = body.push(widget::text::caption(fl!("upgrade-estimate"))).push(
+                widget::button::text(fl!("upgrade-use-recordings"))
+                    .on_press_maybe((!in_use && !busy).then(|| Message::PickUpgradeAudio(voice.to_string()))),
+            );
+        }
+    }
+    if upgrade.has("rebuild") {
+        body = body
+            .push(widget::text::heading(fl!("upgrade-rebuild-heading")))
+            .push(list("rebuild"))
+            .push(widget::text::caption(fl!("upgrade-rebuild-how")));
+    }
+    if !upgrade.tracked {
+        body = body.push(widget::text::caption(fl!("upgrade-untracked")));
+    }
+    let mut dialog = widget::dialog()
+        .title(fl!("upgrade-title", voice = voice.to_string()))
+        .control(widget::container(widget::scrollable(body.width(cosmic::iced::Length::Fill))).max_height(320.0))
+        .secondary_action(widget::button::standard(fl!("upgrade-not-now")).on_press(Message::CloseUpgrade))
+        .tertiary_action(
+            widget::button::text(fl!("upgrade-dismiss")).on_press(Message::DismissUpgrade(voice.to_string())),
+        );
+    if upgrade.has("update") {
+        dialog = dialog.primary_action(
+            widget::button::suggested(fl!("upgrade-update-now")).on_press_maybe(
+                (upgrade.can_update && !in_use && !busy).then(|| Message::UpdateVoice(voice.to_string())),
+            ),
+        );
+        if in_use {
+            dialog = dialog.body(fl!("upgrade-in-use"));
+        }
+    }
+    Some(dialog.into())
+}
+
+/// The Library's navigation icon while voices there could be improved: an amber dot with a dark exclamation mark,
+/// drawn here. Theme icons are recoloured to match the text, which hides an alert, and the theme's own warning
+/// colour is a dark olive in the light theme; one bright amber reads on both light and dark sidebars.
+const ATTENTION_ICON: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'>\
+    <circle cx='8' cy='8' r='7.5' fill='#ffa800'/>\
+    <rect x='6.9' y='3.2' width='2.2' height='6.4' rx='1.1' fill='#1a1a1a'/>\
+    <circle cx='8' cy='12.1' r='1.25' fill='#1a1a1a'/></svg>";
+
+pub fn attention_icon() -> widget::icon::Handle {
+    widget::icon::from_svg_bytes(ATTENTION_ICON.as_bytes())
+}
+
 /// A voice: a .cvc file, as written when a voice is built, or an installed voice's description
 /// (`.nextvc.json` is the earlier spelling).
 fn is_model_file(path: &str) -> bool {
@@ -1531,6 +1674,8 @@ pub fn status_text(code: &str, data: &Value) -> String {
         "model_merged" => String::new(),
         "model_deleted" => fl!("status-model-deleted", name = text("name")),
         "voice_deleted" => fl!("status-voice-deleted", voice = text("voice")),
+        "voice_updating" => fl!("status-voice-updating", voice = text("voice")),
+        "voice_updated" => fl!("status-voice-updated", voice = text("voice")),
         "switching_model" => fl!("status-switching-model", name = text("name")),
         "model_switched" => fl!("status-model-switched", name = text("name")),
         "index_added" => {
@@ -1599,6 +1744,11 @@ pub fn error_text(error: &ErrorInfo) -> String {
         "no_voice_found" => fl!("error-no-voice-found"),
         "model_in_use" => fl!("error-model-in-use"),
         "delete_failed" => fl!("error-delete-failed", detail = error.message.clone()),
+        "voice_update_failed" => fl!("error-voice-update-failed", detail = error.message.clone()),
+        "voice_needs_audio" => fl!("error-voice-needs-audio"),
+        "voice_update_busy" => fl!("error-voice-update-busy"),
+        "voice_update_in_use" => fl!("error-voice-update-in-use"),
+        "voice_updating" => fl!("error-voice-updating"),
         "model_name_taken" => fl!("error-model-name-taken"),
         "index_trained" => fl!("error-index-trained"),
         "index_not_index" | "index_missing_file" => fl!("error-index-not-index"),

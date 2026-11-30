@@ -91,6 +91,35 @@ class SpecVocoderTest(unittest.TestCase):
         self.assertEqual(float(lw[240:-240].abs().max()), 0.0)  # 5 ms at 48 kHz
         self.assertTrue(torch.equal(lw[1:], lw[1:].flip(0)))  # same reach before and after
 
+    def test_min_phase_rings_only_after_the_pulse_and_keeps_the_magnitude(self):
+        torch.manual_seed(0)
+        sv = SpecVocoder(2, 16, 8, sr=32000, lifter_ms=5.0, minphase_ms=8.0)
+        # A smooth, symmetric (zero-phase) filter: a resonance at 1 kHz.
+        f = torch.fft.rfftfreq(sv.win, 1 / sv.sr)
+        mag = 0.2 + torch.exp(-(((f - 1000.0) / 300.0) ** 2))
+        gain = torch.complex(mag, torch.zeros_like(mag))[None, None, :, None].expand(1, 3, -1, 2)
+        mp = sv.min_phase(gain)
+        ir = torch.fft.irfft(mp, n=sv.win, dim=2)[0, 0, :, 0]
+        before = float(ir[sv.win // 2 :].pow(2).sum() / ir.pow(2).sum())
+        self.assertLess(before, 1e-6)
+        err = (mp.abs()[0, 0, :, 0] / mag).log().abs()
+        self.assertLess(float(err[(f > 200) & (f < 14000)].max()), 0.25)  # within about 2 dB
+
+    def test_causal_filters_ring_only_after_the_pulse_and_keep_their_sign(self):
+        torch.manual_seed(0)
+        sv = SpecVocoder(2, 16, 8, sr=32000, causal_ms=8.0)
+        ir = torch.randn(1, 3, sv.win, 2)
+        ir[..., 0, 0] = -2.0  # a channel with negative polarity
+        out = torch.fft.irfft(sv.causal(torch.fft.rfft(ir, dim=2)), n=sv.win, dim=2)
+        self.assertLess(float(out[:, :, sv.win // 2 :].abs().max()), 1e-5)  # nothing before the pulse
+        self.assertAlmostEqual(float(out[0, 0, 0, 0]), -2.0, places=4)  # the sign is kept
+        late = int(8.0 * sv.sr / 1000) + 1
+        self.assertLess(float(out[:, :, late : sv.win // 2].abs().max()), 1e-5)  # nor past 8 ms
+
+    def test_min_phase_is_off_by_default(self):
+        sv = SpecVocoder(2, 16, 8, lifter_ms=5.0)
+        self.assertIsNone(sv.mp_taper)
+
     def test_noise_gain_is_a_magnitude(self):
         """The noise channel (last) takes a real, non-negative gain: a sign flip between frames would cancel."""
         torch.manual_seed(0)

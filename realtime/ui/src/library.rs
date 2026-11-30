@@ -1,6 +1,6 @@
 //! The model library page: search, models grouped by voice, delete.
 //!
-//! Model folders are usually named like `Sakura-shortstream-50m-1.6_200e_14200s`:
+//! Model folders are usually named like `Willow-shortstream-50m-1.6_200e_14200s`:
 //! the voice, a description of the training run, then the epochs and steps
 //! of the checkpoint.  Grouping by voice puts several checkpoints of one
 //! voice side by side: the engine names each model's voice (its folder,
@@ -192,7 +192,8 @@ pub fn page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         .spacing(space.space_xs)
         .align_y(Alignment::Center);
 
-    let mut sections: Vec<Element<'a, Message>> = vec![
+    let mut sections: Vec<Element<'a, Message>> = attention_banner(state).into_iter().collect();
+    sections.extend([
         toolbar.into(),
         widget::text::caption(fl!(
             "library-count",
@@ -200,7 +201,7 @@ pub fn page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
             total = state.models.len()
         ))
         .into(),
-    ];
+    ]);
     if state.models.is_empty() {
         sections.push(widget::text::body(fl!("models-empty")).into());
     } else if groups.is_empty() {
@@ -238,12 +239,27 @@ fn voice_header<'a>(
     } else {
         fl!("library-delete-voice")
     };
-    widget::row::with_capacity(3)
-        .push(
-            widget::text::heading(fl!("library-voice", voice = voice.to_string(), count = shown))
-                .width(Length::Fill),
-        )
-        .push(widget::tooltip(
+    let mut row = widget::row::with_capacity(4).push(
+        widget::text::heading(fl!("library-voice", voice = voice.to_string(), count = shown))
+            .width(Length::Fill),
+    );
+    if state.voice_update.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(voice)) {
+        row = row.push(widget::text::caption(fl!("library-updating")));
+    } else if let Some(model) = upgrade_model(voice, &checkpoints, state).filter(|m| m.upgrade.shows()) {
+        let label = if model.upgrade.level == "rebuild" {
+            fl!("library-rebuild-badge")
+        } else {
+            fl!("library-update-badge")
+        };
+        row = row.push(widget::tooltip(
+            widget::button::text(label)
+                .leading_icon(widget::icon::from_name("software-update-available-symbolic"))
+                .on_press(Message::ShowUpgrade(voice.to_string())),
+            widget::text::caption(fl!("library-upgrade-tip")),
+            widget::tooltip::Position::Top,
+        ));
+    }
+    row.push(widget::tooltip(
             widget::button::icon(widget::icon::from_name("user-trash-symbolic"))
                 .class(cosmic::theme::Button::Destructive)
                 .on_press_maybe(
@@ -255,6 +271,89 @@ fn voice_header<'a>(
         .spacing(space.space_xs)
         .align_y(Alignment::Center)
         .into()
+}
+
+/// The checkpoint whose upgrade a voice's header shows: the selected one when it is this voice's, else the one
+/// picking the voice loads, else its newest.
+pub fn upgrade_model<'a>(voice: &str, checkpoints: &[&'a Model], state: &State) -> Option<&'a Model> {
+    pick_upgrade_model(voice, checkpoints, &state.settings.model_name, &state.voices)
+}
+
+/// How many voices would gain from an update or a rebuild the user hasn't dismissed (for the Library's
+/// entry in the navigation).
+pub fn attention_count(state: &State) -> usize {
+    attention_voices(state).len()
+}
+
+/// The voices calling for attention (an update or rebuild not yet acknowledged or dismissed), by name.
+pub fn attention_voices(state: &State) -> Vec<String> {
+    grouped(&state.models, "", false)
+        .into_iter()
+        .filter(|(voice, members)| upgrade_model(voice, members, state).is_some_and(|m| m.upgrade.calls()))
+        .map(|(voice, _)| voice)
+        .collect()
+}
+
+/// How many of the voices calling for attention can take a quick update, and how many would gain from a rebuild
+/// (a voice can count in both).
+pub fn attention_kinds(state: &State) -> (usize, usize) {
+    grouped(&state.models, "", false)
+        .iter()
+        .filter_map(|(voice, members)| upgrade_model(voice, members, state).filter(|m| m.upgrade.calls()))
+        .fold((0, 0), |(updates, rebuilds), m| {
+            (updates + m.upgrade.has("update") as usize, rebuilds + m.upgrade.has("rebuild") as usize)
+        })
+}
+
+/// Why the Library is flagged in the navigation: how many voices could be improved, in what way, and where to look.
+fn attention_banner<'a>(state: &State) -> Option<Element<'a, Message>> {
+    let count = attention_count(state);
+    if count == 0 {
+        return None;
+    }
+    let (updates, rebuilds) = attention_kinds(state);
+    let space = cosmic::theme::spacing();
+    let mut text = widget::column::with_capacity(4)
+        .push(widget::text::heading(fl!("library-attention-title", count = count)))
+        .spacing(space.space_xxxs)
+        .width(Length::Fill);
+    if updates > 0 {
+        text = text.push(widget::text::body(fl!("library-attention-updates", count = updates)));
+    }
+    if rebuilds > 0 {
+        text = text.push(widget::text::body(fl!("library-attention-rebuilds", count = rebuilds)));
+    }
+    text = text.push(widget::text::caption(fl!("library-attention-body")));
+    let row = widget::row::with_capacity(3)
+        .push(widget::icon(crate::app::attention_icon()).size(24))
+        .push(text)
+        .push(widget::button::standard(fl!("library-attention-dismiss")).on_press(Message::AcknowledgeUpgrades))
+        .spacing(space.space_s)
+        .align_y(Alignment::Center);
+    Some(
+        widget::container(row)
+            .padding(space.space_s)
+            .width(Length::Fill)
+            .class(cosmic::theme::Container::Card)
+            .into(),
+    )
+}
+
+fn pick_upgrade_model<'a>(
+    voice: &str,
+    checkpoints: &[&'a Model],
+    selected: &str,
+    voices: &[crate::engine::Voice],
+) -> Option<&'a Model> {
+    let by_name = |name: &str| checkpoints.iter().copied().find(|m| m.name == name);
+    by_name(selected)
+        .or_else(|| {
+            voices
+                .iter()
+                .find(|v| v.name.eq_ignore_ascii_case(voice))
+                .and_then(|v| by_name(&v.checkpoint))
+        })
+        .or_else(|| checkpoints.iter().copied().max_by_key(|m| (m.step.unwrap_or(0), m.modified)))
 }
 
 fn model_row<'a>(
@@ -346,6 +445,7 @@ mod tests {
             voice: String::new(),
             step: None,
             folder: String::new(),
+            upgrade: Default::default(),
         }
     }
 
@@ -387,15 +487,15 @@ mod tests {
         let plain = |text: String| text.replace(['\u{2068}', '\u{2069}'], "");
         assert_eq!(plain(checkpoint_label(&checkpoint("Jett-10000s", "Jett", Some(10000)))), "10000 steps");
         assert_eq!(checkpoint_label(&checkpoint("Jett-best", "Jett", None)), "best");
-        assert_eq!(checkpoint_label(&checkpoint("P89", "P89", None)), "P89");
+        assert_eq!(checkpoint_label(&checkpoint("Rowan", "Rowan", None)), "Rowan");
     }
 
     #[test]
     fn splits_trainer_names_into_voice_detail_and_epochs() {
         assert_eq!(
-            parse_model_name("Sakura-shortstream-50m-1.6_200e_14200s"),
+            parse_model_name("Willow-shortstream-50m-1.6_200e_14200s"),
             ModelName {
-                voice: "Sakura",
+                voice: "Willow",
                 detail: "shortstream-50m-1.6",
                 epochs: Some(200)
             }
@@ -423,17 +523,17 @@ mod tests {
 
     #[test]
     fn search_needs_every_word() {
-        assert!(matches("Sakura-shortstream-50m-1.6_200e_14200s", "sakura 200e"));
-        assert!(!matches("Sakura-shortstream-50m-1.6_120e_8520s", "sakura 200e"));
+        assert!(matches("Willow-shortstream-50m-1.6_200e_14200s", "willow 200e"));
+        assert!(!matches("Willow-shortstream-50m-1.6_120e_8520s", "willow 200e"));
         assert!(matches("Anything", "  "));
     }
 
     #[test]
     fn groups_checkpoints_of_one_voice_together() {
         let models = vec![
-            model("Sakura-shortstream-50m-1.6_200e_14200s", 30),
+            model("Willow-shortstream-50m-1.6_200e_14200s", 30),
             model("Jett-comb-longer-1.6_200e_15800s", 10),
-            model("sakura-shortstream-50m-1.6_120e_8520s", 20),
+            model("willow-shortstream-50m-1.6_120e_8520s", 20),
         ];
         let by_name = grouped(&models, "", false);
         let names: Vec<(&str, Vec<&str>)> = by_name
@@ -445,16 +545,16 @@ mod tests {
             vec![
                 ("Jett", vec!["Jett-comb-longer-1.6_200e_15800s"]),
                 (
-                    "Sakura",
+                    "Willow",
                     vec![
-                        "sakura-shortstream-50m-1.6_120e_8520s",
-                        "Sakura-shortstream-50m-1.6_200e_14200s"
+                        "willow-shortstream-50m-1.6_120e_8520s",
+                        "Willow-shortstream-50m-1.6_200e_14200s"
                     ]
                 ),
             ]
         );
         let newest = grouped(&models, "", true);
-        assert_eq!(newest[0].0, "Sakura");
+        assert_eq!(newest[0].0, "Willow");
         assert_eq!(newest[0].1[0].modified, 30);
         assert_eq!(grouped(&models, "jett", false).len(), 1);
     }
@@ -467,4 +567,31 @@ mod tests {
         assert_eq!(format_date(1_791_067_045), "2026-10-03");
         assert_eq!(format_date(951_782_400), "2000-02-29");
     }
+
+    #[test]
+    fn a_voice_header_shows_the_selected_checkpoints_upgrade_else_the_newest() {
+        use crate::engine::{Upgrade, UpgradeItem};
+        let mut old = checkpoint("Kira-1000s", "Kira", Some(1000));
+        let mut new = checkpoint("Kira-2000s", "Kira", Some(2000));
+        let item = |kind: &str| UpgradeItem { kind: kind.into(), en: "Steadier".into(), ja: String::new() };
+        old.upgrade = Upgrade { level: "rebuild".into(), items: vec![item("rebuild")], ..Default::default() };
+        new.upgrade = Upgrade { level: "none".into(), ..Default::default() };
+        let members = [&old, &new];
+        let pick = |selected: &str| pick_upgrade_model("Kira", &members, selected, &[]).map(|m| m.name.clone());
+        assert_eq!(pick("Other").as_deref(), Some("Kira-2000s"));
+        let voices = [crate::engine::Voice {
+            name: "Kira".into(),
+            checkpoints: vec!["Kira-1000s".into(), "Kira-2000s".into()],
+            checkpoint: "Kira-1000s".into(),
+        }];
+        let loads = pick_upgrade_model("Kira", &members, "Other", &voices).expect("model");
+        assert_eq!(loads.name, "Kira-1000s"); // the checkpoint picking the voice loads
+        let shown = pick_upgrade_model("Kira", &members, "Kira-1000s", &[]).expect("model");
+        assert_eq!(shown.name, "Kira-1000s");
+        assert!(shown.upgrade.shows() && shown.upgrade.has("rebuild") && !shown.upgrade.has("update"));
+        old.upgrade.dismissed = true;
+        assert!(!old.upgrade.shows());
+        assert!(!Upgrade::default().shows()); // from an older engine
+    }
+
 }

@@ -1,6 +1,6 @@
 """Where does laughter go wrong: content, pitch, or the decoder?
 
-    PYTHONPATH=$PWD .venv/bin/python scripts/laugh_eval.py [--speakers 12] [--voice realtime/models/P89 --own p089]
+    PYTHONPATH=$PWD .venv/bin/python scripts/laugh_eval.py [--speakers 12] [--voice realtime/models/MyVoice --own p089]
 
 Part 1, per kind of recording (read speech, laughter, ...), over several EARS speakers:
   how closely the streaming content encoder follows its teacher (ContentVec), and

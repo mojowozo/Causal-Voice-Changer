@@ -279,7 +279,7 @@ public sealed partial class MainWindow : Window, IHost
             case EngineEvent.Status(var code, var data):
                 var text = S.StatusText(code, data);
                 if (text.Length > 0) _controlBar.Status = text;
-                if (code is "recording_saved" or "stream_stopped" or "model_deleted" or "voice_deleted" or "model_renamed" or "model_exported" or "hushwire_downloaded") Toast(text);
+                if (code is "recording_saved" or "stream_stopped" or "model_deleted" or "voice_deleted" or "voice_updated" or "model_renamed" or "model_exported" or "hushwire_downloaded") Toast(text);
                 break;
             case EngineEvent.Error(var error):
                 var errorText = S.ErrorText(error);
@@ -298,6 +298,14 @@ public sealed partial class MainWindow : Window, IHost
         }
     }
 
+    /// The Library's navigation entry shows an amber "!" badge while voices there could be improved (no number:
+    /// beside "Library" a number reads as how many voices there are; the banner on the page says how many).
+    void MarkLibrary(int count)
+    {
+        if (count == 0) NavLibrary.InfoBadge = null;
+        else NavLibrary.InfoBadge ??= new InfoBadge { Style = (Style)Application.Current.Resources["CautionIconInfoBadgeStyle"] };
+    }
+
     void ApplyState(EngineState state, bool ready)
     {
         bool wasReady = _ready;
@@ -305,6 +313,7 @@ public sealed partial class MainWindow : Window, IHost
         if (!state.Running)
             Meters = Meters.Empty with { FilePosition = state.FilePlaying ? Meters.FilePosition : null };
         State = state;
+        MarkLibrary(Library.AttentionCount(state));
         if (!wasReady && ready) ShowConnection();
         if (_pages[_page] is PageBase page) page.Update(state);
         RenderControlBar();

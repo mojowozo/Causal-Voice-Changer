@@ -36,7 +36,9 @@ DELAY = 5  # 100 Hz frames between the newest input and the newest output
 HIST = 128  # frames of features kept for the decoder
 GEN = 32  # frames of context the waveform generator is given
 F0_RANGE = (32.0, 1400.0)  # Hz: sub-50 Hz vocal fry up to high soprano/whistle
-REF_TONE = (-14.5, -6.5)  # dB (brightness, openness) of clean studio modal speech
+REF_TONE = (-14.5, -6.5)  # dB (brightness, openness) of clean studio modal speech: the target of voices without a tone_ref
+TONE_LIFT = (-8.5, 8.5)  # dB: how far the lift darkens a bright microphone or brightens a dark one
+TONE_RATE = 0.004  # the tone lift's running average settles over ~250 voiced frames (2.5 s) once warmed up
 _REF_TONE_BUF: dict[str, torch.Tensor] = {}
 
 PITCH_CURVE_MODES = ("off", "m2f", "f2m", "custom")
@@ -267,19 +269,73 @@ def normalize_tone(
     loud: torch.Tensor,
     raw_f0: torch.Tensor,
     state: torch.Tensor | None = None,
+    ref: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Lift dark/chest-heavy microphone baselines toward studio vocal presence while keeping sibilant & laugh dynamics."""
-    ref = _ref_tone(tn.device, tn.dtype)
-    avg = ref.clone() if state is None else state.clone()
+    """Shift the input's tone [m, 2] (brightness, openness; dB) by the gap between its long-term average and `ref`
+    -> (tone [m, 2], state [3]: that average and how many frames it holds).
+
+    It corrects the microphone (a dark or chest-heavy one is lifted toward what the voice was trained on), not
+    the speech: each frame keeps its own movement, so a soft, pure or breathy moment stays as dark as it is
+    (ADR 0002). `ref` is the voice's own training audio's average (its checkpoint's ``tone_ref``), else
+    REF_TONE. The average is a plain mean of the first frames (a dark mic is corrected within half a second)
+    that becomes a ~2.5 s moving average; quiet frames count and are corrected less. CUDA-graph safe."""
+    r = _ref_tone(tn.device, tn.dtype) if ref is None else ref.to(tn.dtype)
+    st = torch.cat([r, r.new_zeros(1)]) if state is None else state.to(tn.dtype).clone()
+    avg, n = st[:2], st[2:]
     out = []
     for i in range(tn.shape[0]):
         ti = tn[i]
-        voiced_act = ((raw_f0[i] > 0) & (loud[i] > -55.0)).float()
-        avg = avg + (0.04 * voiced_act) * (ti - avg)
-        lift = (ref - avg).clamp(-2.0, 8.5)
         conf = ((loud[i] + 58.0) / 14.0).clamp(0.0, 1.0)
-        out.append(ref + conf * ((ti + lift) - ref))
-    return (torch.stack(out) if out else tn), avg
+        w = ((raw_f0[i] > 0) & (loud[i] > -55.0)).to(tn.dtype) * conf
+        rate = (1.0 / (n + 1.0)).clamp(TONE_RATE, 0.1)
+        avg = avg + (rate * w) * (ti - avg)
+        n = (n + w).clamp_max(1.0 / TONE_RATE)  # past this the rate stays at TONE_RATE: a long stream's count stays bounded
+        lift = (r - avg).clamp(*TONE_LIFT)
+        out.append(ti + conf * lift)
+    return (torch.stack(out) if out else tn), torch.cat([avg, n])
+
+
+def tone_reference(audio, device: str = "cuda:0", seconds: float = 1200.0) -> list[float] | None:
+    """A voice's average tone (brightness, openness; dB) over up to `seconds` of its training `audio` (a file or
+    folder), weighted as normalize_tone weighs frames: the ``tone_ref`` its runtime lifts a microphone toward.
+    None when the audio holds no voiced speech."""
+    import random
+
+    import soundfile as sf
+
+    from causalvc.index import audio_files
+    from causalvc.pitch import Rmvpe
+
+    files = audio_files(audio)
+    random.Random(0).shuffle(files)  # a capped measure then spans the whole set
+    rmvpe, total, weight, left = Rmvpe(device), torch.zeros(2, dtype=torch.float64), 0.0, int(seconds * SR)
+    chunk = 30 * SR
+    with torch.no_grad():
+        for path in files:
+            info = sf.info(str(path))
+            step = int(30 * info.samplerate)
+            for start in range(0, info.frames, step):
+                if left <= 0:
+                    break
+                wav, sr = sf.read(str(path), dtype="float32", start=start, frames=step, always_2d=True)
+                x = torch.from_numpy(wav.mean(1)).to(device)
+                if sr != SR:
+                    x = torchaudio.functional.resample(x, sr, SR)
+                x = x[: min(chunk, left)]
+                left -= len(x)
+                n = len(x) // FRAME
+                if n < 10:
+                    continue
+                f0 = rmvpe(torchaudio.functional.resample(x, SR, 16000)[None])[0]
+                n = min(n, f0.shape[0])
+                f0, tn = f0[:n], tone(x[None, : n * FRAME])[0, :n]
+                loud = pitch_sync_loudness(x[None, : n * FRAME], f0[None])[0]
+                w = ((f0 > 0) & (loud > -55.0)).float() * ((loud + 58.0) / 14.0).clamp(0.0, 1.0)
+                total += (tn * w[:, None]).sum(0).double().cpu()
+                weight += float(w.sum())
+    if weight < 100.0:  # about a second of speech
+        return None
+    return [round(float(v), 2) for v in total / weight]
 
 
 def map_f0(
@@ -319,6 +375,7 @@ class StreamingVC:
         self.dec = Decoder(len(self.speakers), **ckpt["cfg"])
         self.dec.load_state_dict(ckpt["generator"])
         self.dec.to(device).eval()
+        self.tone_ref = torch.tensor(ckpt.get("tone_ref") or REF_TONE, dtype=torch.float32, device=device)  # what the tone lift aims for
         # glide="next" slides the excitation pitch to the following frame's value, so it runs one frame behind
         self.hop100 = getattr(self.enc, "hop", 320) == 160
         self.base_delay = (self.pitch.lookahead + 3) if self.hop100 else DELAY
@@ -400,7 +457,7 @@ class StreamingVC:
         self.prev_f0 = torch.zeros(1, device=d)
         self.smooth_state = torch.zeros(1, device=d)
         self.curve_state = torch.full((1,), PITCH_CURVE_UNVOICED, device=d)
-        self.tone_state = torch.tensor(REF_TONE, device=d)
+        self.tone_state = torch.cat([self.tone_ref, self.tone_ref.new_zeros(1)])
         self.meter_f0.zero_()
         self.pending_f0 = torch.zeros(1, device=d)  # newest pitch frame, whose excitation waits for the next one
         self.pending_v = torch.zeros(1, device=d)
@@ -544,7 +601,7 @@ class StreamingVC:
         self.voicing = torch.cat([self.voicing[m:], v])
         self.loud = torch.cat([self.loud[m:], loud])
         if self.dec.tone is not None:
-            tn_new, self.tone_state = normalize_tone(tone(self.buf[None])[0, frames], loud, raw_f0, self.tone_state)
+            tn_new, self.tone_state = normalize_tone(tone(self.buf[None])[0, frames], loud, raw_f0, self.tone_state, self.tone_ref)
             self.tone = torch.cat([self.tone[m:], tn_new])
         self.exc = torch.cat([self.exc[:, m * FRAME :], exc], dim=1)
 

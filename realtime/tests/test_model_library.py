@@ -200,7 +200,7 @@ class RenameModelTest(ModelFolders):
         engine.rename_model("Tenor", "Countertenor")  # other models are fine
 
     def test_name_rules(self):
-        self.assertIsNone(model_name_problem("Sakura-shortstream-50m-1.6_200e_14200s"))
+        self.assertIsNone(model_name_problem("Willow-shortstream-50m-1.6_200e_14200s"))
         self.assertIsNone(model_name_problem("さくら 声"))
         self.assertEqual(model_name_problem("trailing."), "edges")
         self.assertEqual(model_name_problem("x" * 201), "too_long")

@@ -111,6 +111,27 @@ def make_index(run_dir: Path, encoder: str, audio: str, device: str) -> None:
         print(f"no index for this voice ({error})", flush=True)
 
 
+def make_tone_ref(run_dir: Path, audio: str, device: str) -> None:
+    """The voice's average tone (causalvc.stream.tone_reference) in run_dir/tone_ref.json, measured once; every
+    checkpoint's decoder carries it, and the runtime's tone lift aims at it."""
+    target = run_dir / "tone_ref.json"
+    if target.is_file():
+        return
+    try:
+        import torch
+
+        from causalvc.stream import tone_reference
+
+        print("measuring the voice's tone", flush=True)
+        ref = tone_reference(audio, device)
+        torch.cuda.empty_cache()
+        if ref is not None:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            target.write_text(json.dumps(ref), encoding="utf-8")
+    except Exception as error:  # noqa: BLE001 - without it the runtime falls back to its studio tone
+        print(f"no tone reference for this voice ({error})", flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--name", required=True)
@@ -159,13 +180,21 @@ def main() -> None:
 
     def register(step: int, decoder: Path) -> None:
         """Turn one checkpoint into a voice of its own, NAME-STEPs.cvc: one file that needs nothing else from this machine."""
+        from causalvc.upgrades import build_record
         from causalvc.voice import export_cvc, install, own_parts, voice_folder
 
         label = f"{a.name}-{step}s"
+        tone_ref = run_dir / "tone_ref.json"
+        if tone_ref.is_file():  # the voice's own tone, for the runtime's tone lift
+            import torch
+
+            ck = torch.load(decoder, map_location="cpu")
+            ck["tone_ref"] = json.loads(tone_ref.read_text(encoding="utf-8"))
+            torch.save(ck, decoder)
         index = run_dir / "index.pt"
         parts = own_parts({"encoder": encoder, **({"pitch": pitch_own} if pitch_own else {})}, [base_dir, ROOT], decoder)
         made = export_cvc(decoder, a.name, run_dir / "voices" / f"{label}.cvc", label,
-                          index.read_bytes() if index.is_file() else None, parts=parts)
+                          index.read_bytes() if index.is_file() else None, parts=parts, build=build_record())
         decoder.unlink(missing_ok=True)  # the voice's own copy (this voice only) replaces the checkpoint's
         if a.app_models:
             install(made, voice_folder(Path(a.app_models), a.name) / made.name)  # the same file, in the voice changer's folder for this voice
@@ -197,7 +226,9 @@ def main() -> None:
     argv += ["--aa-res-min-hz", str(base["aa_res_min_hz"])] if base.get("aa_res_min_hz") else []
     argv += ["--aa-ups-min-hz", str(base["aa_ups_min_hz"])] if base.get("aa_ups_min_hz") else []
     argv += ["--vocoder", "spec", "--spec-ch", str(base["spec_ch"]), "--spec-blocks", str(base["spec_blocks"]), "--spec-sr", str(base.get("spec_sr", 48000)),
-                                      "--spec-lifter-ms", str(base.get("spec_lifter_ms", 0.0))] if base.get("vocoder") == "spec" else []
+                                      "--spec-lifter-ms", str(base.get("spec_lifter_ms", 0.0)),
+                                      "--spec-minphase-ms", str(base.get("spec_minphase_ms", 0.0)),
+                                      "--spec-causal-ms", str(base.get("spec_causal_ms", 0.0))] if base.get("vocoder") == "spec" else []
     argv += ["--soft-act", str(base["soft_act"])] if base.get("soft_act") else []
     argv += ["--glide-next"] if base.get("glide_next") else ["--glide"] if base.get("glide") else []
     argv += ["--smooth-in", smooth_in] if smooth_in else []
@@ -221,6 +252,7 @@ def main() -> None:
     argv += ["--colour-aug", str(a.colour_aug)] if a.colour_aug else []
     argv += ["--ema", str(a.ema)] if a.ema else []
     make_index(run_dir, encoder, a.audio, a.device)
+    make_tone_ref(run_dir, a.audio, a.device)
     from causalvc.decoder import train
 
     sys.argv = [sys.argv[0], *argv]

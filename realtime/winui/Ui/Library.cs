@@ -1,5 +1,5 @@
 // Model library logic, as in ../ui/src/library.rs: model folder names such as
-// "Sakura-shortstream-50m-1.6_200e_14200s" are split into the voice, a description of the
+// "Willow-shortstream-50m-1.6_200e_14200s" are split into the voice, a description of the
 // run, and the checkpoint's epochs, so checkpoints of one voice are grouped together.
 
 using CausalVC.Realtime.Engine;
@@ -117,4 +117,39 @@ public static class Library
         var lower = path.ToLowerInvariant();
         return lower.EndsWith(".cvc") || lower.EndsWith(".causalvc.json") || lower.EndsWith(".nextvc.json");
     }
+
+    /// The checkpoint whose upgrade a voice's header shows: the selected one when it is this voice's,
+    /// else the one picking the voice loads, else its newest.
+    public static Model? UpgradeModel(string voice, IReadOnlyList<Model> checkpoints, string selected, IEnumerable<Voice> voices)
+    {
+        Model? ByName(string name) => checkpoints.FirstOrDefault(model => model.Name == name);
+        return ByName(selected)
+            ?? voices.Where(v => string.Equals(v.Name, voice, StringComparison.OrdinalIgnoreCase))
+                .Select(v => ByName(v.Checkpoint)).FirstOrDefault(model => model is not null)
+            ?? checkpoints.OrderByDescending(model => model.Step ?? 0).ThenByDescending(model => model.Modified).FirstOrDefault();
+    }
+
+    /// How many voices would gain from an update or a rebuild the user hasn't dismissed (for the Library's
+    /// entry in the navigation).
+    public static int AttentionCount(EngineState state) => AttentionVoices(state).Count;
+
+    /// How many of the voices calling for attention can take a quick update, and how many would gain from a
+    /// rebuild (a voice can count in both).
+    public static (int Updates, int Rebuilds) AttentionKinds(EngineState state)
+    {
+        var upgrades = state.Models
+            .GroupBy(model => VoiceOf(model), StringComparer.OrdinalIgnoreCase)
+            .Select(group => UpgradeModel(group.Key, group.ToList(), state.Settings.ModelName, state.Voices)?.Upgrade)
+            .Where(upgrade => upgrade?.Calls == true)
+            .ToList();
+        return (upgrades.Count(u => u!.Has("update")), upgrades.Count(u => u!.Has("rebuild")));
+    }
+
+    /// The voices calling for attention (an update or rebuild not yet acknowledged or dismissed), by name.
+    public static List<string> AttentionVoices(EngineState state) => state.Models
+        .GroupBy(model => VoiceOf(model), StringComparer.OrdinalIgnoreCase)
+        .Where(group => UpgradeModel(group.Key, group.ToList(), state.Settings.ModelName, state.Voices)?.Upgrade?.Calls == true)
+        .Select(group => group.Key)
+        .OrderBy(voice => voice, StringComparer.OrdinalIgnoreCase)
+        .ToList();
 }

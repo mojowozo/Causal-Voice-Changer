@@ -438,7 +438,13 @@ class SpecVocoder(nn.Module):
     (phase-free, non-negative) gain, so breathiness can rise without raising the harmonics (the Source's noise sits
     30 dB under them in vowels, in the same channels). With `lifter_ms`, every gain is smoothed across
     frequency (its impulse response limited to +-lifter_ms, tapered), so no frame's filter rings past its
-    window and wraps around: that wrap, and frames that disagree, flutter at the 100 Hz frame rate. The
+    window and wraps around: that wrap, and frames that disagree, flutter at the 100 Hz frame rate. That
+    lifter is symmetric, so a trained filter rings about as much before each pulse as after it (zero
+    phase, which no vocal tract does). With `minphase_ms`, each excitation channel's gain keeps its
+    magnitude but takes minimum phase (real cepstrum, folded), tapered to one side over that many ms:
+    the filter rings only after the pulse. With `causal_ms` instead, each excitation channel's impulse
+    response keeps its own sign and phase but only its lags 0..causal_ms (tapered): nothing before the
+    pulse, without forcing minimum phase. The noise channel's gain stays real. The
     result is turned into audio by overlap-add. No upsampling stack and no time-domain nonlinearity, so
     nothing can alias.
 
@@ -455,7 +461,8 @@ class SpecVocoder(nn.Module):
     NOISE = 0.1 / 3  # the Source's unvoiced noise level
 
     def __init__(self, n_exc: int, dim: int, spk_dim: int, ch: int = 64, blocks: int = 8, kt: int = 7, kf: int = 7,
-                 sr: int = SR, lifter_ms: float = 0.0):
+                 sr: int = SR, lifter_ms: float = 0.0, minphase_ms: float = 0.0,
+                 causal_ms: float = 0.0):
         super().__init__()
         assert sr in (24000, 32000, 48000)
         self.sr, self.hop = sr, sr // 100
@@ -471,6 +478,28 @@ class SpecVocoder(nn.Module):
             self.register_buffer("lifter", lw, persistent=False)
         else:
             self.lifter = None
+        self.minphase_ms = float(minphase_ms)
+        if self.minphase_ms > 0:
+            taps = self.minphase_ms * sr / 1000.0
+            k = torch.arange(self.win, dtype=torch.float32)
+            one = torch.where(k < taps, torch.cos(0.5 * math.pi * k / taps) ** 2, torch.zeros_like(k))
+            one[self.win // 2 :] = 0.0  # causal: nothing at negative lags
+            fold = torch.zeros(self.win)
+            fold[0], fold[1 : self.win // 2], fold[self.win // 2] = 1.0, 2.0, 1.0
+            self.register_buffer("mp_taper", one, persistent=False)
+            self.register_buffer("mp_fold", fold, persistent=False)
+        else:
+            self.mp_taper = self.mp_fold = None
+        self.causal_ms = float(causal_ms)
+        assert not (self.minphase_ms > 0 and self.causal_ms > 0), "minphase_ms and causal_ms are alternatives"
+        if self.causal_ms > 0:
+            taps = self.causal_ms * sr / 1000.0
+            k = torch.arange(self.win, dtype=torch.float32)
+            one = torch.where(k < taps, torch.cos(0.5 * math.pi * k / taps) ** 2, torch.zeros_like(k))
+            one[self.win // 2 :] = 0.0
+            self.register_buffer("causal_taper", one, persistent=False)
+        else:
+            self.causal_taper = None
         n_exc = n_exc + 1  # plus the noise channel (last)
         self.cond_map = nn.Conv1d(dim, self.bins, 1)  # the hidden features as one more input channel per bin
         self.inp = nn.Conv2d(2 * n_exc + 1, ch, 1)
@@ -523,7 +552,23 @@ class SpecVocoder(nn.Module):
             if self.lifter is not None:
                 ir = torch.fft.irfft(gain, n=self.win, dim=2) * self.lifter[:, None]
                 gain = torch.fft.rfft(ir, dim=2)
+            if self.mp_taper is not None:
+                gain = torch.cat([self.min_phase(gain[..., : n - 1]), gain[..., n - 1 :]], dim=-1)
+            elif self.causal_taper is not None:
+                gain = torch.cat([self.causal(gain[..., : n - 1]), gain[..., n - 1 :]], dim=-1)
             return (gain * E).sum(-1)
+
+    def causal(self, gain: torch.Tensor) -> torch.Tensor:
+        """Complex gains [..., F (dim 2), C] -> their impulse responses' lags 0..`causal_ms`, tapered."""
+        return torch.fft.rfft(torch.fft.irfft(gain, n=self.win, dim=2) * self.causal_taper[:, None], dim=2)
+
+    def min_phase(self, gain: torch.Tensor) -> torch.Tensor:
+        """Complex gains [..., F (dim 2), C] -> the same magnitudes with minimum phase, their impulse
+        responses tapered over `minphase_ms` after lag 0 and empty before it."""
+        logm = torch.log(gain.abs() + 1e-5).clamp(-12.0, 6.0)
+        c = torch.fft.irfft(logm, n=self.win, dim=2) * self.mp_fold[:, None]
+        mp = torch.exp(torch.fft.rfft(c, dim=2))
+        return torch.fft.rfft(torch.fft.irfft(mp, n=self.win, dim=2) * self.mp_taper[:, None], dim=2)
 
     def synthesise(self, Y: torch.Tensor) -> torch.Tensor:
         """Complex frames [B, T, F] -> overlap-added audio at this vocoder's rate [B, (T + 1) * hop], starting
@@ -818,6 +863,9 @@ class Decoder(nn.Module):
         spec_blocks: int = 8,
         spec_sr: int = SR,
         spec_lifter_ms: float = 0.0,
+        spec_minphase_ms: float = 0.0,
+        spec_causal_ms: float = 0.0,
+        rel_env: int = 0,
     ):
         super().__init__()
         assert not aper or (bands == 4 and exc == "bandlimit"), "breath channels need --bands 4 --exc bandlimit"
@@ -855,6 +903,12 @@ class Decoder(nn.Module):
         self.tone = nn.Linear(tone, dim) if tone else None
         if tone:
             nn.init.zeros_(self.tone.weight), nn.init.zeros_(self.tone.bias)
+        # The input's spectral envelope relative to its own running mean (`envelope`, `relative_env`): how the
+        # vocal tract moves away from its usual shape (a throat tightening in creak, a larynx rising), without the
+        # static tract size that says who is speaking. Starts as a no-op.
+        self.rel_env = nn.Linear(rel_env, dim) if rel_env else None
+        if rel_env:
+            nn.init.zeros_(self.rel_env.weight), nn.init.zeros_(self.rel_env.bias)
         # Continuous log-pitch (32-1400 Hz) + periodicity confidence (0..1) for smooth fry/soprano and register shift.
         self.f0_proj = nn.Linear(2, dim) if self.expressive else None
         self.reg_cond = nn.Linear(2, channels) if self.expressive else None
@@ -893,7 +947,8 @@ class Decoder(nn.Module):
         if vocoder == "spec":
             assert exc != "multirate", "the spectrogram vocoder takes the full-rate excitation"
             self.spec = SpecVocoder(self.source.n_in, dim, spk_dim, spec_ch, spec_blocks, sr=spec_sr,
-                                    lifter_ms=spec_lifter_ms)
+                                    lifter_ms=spec_lifter_ms, minphase_ms=spec_minphase_ms,
+                                    causal_ms=spec_causal_ms)
             self.pre = self.pre_cond = self.pre_acts = self.post_act = self.post = None
             self.ups, self.src, self.res = nn.ModuleList(), nn.ModuleList(), nn.ModuleList()
         else:
@@ -998,6 +1053,7 @@ class Decoder(nn.Module):
         tone: torch.Tensor | None = None,
         content_hz: int | None = None,
         voicing: torch.Tensor | None = None,
+        env: torch.Tensor | None = None,
     ):
         """content [B, T/2, C] at 50 Hz (or [B, T, C] at 100 Hz); f0 (Hz, 0 unvoiced) and loud (dB) [B, T]
         at 100 Hz; spk [B]. Returns hidden [B, D, T] and speaker vector."""
@@ -1024,6 +1080,9 @@ class Decoder(nn.Module):
             if self.expressive:
                 tn = tn * self.tone_gate(loud[:, :t])[..., None].to(tn.dtype)
             x = x + tn
+        if self.rel_env is not None and env is not None:  # env: relative envelope [B, T, ENV_DIMS] in dB
+            e = self.rel_env((env[:, :t] / 10.0).to(self.rel_env.weight.dtype))
+            x = x + e * self.tone_gate(loud[:, :t])[..., None].to(e.dtype)
         x = x.transpose(1, 2)
         for block in self.blocks:
             x = block(x, g)
@@ -1183,6 +1242,77 @@ def tone(wav: torch.Tensor) -> torch.Tensor:
     S = torch.fft.rfft(x * win).abs().pow(2)
     e = S @ bank + 1e-4  # fixed matmul (no boolean indexing), so CUDA graphs can record it
     return 10.0 * torch.log10(e[..., 0::2] / e[..., 1::2])
+
+
+ENV_BANDS = 16  # triangular bands, evenly spaced in mel over ENV_RANGE
+ENV_RANGE = (150.0, 4500.0)  # Hz: the first three formants
+ENV_DIMS = 6  # cepstral coefficients 1-6 of the band levels (0, the level, is left out)
+ENV_FRAMES = 300  # relative envelope: the running mean settles into a 3 s average of voiced frames
+_ENV_BANKS: dict[str, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _env_buffers(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    key = str(device)
+    bufs = _ENV_BANKS.get(key)
+    if bufs is None:
+        import math
+
+        mel = lambda f: 2595.0 * math.log10(1.0 + f / 700.0)
+        imel = lambda m: 700.0 * (10.0 ** (m / 2595.0) - 1.0)
+        lo, hi = mel(ENV_RANGE[0]), mel(ENV_RANGE[1])
+        edges = torch.tensor([imel(lo + (hi - lo) * i / (ENV_BANDS + 1)) for i in range(ENV_BANDS + 2)])
+        f = torch.arange(FRAME + 1, dtype=torch.float32) * (SR / (2 * FRAME))
+        cols = []
+        for i in range(ENV_BANDS):
+            a, b, c = edges[i], edges[i + 1], edges[i + 2]
+            cols.append(torch.clamp(torch.minimum((f - a) / (b - a), (c - f) / (c - b)), min=0.0))
+        bank = torch.stack(cols, dim=-1)
+        k = torch.arange(1, ENV_DIMS + 1, dtype=torch.float32)[None]
+        n = torch.arange(ENV_BANDS, dtype=torch.float32)[:, None]
+        dct = torch.cos(math.pi * k * (n + 0.5) / ENV_BANDS) * math.sqrt(2.0 / ENV_BANDS)  # orthonormal DCT-II
+        bufs = (torch.hann_window(2 * FRAME, device=device), bank.to(device), dct.to(device))
+        _ENV_BANKS[key] = bufs
+    return bufs
+
+
+def envelope(wav: torch.Tensor) -> torch.Tensor:
+    """[B, N] at 48 kHz -> [B, N // FRAME, ENV_DIMS]: the cepstrum (dB) of each 10 ms frame's levels in ENV_BANDS
+    mel bands over ENV_RANGE, coefficients 1..ENV_DIMS: the shape of the formant envelope, not its level. From
+    that frame and the one before, like `tone`; CUDA-graph safe."""
+    n = wav.shape[1] // FRAME
+    win, bank, dct = _env_buffers(wav.device)
+    x = F.pad(wav[:, : n * FRAME].float(), (FRAME, 0)).unfold(1, 2 * FRAME, FRAME)
+    S = torch.fft.rfft(x * win).abs().pow(2)
+    return (10.0 * torch.log10(S @ bank + 1e-6)) @ dct
+
+
+def relative_env(env: torch.Tensor, f0: torch.Tensor, loud: torch.Tensor,
+                 state: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    """`envelope` [..., T, D] minus the voice's own running mean over the voiced, active frames before each frame
+    -> (relative envelope [..., T, D], state [..., D + 1]: that mean and how many frames it holds).
+
+    A plain average of the first frames that becomes an ENV_FRAMES-frame moving average, so a stream needs no
+    warm-up; frames before any voiced frame read 0. What is left is the tract moving away from its usual shape,
+    without the speaker's (or microphone's) static colour. No branch on the host: CUDA graphs can record it."""
+    d = env.shape[-1]
+    st = env.new_zeros(*env.shape[:-2], d + 1) if state is None else state.to(env.dtype).clone()
+    out = []
+    for i in range(env.shape[-2]):
+        ei, mean, cnt = env[..., i, :], st[..., :d], st[..., d:]
+        out.append(torch.where(cnt > 0, ei - mean, torch.zeros_like(ei)))
+        act = ((f0[..., i] > 0) & (loud[..., i] > -55.0)).to(env.dtype)[..., None]
+        rate = act / (cnt + 1.0).clamp_max(float(ENV_FRAMES))
+        st = torch.cat([mean + rate * (ei - mean), (cnt + act).clamp_max(float(ENV_FRAMES))], dim=-1)
+    return (torch.stack(out, dim=-2) if out else env), st
+
+
+def settled_env_state(env: torch.Tensor, f0: torch.Tensor, loud: torch.Tensor) -> torch.Tensor:
+    """A `relative_env` state as a stream holds it a few seconds into this voice: the mean envelope of the
+    voiced, active frames of `env` [B, T, D] (training crops start with it, so they match a running stream)."""
+    act = ((f0 > 0) & (loud > -55.0)).to(env.dtype)[..., None]
+    n = act.sum(-2)
+    mean = (env * act).sum(-2) / n.clamp_min(1.0)
+    return torch.cat([mean, torch.where(n > 0, torch.full_like(n, float(ENV_FRAMES)), n)], dim=-1)
 
 
 class CausalMel(nn.Module):

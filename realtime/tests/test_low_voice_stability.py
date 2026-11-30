@@ -116,6 +116,43 @@ class SmoothF0AndToneTest(unittest.TestCase):
         self.assertGreater(normed[79, 1].item(), -8.5)
         self.assertGreater(normed[80, 0].item() - normed[79, 0].item(), 25.0)
 
+    def test_normalize_tone_keeps_soft_moments_dark_and_aims_at_the_voices_own_tone(self):
+        # A voice that settles at -20 dB brightness, then turns soft and pure (-30 dB) for 200 ms: the lift
+        # corrects the microphone's average, so the dip still reads about 10 dB darker (ADR 0002).
+        tn = torch.tensor([[-20.0, -9.0]] * 400 + [[-30.0, -15.0]] * 20 + [[-20.0, -9.0]] * 20)
+        loud = torch.full((440,), -30.0)
+        f0 = torch.full((440,), 300.0)
+        normed, _ = stream.normalize_tone(tn, loud, f0)
+        self.assertLess(normed[415, 0].item() - normed[399, 0].item(), -8.5)
+        # aiming at the voice's own tone: audio as bright as it was trained on is left as it is
+        own, _ = stream.normalize_tone(tn, loud, f0, ref=torch.tensor([-20.0, -9.0]))
+        self.assertLess((own[:400] - tn[:400]).abs().max().item(), 1e-4)
+        # a quiet frame keeps its own tone (less of the lift), rather than taking the reference's
+        quiet = torch.cat([loud[:399], torch.tensor([-50.0])])
+        q, _ = stream.normalize_tone(tn[:400] - 6.0, quiet, f0[:400])
+        self.assertLess(q[399, 0].item(), q[398, 0].item() - 2.0)
+
+    def test_normalize_tone_darkens_a_bright_mic_as_far_as_it_lifts_a_dark_one(self):
+        # A microphone 6 dB brighter than the voice: the lift takes it back down (it used to stop at 2 dB, and
+        # a voice that follows its tone input then let the microphone's colour through; ADR 0002).
+        ref = torch.tensor([-21.0, -10.8])
+        tn = ref + torch.tensor([6.0, 6.0])
+        normed, _ = stream.normalize_tone(tn.repeat(400, 1), torch.full((400,), -30.0), torch.full((400,), 200.0), ref=ref)
+        self.assertLess((normed[399] - ref).abs().max().item(), 0.5)
+
+    def test_normalize_tone_in_blocks_gives_the_whole_sequence(self):
+        torch.manual_seed(0)
+        tn = torch.randn(60, 2) * 4 - torch.tensor([20.0, 9.0])
+        loud = -30.0 + 10.0 * torch.randn(60)
+        f0 = (torch.rand(60) > 0.3).float() * 200.0
+        whole, st_whole = stream.normalize_tone(tn, loud, f0)
+        parts, st = [], None
+        for t in range(0, 60, 2):
+            part, st = stream.normalize_tone(tn[t : t + 2], loud[t : t + 2], f0[t : t + 2], st)
+            parts.append(part)
+        self.assertTrue(torch.allclose(torch.cat(parts), whole, atol=1e-4))
+        self.assertTrue(torch.allclose(st, st_whole, atol=1e-4))
+
     def test_sibilant_devoicing_is_absent_and_tail_bounds_are_asserted(self):
         # Voiced fricatives (/z/, /v/) carry their fundamental below 250 Hz while 2-8 kHz exceeds +6 dB;
         # stream/fast/infer must not strip their voicing based on tone brightness.
