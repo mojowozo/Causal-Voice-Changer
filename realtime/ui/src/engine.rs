@@ -176,6 +176,9 @@ pub struct Model {
     /// The training step in its name (`Kira-1000s`: 1000).
     #[serde(default)]
     pub step: Option<u64>,
+    /// The folder its file is in; empty from an older engine.
+    #[serde(default)]
+    pub folder: String,
 }
 
 /// A voice and its checkpoints, which share its settings.

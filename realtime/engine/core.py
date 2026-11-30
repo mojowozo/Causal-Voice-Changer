@@ -310,6 +310,8 @@ class RealtimeEngine:
                 {
                     "name": model.name,
                     "model_file": model.model_path.name,
+                    # The folder the voice's file is in (a checkpoint shares its voice's folder).
+                    "folder": str(model.model_path.parent.resolve()),
                     "size_bytes": model.size_bytes,
                     "modified": int(model.modified),
                     # Voices with the same value can be merged together (null: cannot be merged).

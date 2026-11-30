@@ -345,6 +345,7 @@ mod tests {
             has_index: false,
             voice: String::new(),
             step: None,
+            folder: String::new(),
         }
     }
 

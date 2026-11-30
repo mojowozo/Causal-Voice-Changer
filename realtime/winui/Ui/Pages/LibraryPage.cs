@@ -89,7 +89,7 @@ public sealed class LibraryPage : PageBase
         var rename = Build.IconButton("\uE8AC", inUse ? S.LibraryRenameInUse : S.LibraryRename, async (_, _) => await Rename(model.Name));
         rename.IsEnabled = !inUse;
         var export = Build.IconButton("\uE72D", S.LibraryExport, async (_, _) => await Export(model.Name));
-        var folder = Build.IconButton("\uE838", S.LibraryOpenFolder, (_, _) => OpenFolder(model.Name));
+        var folder = Build.IconButton("\uE838", S.LibraryOpenFolder, (_, _) => OpenFolder(model));
         var delete = Build.IconButton("\uE74D", inUse ? S.LibraryDeleteInUse : S.LibraryDelete, async (_, _) => await Delete(model.Name));
         ((FontIcon)delete.Content).Foreground = Build.CriticalBrush;
         delete.IsEnabled = !inUse;
@@ -141,13 +141,26 @@ public sealed class LibraryPage : PageBase
         return wrapper;
     }
 
-    void OpenFolder(string name)
+    /// The folder the engine reports for the model (a checkpoint lives in its voice's folder, not
+    /// one named after it); models\<name> from an older engine. Explorer opens the home folder
+    /// for a path that doesn't exist, so that is checked first.
+    void OpenFolder(Model model)
     {
-        var root = EngineConnection.ProjectDir();
-        if (root is null) return;
+        var folder = model.Folder;
+        if (string.IsNullOrEmpty(folder))
+        {
+            var root = EngineConnection.ProjectDir();
+            if (root is null) return;
+            folder = Path.Combine(root, "models", model.Name);
+        }
+        if (!Directory.Exists(folder))
+        {
+            Host.Toast($"{folder} not found");
+            return;
+        }
         try
         {
-            Process.Start(new ProcessStartInfo("explorer.exe") { ArgumentList = { Path.Combine(root, "models", name) } });
+            Process.Start(new ProcessStartInfo("explorer.exe") { ArgumentList = { folder } });
         }
         catch (Exception error)
         {

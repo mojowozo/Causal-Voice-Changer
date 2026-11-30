@@ -261,11 +261,12 @@ public sealed class Settings
 /// training step in its name (Kira-1000s: 1000), or null. HasIndex: the voice's file carries an
 /// index, for the Index slider.
 public sealed record Model(string Name, string ModelFile, long SizeBytes, long Modified, string? MergeFamily = null,
-    string Voice = "", long? Step = null, bool HasIndex = false)
+    string Voice = "", long? Step = null, bool HasIndex = false, string Folder = "")
 {
     public static Model From(JsonObject json) => new(
         json.Str("name"), json.Str("model_file"), json.LongOrNull("size_bytes") ?? 0, json.LongOrNull("modified") ?? 0,
-        json.StrOrNull("merge_family"), json.Str("voice"), json.LongOrNull("step"), json.Bool("has_index"));
+        json.StrOrNull("merge_family"), json.Str("voice"), json.LongOrNull("step"), json.Bool("has_index"),
+        json.Str("folder"));
 }
 
 /// A voice and its checkpoints (model names, oldest step first), which share its settings;

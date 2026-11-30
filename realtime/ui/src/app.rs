@@ -892,10 +892,24 @@ impl cosmic::Application for App {
             Message::LibrarySort(index) => self.library_sort = index.min(LIBRARY_SORTS.len() - 1),
             Message::SelectModelByName(name) => self.send_setting("model_name", json!(name)),
             Message::OpenModelFolder(name) => {
-                let Some(root) = engine::project_dir() else {
-                    return Task::none();
+                // The folder the engine reports (a checkpoint lives in its voice's folder, not one
+                // named after it); models/<name> from an older engine.
+                let reported = self
+                    .state
+                    .as_ref()
+                    .and_then(|state| state.models.iter().find(|model| model.name == name))
+                    .map(|model| model.folder.clone())
+                    .filter(|folder| !folder.is_empty());
+                let folder = match reported {
+                    Some(folder) => std::path::PathBuf::from(folder),
+                    None => match engine::project_dir() {
+                        Some(root) => root.join("models").join(&name),
+                        None => return Task::none(),
+                    },
                 };
-                let folder = root.join("models").join(&name);
+                if !folder.is_dir() {
+                    return self.toast(format!("{} not found", folder.display()));
+                }
                 if let Err(error) = std::process::Command::new("xdg-open").arg(&folder).spawn() {
                     return self.toast(error.to_string());
                 }
