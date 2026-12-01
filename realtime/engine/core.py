@@ -72,6 +72,7 @@ from tools.audio_routing import (
 from tools.file_audio_source import FileAudioSource
 from tools.model_import import ModelImportError, import_models, voice_files
 from causalvc import merge as voice_merge
+from causalvc import upgrades as voice_upgrades
 from tools import asio as asio_driver
 from tools import hushwire, rnnoise
 from tools.limiter import SAFETY_KNEE, PeakLimiter, soft_clip
@@ -321,6 +322,8 @@ class RealtimeEngine:
                     # The voice this checkpoint belongs to, and the training step in its name (or null).
                     "voice": model.voice,
                     "step": model.step,
+                    # What an update or a rebuild would bring this checkpoint (causalvc.upgrades).
+                    "upgrade": self.upgrade_status(model),
                 }
                 for model in self.models
             ],
@@ -337,6 +340,8 @@ class RealtimeEngine:
                 "playing": bool(source and source.playing),
             },
             "ffmpeg": os.path.isfile(self.ffmpeg_path),
+            # The voice being updated in the background (update_voice), or null.
+            "voice_update": getattr(self, "voice_update", None),
             "rnnoise": rnnoise.available(),
             "hushwire": self.hushwire_status(),
             "asio": self.asio_state(),
@@ -371,6 +376,113 @@ class RealtimeEngine:
         if key not in cache:
             cache[key] = voice_merge.family(model.path)
         return cache[key]
+
+    def upgrade_status(self, model):
+        """causalvc.upgrades.status for the UI, remembered per version of the file, with whether its update can run,
+        whether the voice's training audio is on this machine (`recordings`: else the update estimates from the
+        voice itself), and whether the user dismissed or acknowledged what it lists."""
+        if not model.is_file:
+            return {"level": "none", "tracked": False, "items": [], "can_update": False, "recordings": False,
+                    "dismissed": False, "seen": False}
+        cache = self.__dict__.setdefault("upgrade_flags", {})
+        key = (str(model.path), model.size_bytes, model.modified)
+        if key not in cache:
+            found = voice_upgrades.status(model.path)
+            speaker = None
+            if any(item["kind"] == "update" for item in found["items"]):
+                try:
+                    speaker = voice_files.read_cvc(model.path)["speaker"]
+                except (voice_files.VoiceFileError, KeyError):
+                    speaker = None
+            has_update = any(item["kind"] == "update" for item in found["items"])
+            # the update runs either way: from the voice's recordings when they are here, else estimated from the voice
+            cache[key] = {**found, "can_update": has_update,
+                          "recordings": bool(speaker and voice_upgrades.training_audio(speaker))}
+        found = cache[key]
+        saved = self.voice_settings.get(model.voice) if isinstance(getattr(self, "voice_settings", None), dict) else None
+        saved = saved if isinstance(saved, dict) else {}
+        ids = {item["id"] for item in found["items"]}
+        dismissed = bool(ids) and ids <= set(saved.get("upgrade_dismissed") or [])
+        # seen: the user acknowledged the Library's banner; the voice keeps its badge but no longer calls for attention
+        seen = bool(ids) and ids <= set(saved.get("upgrade_seen") or [])
+        return {**found, "dismissed": dismissed, "seen": seen}
+
+    def voice_upgrade_ids(self, group):
+        return sorted({item["id"] for entry in group.checkpoints for item in self.upgrade_status(entry)["items"]})
+
+    def acknowledge_upgrades(self):
+        """The Library's banner was dismissed: what every voice lists now stops calling for attention (the banner
+        and the navigation count), while each voice keeps its badge. Something new calls again."""
+        for group in self.voice_groups_by_key.values():
+            ids = self.voice_upgrade_ids(group)
+            if ids:
+                self.voice_settings[group.name] = {**self.voice_settings.get(group.name, {}), "upgrade_seen": ids}
+        self.save_voice_settings()
+        self.emit_state()
+
+    def dismiss_upgrade(self, voice):
+        """Stop flagging what a voice's checkpoints list now (something new still shows)."""
+        group = self.voice_groups_by_key.get(str(voice).casefold())
+        if group is None:
+            raise EngineError("no_model", f"Unknown voice: {voice}")
+        ids = self.voice_upgrade_ids(group)
+        self.voice_settings[group.name] = {**self.voice_settings.get(group.name, {}), "upgrade_dismissed": ids}
+        self.save_voice_settings()
+        self.emit_state()
+
+    def update_voice(self, voice, audio=None):
+        """Bring every checkpoint of a voice up to date in place (causalvc.upgrades.update_voice), in the
+        background: measured from `audio` (a folder or file of the voice's own recordings), else from the
+        training audio its build record names, else (a voice from someone else) estimated from the voice itself.
+        Each file is backed up first."""
+        group = self.voice_groups_by_key.get(str(voice).casefold())
+        if group is None:
+            raise EngineError("no_model", f"Unknown voice: {voice}")
+        if getattr(self, "voice_update", None):
+            raise EngineError("voice_update_busy", "A voice is being updated already.")
+        names = {entry.name for entry in group.checkpoints}
+        if self.running and self.function == "vc" and self.settings.model_name in names:
+            raise EngineError("voice_update_in_use", "Stop converting before updating this voice.")
+        paths = [entry.path for entry in group.checkpoints if entry.is_file]
+        if not paths:
+            raise EngineError("voice_update_failed", "Only voice files (.cvc) can be updated.")
+        if audio is None:
+            try:
+                speaker = voice_files.read_cvc(paths[0])["speaker"]
+            except (voice_files.VoiceFileError, KeyError) as error:
+                raise EngineError("voice_update_failed", str(error)) from error
+            audio = voice_upgrades.training_audio(speaker)  # None: estimated from the voice
+        elif not os.path.exists(audio):
+            raise EngineError("voice_needs_audio", f"{audio} does not exist.", voice=group.name)
+        backup = voice_files.cache_folder().parent / "voice-backups" / f"{group.name}-{time.strftime('%Y%m%d-%H%M%S')}"
+        self.voice_update = group.name
+        self.status("voice_updating", voice=group.name)
+        self.emit_state()
+        # on the CPU while a stream runs, so the update can't take GPU memory or time from live audio
+        device = str(self.config.device) if str(self.config.device).startswith("cuda") and not self.running else "cpu"
+
+        def run():
+            try:
+                done = voice_upgrades.update_voice(paths, audio, device, backup)
+            except Exception as error:
+                printt("Updating %s failed: %s", group.name, error)
+                result = ("error", {"code": "voice_update_failed", "message": str(error), "voice": group.name})
+            else:
+                printt("Updated %s (%s); the old files are in %s", group.name, ", ".join(done) or "nothing to do", backup)
+                result = ("status", {"code": "voice_updated", "voice": group.name, "backup": str(backup)})
+            self.voice_update_result = result  # tick() reloads the models and reports it, on the command thread
+
+        threading.Thread(target=run, name="voice-update", daemon=True).start()
+
+    def finish_voice_update(self):
+        """On the command thread (tick): once update_voice's background job is done, reload and report it."""
+        result = getattr(self, "voice_update_result", None)
+        if result is None:
+            return
+        self.voice_update_result = None
+        self.voice_update = None
+        self.reload_models()
+        self.emit(*result)
 
     def has_index(self, model):
         cache = self.__dict__.setdefault("index_flags", {})
@@ -941,6 +1053,7 @@ class RealtimeEngine:
     def tick(self):
         """Called about 20 times per second from the command thread."""
         self.flush_model_settings_save()
+        self.finish_voice_update()
         self.log_underruns()
         if self.asio_frames != self.reported_asio_frames:
             self.reported_asio_frames = self.asio_frames
@@ -1161,6 +1274,8 @@ class RealtimeEngine:
         self.start_stream()
 
     def load_model(self, model):
+        if getattr(self, "voice_update", None) and model.voice.casefold() == self.voice_update.casefold():
+            raise EngineError("voice_updating", "This voice is being updated; it can be used in a moment.", model=model.name)
         self.status("loading_model")
         torch.cuda.empty_cache()
         self.voice = self.build_voice(model)

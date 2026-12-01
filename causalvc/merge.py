@@ -150,11 +150,15 @@ def merge(voices: list[tuple[Path, float]], target, name: str, settings: bytes |
     first_meta, first = _decoder(voices[0][0])
     sums = {key: torch.zeros_like(value, dtype=torch.float32) for key, value in first["generator"].items()
             if value.is_floating_point()}
-    sources = []
+    sources, refs, recipes, estimated = [], [], [], False
     for path, strength in voices:
         meta, checkpoint = _decoder(path)
         share = strength / total
         sources.append({"name": meta["name"], "share": round(share, 4)})
+        refs.append((checkpoint.get("tone_ref"), share))
+        estimated = estimated or checkpoint.get("tone_ref_from") == "estimate"
+        build = meta.get("build") if isinstance(meta.get("build"), dict) else {}
+        recipes.append(int(build.get("recipe", 0)) if str(build.get("recipe", 0)).isdigit() else 0)
         for key, accumulated in sums.items():
             value = checkpoint["generator"][key]
             if value.shape != accumulated.shape:
@@ -163,6 +167,11 @@ def merge(voices: list[tuple[Path, float]], target, name: str, settings: bytes |
     generator = {key: sums[key].to(value.dtype) if key in sums else value
                  for key, value in first["generator"].items()}
     merged = {**first, "generator": generator, "speakers": [name], "step": 0, "merged": sources}
+    merged.pop("tone_ref", None)  # the merge's own tone: its voices' tones, weighted as they are (if all have one)
+    merged.pop("tone_ref_from", None)
+    if all(ref for ref, _ in refs):
+        merged["tone_ref"] = [round(sum(ref[i] * share for ref, share in refs), 2) for i in range(len(refs[0][0]))]
+        merged["tone_ref_from"] = "estimate" if estimated else "recordings"
     buffer = io.BytesIO()
     torch.save(merged, buffer)
     parts = {}
@@ -175,7 +184,7 @@ def merge(voices: list[tuple[Path, float]], target, name: str, settings: bytes |
                 parts[key].write_bytes(archive.read(member))
     try:
         return voice_files.write_cvc(target, name, name, buffer.getvalue(), settings, first_meta.get("runtime"), parts,
-                                     merged_index(voices))
+                                     merged_index(voices), build={"recipe": min(recipes)} if min(recipes) > 0 else None)
     finally:
         for path in parts.values():
             path.unlink(missing_ok=True)

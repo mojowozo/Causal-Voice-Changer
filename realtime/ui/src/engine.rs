@@ -48,6 +48,9 @@ pub struct State {
     /// Hushwire's model: "ready", "needs_download", "downloading", "failed" or "unavailable".
     #[serde(default)]
     pub hushwire: String,
+    /// The voice being updated in the background (update_voice), if any.
+    #[serde(default)]
+    pub voice_update: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -182,6 +185,66 @@ pub struct Model {
     /// The folder its file is in; empty from an older engine.
     #[serde(default)]
     pub folder: String,
+    /// What an update or a rebuild would bring it (causalvc.upgrades); none from an older engine.
+    #[serde(default)]
+    pub upgrade: Upgrade,
+}
+
+/// What an update or a rebuild would bring a voice file.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Upgrade {
+    /// "none", "update" (in place, about a minute) or "rebuild" (in the trainer).
+    #[serde(default)]
+    pub level: String,
+    /// The file records how it was built (false: built before version tracking).
+    #[serde(default)]
+    pub tracked: bool,
+    #[serde(default)]
+    pub items: Vec<UpgradeItem>,
+    /// The update can run (it has an update to make).
+    #[serde(default)]
+    pub can_update: bool,
+    /// The voice's training audio is on this machine; else the update estimates from the voice itself.
+    #[serde(default)]
+    pub recordings: bool,
+    /// The user dismissed everything listed now.
+    #[serde(default)]
+    pub dismissed: bool,
+    /// The user acknowledged the Library's banner: the badge stays, but it no longer calls for attention.
+    #[serde(default)]
+    pub seen: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct UpgradeItem {
+    /// "update" or "rebuild".
+    pub kind: String,
+    /// The improvement in plain words, in English and in Japanese (the engine carries the text).
+    pub en: String,
+    #[serde(default)]
+    pub ja: String,
+}
+
+impl UpgradeItem {
+    pub fn text(&self) -> &str {
+        if crate::i18n::is_japanese() && !self.ja.is_empty() { &self.ja } else { &self.en }
+    }
+}
+
+impl Upgrade {
+    /// Worth showing: something is listed and the user hasn't dismissed it.
+    pub fn shows(&self) -> bool {
+        self.level != "none" && !self.level.is_empty() && !self.items.is_empty() && !self.dismissed
+    }
+
+    /// Calls for attention: the Library's banner and its navigation count.
+    pub fn calls(&self) -> bool {
+        self.shows() && !self.seen
+    }
+
+    pub fn has(&self, kind: &str) -> bool {
+        self.items.iter().any(|item| item.kind == kind)
+    }
 }
 
 /// A voice and its checkpoints, which share its settings.

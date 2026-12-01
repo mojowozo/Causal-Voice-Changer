@@ -151,6 +151,26 @@ static class S
     public static string StatusVoiceDeleted(string voice) => $"Moved {voice} to the Recycle Bin";
     public const string ErrorModelInUse = "Stop converting before deleting this model.";
     public static string ErrorDeleteFailed(string detail) => $"Could not move the model to the Recycle Bin: {detail}";
+    public static string LibraryAttentionTitle(int count) => count == 1 ? "A voice could be improved" : $"{count} voices could be improved";
+    public static string LibraryAttentionUpdates(int count) => count == 1 ? "One can take a quick update (about a minute)." : $"{count} can take a quick update (about a minute).";
+    public static string LibraryAttentionRebuilds(int count) => count == 1 ? "One would gain from a rebuild." : $"{count} would gain from a rebuild.";
+    public const string LibraryAttentionBody = "Look for the badge next to each voice below to see what it would bring.";
+    public const string LibraryAttentionDismiss = "Dismiss";
+    public const string LibraryUpdateBadge = "Update available";
+    public const string LibraryRebuildBadge = "Rebuild recommended";
+    public const string LibraryUpgradeTip = "See what an update or a rebuild would bring this voice";
+    public const string LibraryUpdating = "Updating…";
+    public static string UpgradeTitle(string voice) => $"Improvements for {voice}";
+    public const string UpgradeUpdateHeading = "Quick update (about a minute, no training)";
+    public const string UpgradeRebuildHeading = "A rebuild would bring";
+    public const string UpgradeRebuildHow = "Rebuild this voice in the trainer from its recordings. The current voice stays until you replace it.";
+    public const string UpgradeUntracked = "This voice was built before the app kept track of builds.";
+    public const string UpgradeEstimate = "This voice's recordings aren't on this computer, so its brightness will be estimated from the voice itself. That's close, but if you have its recordings, using them is closer still.";
+    public const string UpgradeInUse = "Stop converting with this voice to update it.";
+    public const string UpgradeUpdateNow = "Update now";
+    public const string UpgradeUseRecordings = "Use recordings instead…";
+    public const string UpgradeNotNow = "Not now";
+    public const string UpgradeDismiss = "Don't show again";
     public const string LibraryRename = "Rename";
     public const string LibraryRenameInUse = "Stop converting to rename this model";
     public const string RenameModelTitle = "Rename model";
@@ -174,7 +194,7 @@ static class S
     public const string MergeResult = "New voice";
     public const string MergeName = "Name";
     public const string MergeNameDetail = "The new voice's name in the library.";
-    public const string MergeNamePlaceholder = "e.g. Kira-Mika";
+    public const string MergeNamePlaceholder = "e.g. Kira-Noor";
     public const string MergeButton = "Merge";
     public const string MergeRunning = "Merging…";
     public const string MergeNeedTwo = "Choose at least two voices.";
@@ -349,6 +369,8 @@ static class S
             "model_merged" => "",
             "model_deleted" => StatusModelDeleted(Text("name")),
             "voice_deleted" => StatusVoiceDeleted(Text("voice")),
+            "voice_updating" => $"Updating {Text("voice")}…",
+            "voice_updated" => $"Updated {Text("voice")}. The old files were kept as a backup.",
             "model_renamed" => StatusModelRenamed(Text("name"), Text("new_name")),
             "model_exported" => StatusModelExported(Text("name"), Text("path")),
             "hushwire_downloaded" => "Hushwire's model is downloaded; noise reduction is ready",
@@ -389,6 +411,11 @@ static class S
         "model_name_taken" => ErrorModelNameTaken,
         "bad_model_name" => ErrorBadModelName,
         "rename_failed" => ErrorRenameFailed(error.Message),
+        "voice_update_failed" => $"Could not update the voice: {error.Message}",
+        "voice_needs_audio" => "Choose the folder with this voice's recordings to update it.",
+        "voice_update_busy" => "Another voice is being updated. Try again when it's done.",
+        "voice_update_in_use" => UpgradeInUse,
+        "voice_updating" => "This voice is being updated; it can be used in a moment.",
         _ => error.Message,
     };
 }

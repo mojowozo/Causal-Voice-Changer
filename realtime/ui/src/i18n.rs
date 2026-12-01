@@ -45,3 +45,8 @@ pub fn init() {
         eprintln!("Error while loading languages: {error}");
     }
 }
+
+/// Whether the interface is in Japanese (for text the engine sends in both languages).
+pub fn is_japanese() -> bool {
+    LANGUAGE_LOADER.current_language().language.as_str() == "ja"
+}

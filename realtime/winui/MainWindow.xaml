@@ -35,7 +35,7 @@
                 <NavigationViewItem x:Name="NavModel" Content="Model" Tag="Model">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE77B;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
-                <NavigationViewItem Content="Library" Tag="Library">
+                <NavigationViewItem x:Name="NavLibrary" Content="Library" Tag="Library">
                     <NavigationViewItem.Icon><FontIcon Glyph="&#xE8F1;" /></NavigationViewItem.Icon>
                 </NavigationViewItem>
                 <NavigationViewItem Content="Merge" Tag="Merge">

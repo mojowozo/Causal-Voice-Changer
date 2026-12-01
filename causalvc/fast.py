@@ -140,6 +140,7 @@ class FastStreamingVC:
         _ps_idx(torch.device(device))
         if self.dec.source.aper:
             _ap_buffers(torch.device(device))
+        self.tone_ref = torch.tensor(ckpt.get("tone_ref") or REF_TONE, dtype=torch.float32, device=device)  # what the tone lift aims for
         if self.dec.tone is not None:
             _tone_buffers(torch.device(device))
             _ref_tone(torch.device(device))
@@ -232,7 +233,7 @@ class FastStreamingVC:
         self.prev_f0 = torch.zeros(1, device=d)
         self.smooth_state = torch.zeros(1, device=d)
         self.curve_state = torch.full((1,), PITCH_CURVE_UNVOICED, device=d)
-        self.tone_state = torch.tensor(REF_TONE, device=d)
+        self.tone_state = torch.cat([self.tone_ref, self.tone_ref.new_zeros(1)])
         self.meter_f0.zero_()
         self.pending_f0 = torch.zeros(1, device=d)
         self.pending_v = torch.zeros(1, device=d)
@@ -647,7 +648,7 @@ class FastStreamingVC:
         tn = None
         if self.dec.tone is not None:  # each frame's tone is measured over it and the frame before
             raw_tn = tone(buf[None, buf.shape[0] - (D + m + 1) * FRAME : buf.shape[0] - D * FRAME])[0, 1:]
-            tn, self.tone_state = normalize_tone(raw_tn, loud, raw_f0, self.tone_state)
+            tn, self.tone_state = normalize_tone(raw_tn, loud, raw_f0, self.tone_state, self.tone_ref)
         use_v = self.dec.expressive
         use_ap = bool(self.dec.source.aper)
         ap = None

@@ -24,8 +24,9 @@ import torchaudio
 
 from causalvc.decoder.disc import Discriminators, EnergyLoss, MelLoss, SpecLoss, TiltLoss, d_loss, g_loss
 from causalvc.decoder.model import FRAME, SR, CausalMel, Decoder, Source, aperiodicity, pitch_sync_loudness
-from causalvc.augment import add_noise, add_silent_transients, colour
+from causalvc.augment import add_noise, add_silent_transients, breathiness, colour
 from causalvc.decoder.model import tone as tone_of
+from causalvc.decoder.model import ENV_DIMS, envelope, relative_env, settled_env_state
 from causalvc.infer import CausalVC, extract_all, load_encoder
 from causalvc.pitch import Rmvpe
 from causalvc.progress import Progress
@@ -260,6 +261,118 @@ def training_tone(wav48: torch.Tensor, spread: float = 0.0, warp_k: int | None =
     return tn
 
 
+@torch.no_grad()
+def training_env(src48: torch.Tensor, f0: torch.Tensor, loud: torch.Tensor, warp_k: int | None, drop: float) -> torch.Tensor:
+    """Relative envelope [B, T, ENV_DIMS] of what the microphone hears (`src48`, warped by `warp_k` like the content
+    when `perturb` runs), against the crop's own voiced mean as a stream holds it a few seconds in. Zeroed for a
+    `drop` share of the crops."""
+    frames = src48.shape[-1] // FRAME
+    if warp_k is None:
+        e = envelope(src48)
+    else:
+        w = _warp_resampler(src48.device, warp_k, 20)(src48)
+        w = torch.nn.functional.pad(w, (0, max(0, 2 * FRAME - w.shape[-1])))
+        e = torch.nn.functional.interpolate(envelope(w).transpose(1, 2), size=frames, mode="linear", align_corners=False).transpose(1, 2)
+    t = min(e.shape[1], f0.shape[1], loud.shape[1])
+    e, f, l = e[:, :t], f0[:, :t], loud[:, :t]
+    rel = relative_env(e, f, l, settled_env_state(e, f, l))[0]
+    if drop > 0:
+        rel = rel * (torch.rand(rel.shape[0], 1, 1, device=rel.device) >= drop).to(rel.dtype)
+    return rel
+
+
+def _voiced_median(f0: torch.Tensor) -> torch.Tensor:
+    """[B, T] -> [B]: the median pitch of each crop's voiced frames (0 for a crop without any)."""
+    return torch.stack([row[row > 0].median() if (row > 0).any() else row.new_zeros(()) for row in f0])
+
+
+def _relative_crop(e: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
+    """An envelope [n, T, D] minus its mean over the active frames `act` [n, T] (the crop's own voice)."""
+    w = act[..., None].to(e.dtype)
+    return e - (e * w).sum(1, keepdim=True) / w.sum(1, keepdim=True).clamp_min(1.0)
+
+
+XSPK_RATIO = (0.75, 1.35)  # pitch ratios of the pairs: both conversions stay in a natural register
+XSPK_SMOOTH = 9  # frames: per-frame envelopes carry harmonic-sampling noise; gestures last longer
+XSPK_CREAK = 0.7  # frames below this share of the crop's voiced median pitch (creak) weigh 1, other voiced 0.2
+
+
+def _smooth(e: torch.Tensor, k: int = XSPK_SMOOTH) -> torch.Tensor:
+    """[n, T, D] -> a k-frame moving average along T (same length)."""
+    x = e.transpose(1, 2)
+    x = F.avg_pool1d(F.pad(x, (k // 2, k - 1 - k // 2), mode="replicate"), k, stride=1)
+    return x.transpose(1, 2)
+
+
+def cross_speaker_loss(gen, teacher, disc, args, amp, content, f0, loud, s, tn, v_in, env, breath, clean, lo, hi, sl):
+    """Up to --xspk-items crops converted into another speaker of the batch with a similar register (pitch scaled
+    by the median ratio, brightness moved to that speaker's), with the source's relative envelope as input, against
+    the same crops rebuilt as their own speaker by `teacher` (the model as the run started) at the very same pitch
+    and brightness. The loss is the difference of the two outputs' relative envelopes (each against its own crop
+    mean, smoothed): what the target speaker's habits take away from the tract's movement, with the effects of
+    the pitch itself cancelled. Creak frames (pitch well below the crop's median) count five times as much.
+
+    Training otherwise only rebuilds each speaker as themselves, where content and speaker already explain the
+    tract's movement; at conversion the target's habits win (creak loses its tightening).
+    Returns (envelope loss, adversarial loss on the converted crops, share of creak frames), or Nones."""
+    med = _voiced_median(f0)
+    pairs = []
+    for i in range(s.shape[0]):
+        if env[i].abs().sum() == 0 or med[i] <= 0:  # input dropped, or nothing voiced
+            continue
+        ratio = med / med[i]
+        ok = ((s != s[i]) & (med > 0) & (ratio >= XSPK_RATIO[0]) & (ratio <= XSPK_RATIO[1])).nonzero().flatten()
+        if len(ok):
+            pairs.append((i, ok[torch.randint(len(ok), ()).item()].item()))
+        if len(pairs) == args.xspk_items:
+            break
+    if not pairs:
+        return None, None, 0.0
+    idx = torch.tensor([i for i, _ in pairs], device=s.device)
+    tgt = torch.tensor([j for _, j in pairs], device=s.device)
+    f0_c = f0[idx] * (med[tgt] / med[idx])[:, None]
+    if tn is None:
+        tn_c = None
+    else:  # the source's brightness moves, around the target's voiced average
+        t = min(tn.shape[1], f0.shape[1])
+        vw = (f0[:, :t] > 0).to(tn.dtype)[..., None]
+        vmean = (tn[:, :t] * vw).sum(1, keepdim=True) / vw.sum(1, keepdim=True).clamp_min(1.0)
+        tn_c = tn[idx] - vmean[idx] + vmean[tgt]
+    v_c = None if v_in is None else v_in[idx]
+    ap = None if breath is None else breath[idx]
+
+    def convert(model, speakers):
+        with amp():
+            h, g = model.features(content[idx], f0_c, loud[idx], speakers, None, tn_c, voicing=v_c, env=env[idx])
+        th = h.shape[-1]
+        exc = model.source(f0_c[:, :th], voicing=None if v_c is None else v_c[:, :th], ap=ap)
+        reg = (model.register_vec(f0_c[:, lo : hi + sl], None if v_c is None else v_c[:, lo : hi + sl])
+               if model.reg_cond is not None else None)
+        with amp():
+            y = model.generate(h[..., lo : hi + sl], g, exc[..., (lo - sl) * FRAME : (hi + sl) * FRAME], reg=reg, hist=bool(sl))
+        return y[..., : (hi - lo) * FRAME].float()
+
+    y = convert(gen, s[tgt])
+    with torch.no_grad():
+        ref = convert(teacher, s[idx])
+    e_out, e_ref = envelope(y[:, 0]), envelope(ref[:, 0])
+    with torch.no_grad():
+        t = min(e_out.shape[1], e_ref.shape[1])
+        f = f0[idx, lo : lo + t]
+        audible = clean[idx, lo * FRAME : (lo + t) * FRAME].unflatten(1, (t, FRAME)).pow(2).mean(-1).sqrt() > 3e-4
+        act = (f > 0) & (loud[idx, lo : lo + t] > -55.0) & audible
+        creak = act & (f < XSPK_CREAK * med[idx][:, None])
+        w = act.float() * torch.where(creak, 1.0, 0.2)
+        target = _smooth(_relative_crop(e_ref[:, :t], act))
+    if not act.any():
+        return None, None, 0.0
+    diff = (_smooth(_relative_crop(e_out[:, :t], act)) - target).abs().mean(-1)
+    loss = (diff * w).sum() / w.sum()
+    with amp():
+        adv = sum(((1 - score.float()) ** 2).mean() for score, _ in disc(y))
+    return loss, adv, (creak.sum() / act.sum()).item()
+
+
 def looked_up(content: torch.Tensor, bank: torch.Tensor, s: torch.Tensor, k: int = 8) -> torch.Tensor:
     """Blend each content frame with its nearest frames from the same speaker's bank,
     at a random strength per item, so the decoder trains on what conversion feeds it."""
@@ -457,6 +570,10 @@ def main(on_save=None) -> None:
     ap.add_argument("--exc", default="full", choices=["full", "bandlimit", "fundamental", "multirate"], help="which excitation partials each decoder stage is fed")
     ap.add_argument("--smooth-in", default="", help="letters: c interpolate content, p blend pitch buckets, h average hidden frames, g the same on steady voiced frames only (causalvc.decoder.model.gate_hidden)")
     ap.add_argument("--only", nargs="+", help="train on these speakers only; the speaker table is kept")
+    ap.add_argument("--rel-env", type=float, default=None, help="also give the decoder the input's spectral envelope relative "
+                    "to its own running mean (decoder.model.relative_env), so it follows the tract moving (a throat tightening "
+                    "in creak) that the target's own habits otherwise override; the value is the share of crops (0-1) where it "
+                    "is zeroed, so the decoder still renders well when the input holds still")
     ap.add_argument("--perturb", type=float, default=0.0, help="share of steps whose content comes from a spectrally warped copy of the crop")
     ap.add_argument("--energy-loss", type=float, default=0.0, help="weight of a loss on each band's segment-averaged power (long-term tone)")
     ap.add_argument("--tilt-loss", type=float, default=0.0, help="weight of a loss on each voiced frame's spectral balance (fundamental and bands up to 8 kHz against the frame total): holds vowels' tilt, which --energy-loss only holds on average")
@@ -469,6 +586,8 @@ def main(on_save=None) -> None:
                     "while the target stays clean (some are noise alone with a silent target), so non-voice sounds come out quiet")
     ap.add_argument("--colour-aug", type=float, default=0.0, help="share of examples whose input gets a random microphone colour "
                     "(tone curve, treble shelf, breath, low-pass, room) while the target stays clean, so the voice does not depend on the microphone")
+    ap.add_argument("--breath-aug", type=float, default=0.0, help="share of examples whose voicing is made breathier or cleaner "
+                    "on the input while the target stays as it is, so the voice's own breathiness comes from the voice, not the speaker")
     ap.add_argument("--bf16", action="store_true", help="run the decoder and discriminators in bfloat16, about 1.5x faster at the same "
                     "quality; the excitation, spectrograms and spectral losses stay in full precision. GPUs without native "
                     "bfloat16 train in full precision")
@@ -493,6 +612,21 @@ def main(on_save=None) -> None:
     ap.add_argument("--spec-lifter-ms", type=float, default=0.0, help="with --vocoder spec: limit every frame's "
                     "filter to +-this many ms (smooth across frequency) so it cannot wrap around its window; 0 = off")
     ap.add_argument("--lr-warmup", type=int, default=0, help="steps of linear learning-rate warm-up (new layers)")
+    ap.add_argument("--xspk", type=float, default=0.0,
+                    help="cross-speaker envelope loss: convert a few crops into another speaker of the batch (at that "
+                         "speaker's pitch and brightness) and ask the output's relative envelope (the tract moving, "
+                         "e.g. tightening in creak) to follow the source's; needs --rel-env")
+    ap.add_argument("--xspk-items", type=int, default=4, help="crops per batch converted for --xspk")
+    ap.add_argument("--xspk-adv", type=float, default=0.3,
+                    help="adversarial weight on those converted crops (the discriminators never train on them)")
+    ap.add_argument("--lr-end", type=float, default=None,
+                    help="decay the learning rate linearly to this fraction of --lr by the last step (fine-tunes)")
+    ap.add_argument("--spec-minphase-ms", type=float, default=0.0, help="with --vocoder spec: give every frame's "
+                    "filter minimum phase (rings only after each pulse), tapered over this many ms; 0 = off. Keeps the "
+                    "weights, so it can be switched on when fine-tuning a base")
+    ap.add_argument("--spec-causal-ms", type=float, default=0.0, help="with --vocoder spec: keep only lags 0..this "
+                    "many ms of every frame's filter (nothing before each pulse; its own sign and phase kept); 0 = off. "
+                    "An alternative to --spec-minphase-ms; keeps the weights")
     ap.add_argument("--spec-sr", type=int, choices=(24000, 32000, 48000), default=48000, help="with --vocoder spec: the rate it works "
                     "at (output resampled to 48 kHz, empty above half of it; the target is cut there too)")
     ap.add_argument("--aa-ups-min-hz", type=int, default=0, help="with --aa-ups-only: low-pass only the upsamplers whose output "
@@ -590,6 +724,7 @@ def main(on_save=None) -> None:
         **(({"silu": True}) if args.silu else {}),
         **(({"content_hz": 100}) if content_hz == 100 else {}),
         **(({"tone": 2}) if args.tone else {}),
+        **(({"rel_env": ENV_DIMS}) if args.rel_env is not None else {}),
         **(({"expressive": True}) if args.expressive else {}),
         **(({"aper": 4, "causal_aper": True}) if args.aper and args.breath_bands == "coarse" else {}),
         **(({"aper": len(Source.FINE_BREATH_EDGES) - 1, "breath_edges": list(Source.FINE_BREATH_EDGES), "causal_aper": True})
@@ -602,7 +737,9 @@ def main(on_save=None) -> None:
         **(({"aa_res_min_hz": args.aa_res_min_hz}) if args.aa_res_min_hz else {}),
         **(({"aa_ups_min_hz": args.aa_ups_min_hz}) if args.aa_ups_min_hz else {}),
         **(({"vocoder": "spec", "spec_ch": args.spec_ch, "spec_blocks": args.spec_blocks, "spec_sr": args.spec_sr,
-                **({"spec_lifter_ms": args.spec_lifter_ms} if args.spec_lifter_ms else {})}) if args.vocoder == "spec" else {}),
+                **({"spec_lifter_ms": args.spec_lifter_ms} if args.spec_lifter_ms else {}),
+                **({"spec_minphase_ms": args.spec_minphase_ms} if args.spec_minphase_ms else {}),
+                **({"spec_causal_ms": args.spec_causal_ms} if args.spec_causal_ms else {})}) if args.vocoder == "spec" else {}),
         **(({"soft_act": args.soft_act}) if args.soft_act else {}),
     }
     gen, disc, mel_loss = Decoder(len(spk), **cfg).to(dev), Discriminators(args.disc).to(dev), MelLoss(f_max=f_max).to(dev)
@@ -688,6 +825,9 @@ def main(on_save=None) -> None:
         if saved_ema is None and step:
             print("the checkpoint has no weight average: it starts from the current weights", flush=True)
     decay = lambda s: 0.999996**s * min(1.0, (s + 1) / max(args.lr_warmup, 1))  # noqa: E731  (halves every ~170k steps)
+    if args.lr_end is not None:
+        slow = decay
+        decay = lambda s: slow(s) * (1.0 - (1.0 - args.lr_end) * min(s / max(args.steps, 1), 1.0))  # noqa: E731
     sch_g = torch.optim.lr_scheduler.LambdaLR(opt_g, decay, last_epoch=-1)
     sch_d = torch.optim.lr_scheduler.LambdaLR(opt_d, decay, last_epoch=-1)
     for _ in range(step):
@@ -750,6 +890,13 @@ def main(on_save=None) -> None:
         """bfloat16 for the networks when --bf16; the spectrogram front ends switch it off for themselves."""
         return torch.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16)
 
+    # --xspk compares each converted crop with the same crop rebuilt as its own speaker by the model as it started
+    # (frozen: a live teacher could meet the loss by flattening both)
+    teacher = None
+    if args.xspk:
+        import copy
+
+        teacher = copy.deepcopy(gen).eval().requires_grad_(False)
     prog = Progress(args.steps, step)
     first_step = step  # --h-smooth ramps in from here
     stop = {"now": False}  # set by Ctrl-C or a terminate signal: save a checkpoint, then leave
@@ -773,7 +920,12 @@ def main(on_save=None) -> None:
             src = add_silent_transients(src, wav)
         if args.colour_aug:
             src = colour(src, args.colour_aug)
-        content, f0, voicing, loud = extract_all(enc, rmvpe, src)
+        if args.breath_aug:  # breathier or cleaner voicing in, the voice's own breathiness out (loudness as it was)
+            _, f0, voicing, loud = extract_all(None, rmvpe, src, content=False)
+            src = breathiness(src, f0[:, : src.shape[1] // FRAME], args.breath_aug)
+            content = extract_all(enc, None, src, pitch=False)[0]
+        else:
+            content, f0, voicing, loud = extract_all(enc, rmvpe, src)
         if args.ps_loudness:  # what conversion feeds the decoder (pitch_sync_loudness), not a plain 10 ms RMS
             loud = pitch_sync_loudness(src, f0)[:, : loud.shape[1]]
         warp_k = None
@@ -783,9 +935,10 @@ def main(on_save=None) -> None:
         elif bank is not None:
             content = looked_up(content, bank, s)
         tn = training_tone(wav, args.tone, warp_k=warp_k) if args.tone else None
+        env = training_env(src, f0, loud, warp_k, args.rel_env) if args.rel_env is not None else None
         v_in = voicing if args.expressive else None
         with amp():
-            h, g = gen.features(content, f0, loud, s, cmel(wav) if args.mel_cond else None, tn, voicing=v_in)
+            h, g = gen.features(content, f0, loud, s, cmel(wav) if args.mel_cond else None, tn, voicing=v_in, env=env)
         th = h.shape[-1]
         # measured on what the microphone hears, as a stream can (each frame from the audio up to its end)
         breath = aperiodicity(src, f0, causal=gen.causal_aper, edges=gen.source.breath_edges)[:, :th] if gen.source.aper else None
@@ -889,6 +1042,13 @@ def main(on_save=None) -> None:
             loss_tl = tilt_loss(fake, real, f0[:, lo:hi], vw)
             loss_g = loss_g + args.tilt_loss * loss_tl
             log["tilt"] = log.get("tilt", 0.0) + loss_tl.item() / 100
+        if args.xspk and env is not None and warp_k is None:  # warped crops: the content isn't the clean voice's
+            loss_x, adv_x, creak = cross_speaker_loss(gen, teacher, disc, args, amp, content, f0, loud, s, tn, v_in, env,
+                                                      breath, wav, lo, hi, sl)
+            if loss_x is not None:
+                loss_g = loss_g + args.xspk * loss_x + args.xspk_adv * adv_x
+                log["xspk"] = log.get("xspk", 0.0) + loss_x.item() / 100
+                log["creak"] = log.get("creak", 0.0) + creak / 100  # share of the compared frames that are creak
         opt_g.zero_grad(set_to_none=True)
         loss_g.backward()
         disc.requires_grad_(True)
