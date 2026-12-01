@@ -61,6 +61,9 @@ pub struct Settings {
     pub input_device: String,
     pub output_device: String,
     pub monitor_device: Option<String>,
+    /// The monitor is silenced without closing its device (live).
+    #[serde(default)]
+    pub monitor_muted: bool,
     pub block_time: f32,
     pub input_denoise: bool,
     /// Replay each block's recorded GPU work (a CUDA graph) instead of launching it piece by piece.
@@ -447,18 +450,35 @@ pub fn project_dir() -> Option<PathBuf> {
     })
 }
 
+/// The engine's Python. The app shares the Python environment of the repository it lives in
+/// (../.venv), the one run-training.sh installs; an environment of its own (./.venv) is only for
+/// a copy of the app outside the repository, so one left behind by an older setup can't take over.
+fn engine_python(root: &Path) -> PathBuf {
+    [root.join(".."), root.to_path_buf()]
+        .into_iter()
+        .map(|dir| dir.join(".venv").join("bin").join("python"))
+        .find(|python| python.is_file())
+        .unwrap_or_else(|| root.join("..").join(".venv").join("bin").join("python"))
+}
+
+/// A shell command that mutes the monitor or listens on it again, for a keyboard shortcut set in
+/// the desktop's own settings (Wayland lets no app take keys from the others).
+pub fn monitor_toggle_command() -> Option<String> {
+    let root = project_dir()?;
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "'\\''"));
+    let inner = format!(
+        "cd {} && exec {} -m engine.cli monitor toggle",
+        quote(&root.to_string_lossy()),
+        quote(&engine_python(&root).to_string_lossy()),
+    );
+    Some(format!("sh -c {}", quote(&inner)))
+}
+
 fn spawn_engine(socket: &Path) -> Result<(), String> {
     let root = project_dir().ok_or_else(|| {
         "Could not find the project folder (engine/server.py). Set CAUSALVC_REALTIME_DIR.".to_string()
     })?;
-    // The app shares the Python environment of the repository it lives in (../.venv), the one
-    // run-training.sh installs; an environment of its own (./.venv) is only for a copy of the
-    // app outside the repository, so one left behind by an older setup can't take over.
-    let python = [root.join(".."), root.clone()]
-        .into_iter()
-        .map(|dir| dir.join(".venv").join("bin").join("python"))
-        .find(|python| python.is_file())
-        .unwrap_or_else(|| root.join("..").join(".venv").join("bin").join("python"));
+    let python = engine_python(&root);
     if !python.is_file() {
         return Err(format!(
             "Python environment not found: {}",

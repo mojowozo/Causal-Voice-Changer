@@ -1816,6 +1816,16 @@ class RealtimeEngine:
             # Not fatal: conversion continues on the main output only.
             self.emit("error", {"code": "monitor_failed", "message": str(error)})
 
+    def monitor_mute_gain(self, frames):
+        """The monitor's mute, as a gain for the next ``frames`` samples: 1 or 0, or a ramp over
+        the block in which ``monitor_muted`` changed, so muting and unmuting do not click."""
+        target = np.float32(0.0 if self.settings.monitor_muted else 1.0)
+        level = self.__dict__.get("_monitor_mute_level", target)
+        self._monitor_mute_level = target
+        if level == target or frames <= 0:
+            return target
+        return np.linspace(level, target, frames, dtype=np.float32)
+
     def monitor_audio_callback(self, outdata, frames, times, status):
         outdata.fill(0)
         self.write_monitor_block(outdata, frames)
@@ -2067,6 +2077,7 @@ class RealtimeEngine:
         else:
             monitor_src = gained
         monitor_mono = monitor_limiter.process(monitor_src * np.float32(settings.monitor_gain))
+        monitor_mono = monitor_mono * self.monitor_mute_gain(monitor_mono.shape[0])
         meter_now = time.perf_counter()
         if meter_now - self.last_output_meter_update >= METER_INTERVAL_SECONDS:
             self.latest_output_meter = peak_meter(output_mono)
@@ -2352,7 +2363,8 @@ class RealtimeEngine:
         block = soft_clip(block * np.float32(volume))
         self.enqueue_audio_target(self.output_queue, block)
         self.enqueue_audio_target(
-            self.monitor_queue, soft_clip(block * np.float32(self.settings.monitor_gain))
+            self.monitor_queue,
+            soft_clip(block * np.float32(self.settings.monitor_gain)) * self.monitor_mute_gain(block.shape[0]),
         )
 
     def stop_file_playback(self):

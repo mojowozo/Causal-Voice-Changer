@@ -50,6 +50,22 @@ class CoerceSettingTest(unittest.TestCase):
         self.assertIsNone(coerce_setting("monitor_device", None))
         self.assertEqual(coerce_setting("monitor_device", "[JACK] Out"), "[JACK] Out")
 
+    def test_monitor_mute_and_shortcut(self):
+        self.assertTrue(coerce_setting("monitor_muted", True))
+        self.assertEqual(coerce_setting("monitor_hotkey", " Ctrl+Alt+M "), "Ctrl+Alt+M")
+        self.assertEqual(coerce_setting("monitor_hotkey", ""), "")
+        for key, value in (("monitor_muted", 1), ("monitor_hotkey", None), ("monitor_hotkey", "x" * 65)):
+            with self.subTest(key=key, value=value):
+                with self.assertRaises(SettingError):
+                    coerce_setting(key, value)
+
+    def test_monitor_mute_and_shortcut_are_global_live_settings(self):
+        from engine.settings import MODEL_SETTING_KEYS, RESTART_SETTING_KEYS
+
+        for key in ("monitor_muted", "monitor_hotkey"):
+            self.assertNotIn(key, MODEL_SETTING_KEYS)
+            self.assertNotIn(key, RESTART_SETTING_KEYS)
+
 
 class PersistenceTest(unittest.TestCase):
     def setUp(self):

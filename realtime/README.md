@@ -60,6 +60,16 @@ run voices on the processor: set Chunk to 60 ms or more.
   (lighter, adds 20 ms). Hushwire's model is Amazon's and isn't included: the
   app asks before downloading it once from Amazon, and shares it with the
   Hushwire plugin if that's installed.
+- **Devices** (Audio page): on Windows each device is picked by driver (WASAPI
+  or ASIO), then device, then, for an ASIO interface, its channels, instead of
+  from one list of every device and channel.
+- **Listen on the monitor** (Audio page) mutes the copy you hear yourself on
+  the monitor device at once, without stopping the voice changer. On Windows,
+  set a **Monitor shortcut** (Ctrl+Alt+M, say) to flip it while a game or
+  Discord is in front; the headphones button in the bottom bar does the same.
+  On Linux, **Copy shortcut command** copies a command to add as a custom
+  shortcut in the desktop's keyboard settings (it runs
+  `python -m engine.cli monitor toggle`; `on` and `off` work too).
 - **Input and output gain, noise gate, monitoring, recording, and file input**
   work as in any such app.
 

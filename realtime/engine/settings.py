@@ -76,6 +76,8 @@ def sanitize_curve_points(value):
     return deduped
 #: ASIO buffer sizes (samples) the app can ask the driver for; 0 keeps the driver's own setting.
 ASIO_BUFFER_SIZES = (0, 32, 64, 96, 128, 192, 256, 512, 1024, 2048)
+#: The longest shortcut text accepted ("Ctrl+Alt+Shift+Win+NumpadMultiply" is 33).
+MONITOR_HOTKEY_MAX_LENGTH = 64
 
 # Protocol name -> key in a voice's saved settings (voice_settings.json, realtime_settings.json).
 MODEL_SETTING_FILE_KEYS = {
@@ -125,6 +127,10 @@ class EngineSettings:
     input_device: str = ""
     output_device: str = ""
     monitor_device: str | None = None
+    #: Silence the monitor without closing its device (live, so a shortcut can flip it mid-sentence).
+    monitor_muted: bool = False
+    #: The front ends' shortcut that flips ``monitor_muted``, such as "Ctrl+Alt+M"; empty is none.
+    monitor_hotkey: str = ""
     #: Seconds of audio converted at a time; a multiple of 10 ms (20 ms for custom 50 Hz encoders).
     #: Delay is the model's 50 ms (60 ms at 50 Hz) plus one block. The output doesn't depend on the
     #: block length, so the shortest block the GPU keeps up with is best: 20 ms with Fast GPU replay
@@ -273,6 +279,13 @@ def coerce_setting(key, value):
         if value is not None and not isinstance(value, str):
             raise SettingError(key, "monitor_device must be a string or null")
         return value or None
+    if key == "monitor_hotkey":
+        if not isinstance(value, str):
+            raise SettingError(key, "monitor_hotkey must be a string")
+        value = value.strip()
+        if len(value) > MONITOR_HOTKEY_MAX_LENGTH:
+            raise SettingError(key, f"monitor_hotkey must be at most {MONITOR_HOTKEY_MAX_LENGTH} characters")
+        return value
     if not isinstance(value, str):
         raise SettingError(key, f"{key} must be a string")
     allowed = {

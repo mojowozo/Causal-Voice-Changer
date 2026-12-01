@@ -101,6 +101,8 @@ translate by `code`.
 | `input_source` | `"microphone"` \| `"file"` | restart |
 | `input_device` / `output_device` | string | restart; a device `label` from state |
 | `monitor_device` | string \| null | restart; `null` disables the monitor |
+| `monitor_muted` | bool (default false) | live: silences the monitor without closing its device, fading over one block so it does not click; the main output is unaffected |
+| `monitor_hotkey` | string (default `""` = none) | live; the front ends' shortcut that flips `monitor_muted`: modifiers then a key, joined by `+`, such as `"Ctrl+Alt+M"` (modifiers `Ctrl`, `Alt`, `Shift`, `Win`; keys `A`–`Z`, `0`–`9`, `F1`–`F24`, `Numpad0`–`Numpad9`, `NumpadAdd`, `NumpadSubtract`, `NumpadMultiply`, `NumpadDivide`, `NumpadDecimal`, `Pause`, `ScrollLock`, `Insert`, `Home`, `End`, `PageUp`, `PageDown`). The engine stores it (at most 64 characters) and does nothing else with it. The Windows front end registers it system-wide, so it works while another app has focus |
 | `block_time` | number (s) | restart; min 0.01 (rounded to 10 ms at 100 Hz, 20 ms for custom 50 Hz encoders) |
 | `asio_buffer` | 0, 32, 64, 96, 128, 192, 256, 512, 1024 or 2048 | restart; the ASIO buffer to ask the driver for, in samples. 0 (default) uses the driver's current size, read at start. PortAudio rounds to a size the driver accepts (state `asio.sizes`) |
 | `cuda_graphs` | bool (default true) | restart: replay each block's recorded GPU work (a CUDA graph), about twice as fast and steadier; the stream then starts from four seconds of recorded silence. Where recording fails the voice converts block by block, and the log says so |

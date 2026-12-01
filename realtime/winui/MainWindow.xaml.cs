@@ -39,6 +39,10 @@ public sealed partial class MainWindow : Window, IHost
     readonly LogPage _logPage;
     readonly Updates _updates;
     readonly ControlBar _controlBar;
+    readonly GlobalHotkey _hotkey;
+    /// The shortcut text last registered (monitor_hotkey), so state changes re-register only on a change.
+    string _hotkeyText = "";
+    bool _hotkeyPaused;
     readonly System.Text.StringBuilder _log = new();
     readonly DispatcherQueueTimer _logFlush;
     long? _logRequest;
@@ -78,7 +82,7 @@ public sealed partial class MainWindow : Window, IHost
         _pages[PageKind.Recording] = _recordingPage;
         _pages[PageKind.Log] = _logPage;
         _pages[PageKind.About] = new AboutPage(this, _updates.Section);
-        _controlBar = new ControlBar(Run);
+        _controlBar = new ControlBar(Run, ToggleMonitor);
         ControlBarHost.Child = _controlBar;
         DropTitle.Text = S.DropTitle;
         DropDetail.Text = S.DropDetail;
@@ -89,11 +93,18 @@ public sealed partial class MainWindow : Window, IHost
         _logFlush.IsRepeating = false;
         _logFlush.Tick += (_, _) => _logPage.SetText(_log.ToString());
 
+        // Windows hands the shortcut to this window whichever app is in front.
+        _hotkey = new GlobalHotkey(Hwnd, () => _ui.TryEnqueue(ToggleMonitor));
+
         _engine = new EngineConnection(engineEvent => _ui.TryEnqueue(() => HandleEngine(engineEvent)));
         Nav.SelectedItem = NavModel;
         ShowConnection();
         _engine.Start();
-        Closed += async (_, _) => await _engine.DisposeAsync();
+        Closed += async (_, _) =>
+        {
+            _hotkey.Dispose();
+            await _engine.DisposeAsync();
+        };
     }
 
     // -- window ---------------------------------------------------------------
@@ -214,6 +225,48 @@ public sealed partial class MainWindow : Window, IHost
         _modelPage.Update(state);
     }
 
+    // -- monitor ----------------------------------------------------------------
+
+    public bool HotkeyTaken { get; private set; }
+
+    public void SetMonitorListening(bool listening)
+    {
+        if (State is not { } state) return;
+        // Shown at once (the engine's state follows), so a quick second press flips it back.
+        state.Settings.MonitorMuted = !listening;
+        SendSetting("monitor_muted", !listening);
+        _controlBar.Status = listening ? S.MonitorListening : S.MonitorMuted;
+        if (_pages[_page] is PageBase page) page.Update(state);
+        RenderControlBar();
+    }
+
+    /// The monitor shortcut and the control bar's button; nothing to mute without a monitor device.
+    void ToggleMonitor()
+    {
+        if (State is { Settings.MonitorDevice: not null } state) SetMonitorListening(state.Settings.MonitorMuted);
+    }
+
+    public void PauseHotkey(bool paused)
+    {
+        _hotkeyPaused = paused;
+        if (paused) _hotkey.Clear();
+        else RegisterHotkey(force: true);
+    }
+
+    /// Register the saved shortcut with Windows when it changed (or again, when forced).
+    void RegisterHotkey(bool force = false)
+    {
+        if (_hotkeyPaused || State is not { } state) return;
+        string text = state.Settings.MonitorHotkey;
+        bool changed = text != _hotkeyText;
+        if (!changed && !force) return;
+        _hotkeyText = text;
+        var hotkey = Hotkey.Parse(text);
+        HotkeyTaken = !_hotkey.Set(hotkey);
+        if (HotkeyTaken && changed && hotkey is { } keys) Toast(S.MonitorHotkeyTaken(keys.Display));
+        RenderControlBar();
+    }
+
     void SaveLog()
     {
         if (Send("save_log") is long id) _pending[id] = Pending.SaveLog;
@@ -313,6 +366,7 @@ public sealed partial class MainWindow : Window, IHost
         if (!state.Running)
             Meters = Meters.Empty with { FilePosition = state.FilePlaying ? Meters.FilePosition : null };
         State = state;
+        RegisterHotkey();
         MarkLibrary(Library.AttentionCount(state));
         if (!wasReady && ready) ShowConnection();
         if (_pages[_page] is PageBase page) page.Update(state);
@@ -322,7 +376,7 @@ public sealed partial class MainWindow : Window, IHost
     void RenderControlBar()
     {
         if (State is not { } state) return;
-        _controlBar.Update(state, _starting);
+        _controlBar.Update(state, _starting, _hotkey.Current?.Display);
         _controlBar.UpdateMeters(state, Meters);
     }
 

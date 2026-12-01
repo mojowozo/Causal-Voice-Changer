@@ -1,4 +1,12 @@
-"""Asynchronous WAV recording for the real-time audio path."""
+"""Asynchronous WAV recording for the real-time audio path.
+
+Each recording is a session of its own (its queue, stop flag, rate and mode): blocks that
+arrive while one recording's files are still being written must not end up in the next one.
+Left in a shared queue, they used to start the next recording with audio (usually silence)
+from the end of the last one, timed from back then, which also moved the other track by the
+whole pause between the two recordings: seconds of silence at the front of one file and the
+back of the other.
+"""
 
 from __future__ import annotations
 
@@ -10,13 +18,33 @@ import time
 import wave
 
 
+#: Blocks waiting to be written. ASIO can call back every 32 samples, so this is counted in
+#: blocks generously: 4096 of them is still under 3 s at that rate.
+QUEUE_BLOCKS = 4096
+
+
+class _Session:
+    """One recording: what its writer thread reads, and how it writes."""
+
+    def __init__(self, paths, sample_rate, mode):
+        self.queue = queue.Queue(maxsize=QUEUE_BLOCKS)
+        self.stop = threading.Event()
+        self.paths = paths
+        self.sample_rate = sample_rate
+        self.mode = mode
+        #: Frames of each track lost to a full queue and not yet written (as silence), so a
+        #: track keeps its length and stays in time with the other.
+        self.dropped = {"input": 0, "output": 0}
+        self.thread = None
+
+
 class WavRecorder:
     """Receives short PCM blocks and writes them outside the audio callback."""
 
     def __init__(self):
-        self._queue = queue.Queue(maxsize=512)
-        self._stop = threading.Event()
-        self._thread = None
+        self._session = None
+        #: (folder, name) of the last recording started, which a new one must not reuse.
+        self._last_name = None
         self.mode = "separate"
         self.sample_rate = 48000
         self.started_at = None
@@ -24,7 +52,8 @@ class WavRecorder:
 
     @property
     def active(self):
-        return self._thread is not None and self._thread.is_alive()
+        session = self._session
+        return session is not None and session.thread is not None and session.thread.is_alive()
 
     def start(self, folder, sample_rate, mode):
         self.stop()
@@ -32,7 +61,8 @@ class WavRecorder:
         self.mode = mode
         self.sample_rate = int(sample_rate)
         self.started_at = dt.datetime.now()
-        timestamp = self.started_at.strftime("%Y-%m-%d_%H%M%S")
+        timestamp = self.unused_name(folder, self.started_at.strftime("%Y-%m-%d_%H%M%S"))
+        self._last_name = (folder, timestamp)
         paths = {"folder": folder, "timestamp": timestamp}
         if mode == "separate":
             paths["input"] = os.path.join(folder, f"{timestamp}_input.wav")
@@ -44,33 +74,59 @@ class WavRecorder:
         self.last_saved_paths = [
             path for key, path in paths.items() if key in ("input", "output", "combined")
         ]
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._writer, args=(paths,), name="causalvc-wav-recorder", daemon=True
+        session = _Session(paths, self.sample_rate, mode)
+        session.thread = threading.Thread(
+            target=self._writer, args=(session,), name="causalvc-wav-recorder", daemon=True
         )
-        self._thread.start()
+        session.thread.start()
+        self._session = session
+
+    def unused_name(self, folder, timestamp):
+        """The timestamp, or "…-2", "…-3" when a recording started in the same second: its
+        files (or the temporary ones it is still writing) would otherwise be overwritten."""
+        def taken(name):
+            if self._last_name == (folder, name):
+                return True
+            suffixes = ("input.wav", "output.wav", "mix.wav", "stereo.wav")
+            temporary = (f".{name}_input.tmp.wav", f".{name}_output.tmp.wav")
+            return any(os.path.exists(os.path.join(folder, f"{name}_{suffix}")) for suffix in suffixes) \
+                or any(os.path.exists(os.path.join(folder, path)) for path in temporary)
+
+        name, number = timestamp, 1
+        while taken(name):
+            number += 1
+            name = f"{timestamp}-{number}"
+        return name
 
     def enqueue(self, kind, samples):
-        if not self.active or kind not in ("input", "output"):
+        session = self._session
+        if session is None or kind not in ("input", "output"):
             return
+        gap = session.dropped[kind]
         try:
             # Copying a short block is the only work done in the audio path.
-            self._queue.put_nowait((kind, time.perf_counter(), samples.copy()))
+            session.queue.put_nowait((kind, time.perf_counter(), gap, samples.copy()))
+            session.dropped[kind] = 0
         except queue.Full:
-            # Dropping a recording block is preferable to blocking inference.
-            pass
+            # Dropping a recording block is preferable to blocking inference; the writer puts
+            # silence in its place, so the track keeps its length.
+            session.dropped[kind] = gap + len(samples)
 
     def stop(self):
-        self._stop.set()
-        if self._thread is not None and self._thread is not threading.current_thread():
-            self._thread.join(timeout=2.0)
-        self._thread = None
+        # Nothing more is taken from here on: the writer only finishes what it was given.
+        session, self._session = self._session, None
+        if session is None:
+            return
+        session.stop.set()
+        if session.thread is not None and session.thread is not threading.current_thread():
+            session.thread.join(timeout=2.0)
 
-    def _open_writer(self, path, channels=1):
+    @staticmethod
+    def _open_writer(path, sample_rate, channels=1):
         writer = wave.open(path, "wb")
         writer.setnchannels(channels)
         writer.setsampwidth(2)
-        writer.setframerate(self.sample_rate)
+        writer.setframerate(sample_rate)
         return writer
 
     @staticmethod
@@ -79,9 +135,11 @@ class WavRecorder:
 
         return (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2")
 
-    def _writer(self, paths):
+    def _writer(self, session):
         import numpy as np
 
+        paths = session.paths
+        rate = session.sample_rate
         writers = {}
         temp_paths = {}
         starts = {}
@@ -95,25 +153,28 @@ class WavRecorder:
                     paths["folder"], f".{paths['timestamp']}_{kind}.tmp.wav"
                 )
                 temp_paths[kind] = path
-                writers[kind] = self._open_writer(path)
+                writers[kind] = self._open_writer(path, rate)
 
-            while not self._stop.is_set() or not self._queue.empty():
+            while not session.stop.is_set() or not session.queue.empty():
                 try:
-                    kind, captured_at, samples = self._queue.get(timeout=0.1)
+                    kind, captured_at, gap, samples = session.queue.get(timeout=0.1)
                 except queue.Empty:
                     continue
                 if kind not in starts:
-                    starts[kind] = captured_at
+                    # Blocks dropped before this one started the track that much earlier.
+                    starts[kind] = captured_at - gap / rate
+                if gap:
+                    writers[kind].writeframes(bytes(2 * gap))
                 writers[kind].writeframes(self._pcm16(samples).tobytes())
         finally:
             for writer in writers.values():
                 writer.close()
 
         try:
-            if self.mode == "separate":
-                self._write_aligned_separate(temp_paths, starts, paths)
+            if session.mode == "separate":
+                self._write_aligned_separate(temp_paths, starts, paths, rate)
             else:
-                self._combine_tracks(temp_paths, starts, paths["combined"])
+                self._combine_tracks(temp_paths, starts, paths["combined"], rate, session.mode)
         finally:
             for path in temp_paths.values():
                 try:
@@ -121,7 +182,7 @@ class WavRecorder:
                 except OSError:
                     pass
 
-    def _write_aligned_separate(self, temp_paths, starts, paths):
+    def _write_aligned_separate(self, temp_paths, starts, paths, rate):
         """Write two WAVs on one common clock without latency correction."""
         readers = {kind: wave.open(path, "rb") for kind, path in temp_paths.items()}
         try:
@@ -132,14 +193,14 @@ class WavRecorder:
             offsets = {
                 kind: max(
                     0,
-                    round((starts.get(kind, origin) - origin) * self.sample_rate),
+                    round((starts.get(kind, origin) - origin) * rate),
                 )
                 for kind in readers
             }
             total = max(offsets[kind] + frames[kind] for kind in readers)
             silence = b"\x00\x00" * 8192
             for kind, reader in readers.items():
-                writer = self._open_writer(paths[kind])
+                writer = self._open_writer(paths[kind], rate)
                 try:
                     remaining = offsets[kind]
                     while remaining:
@@ -162,7 +223,7 @@ class WavRecorder:
             for reader in readers.values():
                 reader.close()
 
-    def _combine_tracks(self, paths, starts, output_path):
+    def _combine_tracks(self, paths, starts, output_path, rate, mode):
         """Create a mono mix or stereo file without delay compensation."""
         import numpy as np
 
@@ -175,15 +236,13 @@ class WavRecorder:
             offsets = {
                 kind: max(
                     0,
-                    round(
-                        (starts.get(kind, origin) - origin) * self.sample_rate
-                    ),
+                    round((starts.get(kind, origin) - origin) * rate),
                 )
                 for kind in readers
             }
             total = max(offsets[kind] + frames[kind] for kind in readers)
-            channels = 2 if self.mode == "stereo" else 1
-            writer = self._open_writer(output_path, channels)
+            channels = 2 if mode == "stereo" else 1
+            writer = self._open_writer(output_path, rate, channels)
             try:
                 block_size = 8192
                 for position in range(0, total, block_size):
@@ -201,7 +260,7 @@ class WavRecorder:
                                 reader.readframes(read_count), dtype="<i2"
                             )
                         tracks[kind] = data
-                    if self.mode == "mix":
+                    if mode == "mix":
                         # Both tracks are already placed on the same real-time
                         # clock above.  Do not shift either one: the audible
                         # offset is the actual output-buffer delay.  Scale

@@ -7,6 +7,7 @@ Examples:
     python -m engine.cli start            # or: start passthrough
     python -m engine.cli watch            # stream events until Ctrl+C
     python -m engine.cli call file_seek '{"seconds": 30}'
+    python -m engine.cli monitor toggle   # or on / off: for a desktop keyboard shortcut
 """
 
 import argparse
@@ -75,6 +76,28 @@ def print_event(message, verbose_meters=False):
         print(f"[{event}] {json.dumps(data, ensure_ascii=False)}")
 
 
+MONITOR_ACTIONS = ("toggle", "on", "off")
+
+
+def monitor_muted_after(action, muted):
+    """Whether the monitor is muted after ``action`` ("toggle", "on" or "off")."""
+    return {"toggle": not muted, "on": False, "off": True}[action]
+
+
+def set_monitor(client, action):
+    """Listen on the monitor ("on"), mute it ("off") or flip it; prints which it is now."""
+    state = client.call("get_state")
+    if state["ok"]:
+        muted = monitor_muted_after(action, bool(state["result"]["settings"].get("monitor_muted")))
+        state = client.call("update_settings", {"settings": {"monitor_muted": muted}})
+    if not state["ok"]:
+        error = state["error"]
+        print(f"error [{error['code']}]: {error['message']}", file=sys.stderr)
+        return 1
+    print("Monitor muted" if muted else "Monitor on")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="CausalVC realtime engine client")
     parser.add_argument("--socket", default=default_address())
@@ -90,6 +113,10 @@ def main(argv=None):
     sub.add_parser("stop")
     sub.add_parser("log")
     sub.add_parser("watch")
+    monitor_parser = sub.add_parser(
+        "monitor", help="listen on the monitor, mute it, or flip it (bind it to a desktop shortcut)"
+    )
+    monitor_parser.add_argument("action", choices=MONITOR_ACTIONS)
     call_parser = sub.add_parser("call")
     call_parser.add_argument("cmd")
     call_parser.add_argument("args", nargs="?", default="{}", type=json.loads)
@@ -123,6 +150,8 @@ def main(argv=None):
         response = client.call("stop", on_event=show)
     elif command == "log":
         response = client.call("get_log")
+    elif command == "monitor":
+        return set_monitor(client, options.action)
     else:
         response = client.call(options.cmd, options.args, on_event=show)
 

@@ -20,6 +20,12 @@ public interface IHost
     void ApplyLoudness();
     /// Import voice files (as dropping them on the window does).
     void ImportModels(IReadOnlyList<string> paths);
+    /// Listen on the monitor, or mute it (as the monitor shortcut does).
+    void SetMonitorListening(bool listening);
+    /// Let go of the monitor shortcut while a new one is being pressed, then take it back.
+    void PauseHotkey(bool paused);
+    /// The monitor shortcut could not be registered: another app has it.
+    bool HotkeyTaken { get; }
     XamlRoot? XamlRoot { get; }
     nint Hwnd { get; }
 }

@@ -688,7 +688,8 @@ fn audio_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
             &app.monitor_labels,
             monitor_index,
             Message::SelectMonitor,
-        ));
+        ))
+        .add(monitor_listen_item(state));
 
     let rate = state
         .samplerate
@@ -713,6 +714,33 @@ fn audio_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         cleanup_section(app, state),
         reset_row(fl!("reset-cleanup"), "cleanup"),
     ])
+}
+
+/// Listening on the monitor (muted live), and the command that flips it for a desktop keyboard
+/// shortcut: Wayland lets no app take keys from the others, so the shortcut is the desktop's own.
+fn monitor_listen_item<'a>(state: &'a State) -> Element<'a, Message> {
+    let space = cosmic::theme::spacing();
+    let has_monitor = state.settings.monitor_device.is_some();
+    let toggle = widget::toggler(!state.settings.monitor_muted).on_toggle_maybe(
+        has_monitor.then_some(|listening: bool| Message::Toggle(Toggle::MonitorMuted, !listening)),
+    );
+    let copy = widget::button::standard(fl!("monitor-command-copy"))
+        .leading_icon(widget::icon::from_name("edit-copy-symbolic"))
+        .on_press(Message::CopyMonitorCommand);
+    settings::item::builder(fl!("monitor-listen"))
+        .description(if has_monitor {
+            fl!("monitor-listen-detail")
+        } else {
+            fl!("monitor-listen-no-device")
+        })
+        .control(
+            widget::row::with_capacity(2)
+                .push(copy)
+                .push(toggle)
+                .spacing(space.space_s)
+                .align_y(Alignment::Center),
+        )
+        .into()
 }
 
 /// What is done to the sound on its way through: noise reduction on the mic, treble softening on the voice.

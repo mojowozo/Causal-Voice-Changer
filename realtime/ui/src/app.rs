@@ -219,6 +219,7 @@ pub enum Toggle {
     SoftenTreble,
     OutputLpf,
     VowelSmoothing,
+    MonitorMuted,
 }
 
 impl Toggle {
@@ -229,6 +230,7 @@ impl Toggle {
             Toggle::SoftenTreble => "soften_treble",
             Toggle::OutputLpf => "output_lpf",
             Toggle::VowelSmoothing => "vowel_smoothing",
+            Toggle::MonitorMuted => "monitor_muted",
         }
     }
 }
@@ -314,6 +316,8 @@ pub enum Message {
     Reset(&'static str),
     ReloadModels,
     ReloadDevices,
+    /// Copy the command that flips the monitor, for a desktop keyboard shortcut.
+    CopyMonitorCommand,
     PickAudioFile,
     PickRecordingFolder,
     Picked(PickTarget, Option<String>),
@@ -825,6 +829,12 @@ impl cosmic::Application for App {
             }
             Message::ReloadDevices => {
                 self.send("reload_devices", json!({}));
+            }
+            Message::CopyMonitorCommand => {
+                if let Some(command) = engine::monitor_toggle_command() {
+                    self.status = fl!("monitor-command-copied");
+                    return cosmic::iced::clipboard::write(command);
+                }
             }
             Message::PickAudioFile => {
                 return pick(PickTarget::AudioFile, fl!("pick-audio-file"));
