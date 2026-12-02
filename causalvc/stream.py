@@ -33,6 +33,11 @@ from causalvc.voice import encoder_path
 from causalvc.pitch_causal import load_pitch
 
 DELAY = 5  # 100 Hz frames between the newest input and the newest output
+#: With the 100 Hz encoder, frames of delay beyond the pitch tracker's lookahead. Its 64 ms window needs 32 ms past a
+#: frame's centre and the stream holds (delay + 1) x 10 ms past the newest final frame's centre, so 2 frames leave the
+#: last 2 ms of the window to mirror padding (Hann weight under 1%): measured on EARS reading and singing, F0 moves
+#: 0.13 cents on average, no voicing decision changes, and the output is as close to the source as with 3 (10 ms more).
+PITCH_EDGE_FRAMES = 2
 HIST = 128  # frames of features kept for the decoder
 GEN = 32  # frames of context the waveform generator is given
 F0_RANGE = (32.0, 1400.0)  # Hz: sub-50 Hz vocal fry up to high soprano/whistle
@@ -378,7 +383,7 @@ class StreamingVC:
         self.tone_ref = torch.tensor(ckpt.get("tone_ref") or REF_TONE, dtype=torch.float32, device=device)  # what the tone lift aims for
         # glide="next" slides the excitation pitch to the following frame's value, so it runs one frame behind
         self.hop100 = getattr(self.enc, "hop", 320) == 160
-        self.base_delay = (self.pitch.lookahead + 3) if self.hop100 else DELAY
+        self.base_delay = (self.pitch.lookahead + PITCH_EDGE_FRAMES) if self.hop100 else DELAY
         self.late = int(self.dec.source.glide == "next")
         self.delay = self.base_delay + self.dec.lookahead + self.late  # frames between the newest input and the newest output
         if self.hop100:
