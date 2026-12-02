@@ -225,6 +225,7 @@ def main() -> None:
     argv += ["--aa-ups-only"] if base.get("aa_ups_only") else []
     argv += ["--aa-res-min-hz", str(base["aa_res_min_hz"])] if base.get("aa_res_min_hz") else []
     argv += ["--aa-ups-min-hz", str(base["aa_ups_min_hz"])] if base.get("aa_ups_min_hz") else []
+    argv += ["--aa-ups-keep-hz", str(base["aa_ups_keep_hz"])] if base.get("aa_ups_keep_hz") else []
     argv += ["--vocoder", "spec", "--spec-ch", str(base["spec_ch"]), "--spec-blocks", str(base["spec_blocks"]), "--spec-sr", str(base.get("spec_sr", 48000)),
                                       "--spec-lifter-ms", str(base.get("spec_lifter_ms", 0.0)),
                                       "--spec-minphase-ms", str(base.get("spec_minphase_ms", 0.0)),
@@ -244,8 +245,10 @@ def main() -> None:
     argv += ["--vowel-breath"] if base.get("vowel_breath") and a.decorr else []  # it rides on --decorr's second render
     argv += ["--breath-from", str(base["breath_from"])] if breathy and base.get("breath_from", 4000.0) != 4000.0 else []
     argv += ["--breath-bands", base["breath_bands"]] if base.get("aper") and base.get("breath_bands", "coarse") != "coarse" else []
-    argv += ["--breath-cap", str(base["breath_cap"])] if breathy and base.get("breath_cap") and (base.get("aper") or a.decorr) else []
+    argv += ["--breath-cap", str(base["breath_cap"])] if breathy and base.get("breath_cap") and a.decorr else []  # needs --decorr
     argv += ["--crossfade"] if base.get("aper") and base.get("crossfade") else []
+    argv += ["--steady-breath"] if base.get("aper") and base.get("steady_breath") else []  # else the voice follows the input's breath
+    argv += ["--breath-flat", str(base["breath_flat"])] if breathy and base.get("breath_flat") and a.decorr else []
     base_reg = (25.0 if base.get("expressive") else 0.0) if a.base_reg is None else a.base_reg
     argv += ["--base-reg", str(base_reg)] if base_reg > 0 else []
     argv += ["--bf16"] if a.bf16 else []
