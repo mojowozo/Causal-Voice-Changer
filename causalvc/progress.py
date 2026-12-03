@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+from collections import deque
 
 FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 COLOURS = (196, 202, 208, 214, 220, 190, 118, 48, 51, 45, 39, 63, 99, 135, 171, 207)
@@ -36,19 +37,11 @@ class Progress:
             except (UnicodeError, LookupError):
                 self.frames = "|/-\\"
         self.t0 = self.drawn = time.time()
-        self.paused = 0.0  # time spent outside training (saving, writing samples)
         self.frame = 0
         # CAUSALVC_PROGRESS_SECONDS: when not on a terminal, print by time instead of every `every` steps (for a GUI)
         self.seconds = float(os.environ.get("CAUSALVC_PROGRESS_SECONDS", 0) or 0)
-        self.step_times: list[float] = []
+        self.step_times: deque[float] = deque([])
         self.last_step_time = time.time() # last step's time
-
-    def pause(self):
-        self._pause = time.time()
-
-    def resume(self):
-        self.paused += time.time() - self._pause
-        self.last_step_time = time.time()
 
     def line(self, step: int, extra: str = "") -> str:
         elapsed = time.time() - self.t0
@@ -66,8 +59,8 @@ class Progress:
         now = time.time()
 
         # average times over 20 steps
-        if len(self.step_times) > 20:
-            self.step_times.pop(0)
+        if len(self.step_times) >= 20:
+            self.step_times.popleft()
 
         self.step_times.append(now - self.last_step_time)
         self.last_step_time = now
