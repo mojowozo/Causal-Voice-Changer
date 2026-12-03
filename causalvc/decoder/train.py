@@ -1281,7 +1281,6 @@ def main(on_save=None) -> None:
             shown, log = " ".join(f"{a} {b:.3f}" for a, b in log.items()), {}
         prog.update(step, shown)
         if step % args.save_every == 0 or step == args.steps or stop["now"]:
-            prog.pause()
             ck = {
                 "generator": gen.state_dict(), "discriminator": disc.state_dict(),
                 "opt_g": opt_g.state_dict(), "opt_d": opt_d.state_dict(), "step": step,
@@ -1304,7 +1303,6 @@ def main(on_save=None) -> None:
             if not args.mel_cond and sample_pairs and not stop["now"]:
                 write_samples(out / "decoder.pt", out / "samples" / f"step_{step // 1000:04d}k", sample_pairs, dev)
             gen.train()
-            prog.resume()
             prog.note(f"saved {out / 'decoder.pt'} at step {step}")
             if stop["now"]:
                 stop_file.unlink(missing_ok=True)
