@@ -230,6 +230,16 @@ class AntiAliasedDecoderTest(unittest.TestCase):
                     for flag in ("--breath-cap", "--breath-flat", "--vowel-breath"):
                         self.assertNotIn(flag, argv3)
 
+            # A v4.5 base (keep 5300, no taps): the voice trains with the base's filter; the app tightens it at load.
+            base_args = json.loads((base_dir / "args.json").read_text())
+            (base_dir / "args.json").write_text(json.dumps({**base_args, "aa_ups_keep_hz": 5300}))
+            with patch.object(build, "make_index"), patch("causalvc.decoder.train.main", side_effect=fake_train_main):
+                build.sys.argv = ["build.py", "--name", "TestV45", "--audio", str(audio), "--base", str(base_dir), "--restart"]
+                build.main()
+            argv4 = captured["argv"]
+            self.assertEqual(argv4[argv4.index("--aa-ups-keep-hz") + 1], "5300")
+            self.assertNotIn("--aa-ups-taps", argv4)
+
     def test_aa_filter_3_oversamples_pre_upsampler_snakes_and_takes_a_v5_base(self):
         from causalvc.decoder.train import own_key
 
@@ -394,6 +404,52 @@ class AntiAliasedDecoderTest(unittest.TestCase):
         self.assertEqual(set(narrow.state_dict()), set(wide.state_dict()))  # same weights: --init from force or long works
         with self.assertRaises(AssertionError):
             Decoder(2, **{**cfg, "aa_ups_only": False, "aa_ups_min_hz": 0}, aa_ups_keep_hz=5700)
+
+    def test_aa_ups_taps_sharpens_only_the_widened_upsampler_and_retunes_at_load(self):
+        from causalvc.decoder.model import tighter_ups_filter
+
+        def response(up, rate):
+            h = up.lpf.weight[0, 0]
+            g = torch.fft.rfft(h, n=8192).abs()
+            fr = torch.fft.rfftfreq(8192, 1.0 / rate)
+            return lambda hz: 20 * torch.log10(g[(fr - hz).abs().argmin()] / g[0]).item()
+
+        cfg = dict(channels=64, dim=48, bands=4, glide="next", exc="bandlimit", smooth_in="p", content_hz=100,
+                   antialias=True, aa_filter=2, aa_ups_only=True, aa_ups_min_hz=24000)
+        v45 = Decoder(2, **cfg, aa_ups_keep_hz=5300)
+        sharp = Decoder(2, **cfg, aa_ups_keep_hz=4800, aa_ups_taps=128)
+        self.assertEqual(v45.ups[2].lpf.weight.shape[-1], 64)
+        self.assertEqual(sharp.ups[2].lpf.weight.shape[-1], 128)
+        self.assertEqual(sharp.ups[3].lpf.weight.shape[-1], v45.ups[3].lpf.weight.shape[-1])  # 24 -> 48 kHz unchanged
+        self.assertTrue(torch.equal(sharp.ups[3].lpf.weight, v45.ups[3].lpf.weight))
+        r = response(sharp.ups[2], 24000)
+        self.assertGreater(r(4500), -0.5)  # F4 kept
+        self.assertLess(r(5200), -45.0)  # 6000 - k * f0 images of a high voice blocked
+        self.assertLess(response(v45.ups[2], 24000)(5200), 0.0)
+        self.assertGreater(response(v45.ups[2], 24000)(5200), -3.0)  # v4.5's own filter lets 5.2 kHz through
+        self.assertEqual(set(v45.state_dict()), set(sharp.state_dict()))  # filters aren't stored: weights load as they are
+        with self.assertRaises(AssertionError):
+            Decoder(2, **cfg, aa_ups_taps=128)  # taps need keep
+
+        # The app's retune of a v4.5 voice equals a decoder built with the tighter filter.
+        self.assertEqual(tighter_ups_filter(5300), (5000, 128))
+        self.assertIsNone(tighter_ups_filter(5300, 128))  # already has its own taps
+        self.assertIsNone(tighter_ups_filter(4800))
+        self.assertIsNone(tighter_ups_filter(0))
+        built = Decoder(2, **cfg, aa_ups_keep_hz=5000, aa_ups_taps=128)
+        v45.set_ups_filter(*tighter_ups_filter(5300))
+        for a, b in zip(v45.ups, built.ups):
+            self.assertEqual(a.lpf is None, b.lpf is None)
+            if a.lpf is not None:
+                self.assertTrue(torch.equal(a.lpf.weight, b.lpf.weight))
+        self.assertEqual((v45.aa_ups_keep_hz, v45.aa_ups_taps), (5000, 128))
+        with self.assertRaises(AssertionError):
+            v45.set_ups_filter(2000, 128)  # widens nothing: refused, not silently recorded
+
+        # Voices built before and after the tighter filter count as the same family when merging.
+        from causalvc.decoder.filters import effective_cfg
+        self.assertEqual(effective_cfg({**cfg, "aa_ups_keep_hz": 5300}), effective_cfg({**cfg, "aa_ups_keep_hz": 5000, "aa_ups_taps": 128}))
+        self.assertEqual(effective_cfg({**cfg, "aa_ups_keep_hz": 4800, "aa_ups_taps": 128})["aa_ups_keep_hz"], 4800)
 
     def test_flat_pitch_keeps_only_steady_voiced_frames(self):
         from causalvc.decoder.train import flat_pitch

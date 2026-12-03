@@ -11,9 +11,12 @@ reconstructs the last part of the crop from them.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import os
 import random
+import shutil
 import signal
 from pathlib import Path
 
@@ -72,6 +75,26 @@ def generator_groups(gen: nn.Module, args) -> list[dict]:
     ]
 
 
+def fused_adamw_ok(dev) -> bool:
+    """Fused AdamW (the whole update in one kernel) on NVIDIA GPUs; the plain one on CPUs, AMD's ROCm builds and ZLUDA."""
+    return ("cuda" in str(dev) and torch.cuda.is_available() and not getattr(torch.version, "hip", None)
+            and not torch.cuda.get_device_name(dev).endswith("[ZLUDA]"))
+
+
+def add_anchor_grad(params: list[torch.Tensor], refs: list[torch.Tensor], weight: float, numel: int) -> torch.Tensor:
+    """L2-SP: adds the gradient of weight * sum((p - p0)^2) / numel to each parameter's .grad (made when missing), in a
+    few batched kernels instead of an autograd graph over every tensor. Returns the unweighted penalty, for the log."""
+    with torch.no_grad():
+        diffs = torch._foreach_sub(params, refs)
+        grads = []
+        for p in params:
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+            grads.append(p.grad)
+        torch._foreach_add_(grads, diffs, alpha=2.0 * weight / numel)
+        return torch.stack(torch._foreach_norm(diffs)).pow(2).sum() / numel
+
+
 def smooth_f0_batch(f0: torch.Tensor) -> torch.Tensor:
     """stream.smooth_f0 over a batch [B, T] (each row from a fresh state), for training on the pitch the runtime feeds."""
     cur = f0.new_zeros(f0.shape[0])
@@ -107,12 +130,93 @@ EXPRESSIVE_TAGS = (
 )
 
 
+UNCOMPRESSED = frozenset({"PCM_16", "PCM_24", "PCM_32", "FLOAT", "DOUBLE"})
+
+
+def write_48k_mono(src: str, dst: Path, chunk_s: float = 30.0) -> int:
+    """Channel 0 of `src` (as training reads it) at 48 kHz, written to `dst` as a float RF64 file; returns its length
+    in samples. Resampled in chunks so a long recording never sits in memory whole: each chunk starts on a whole
+    resampling period and gets 50 ms of context on both sides, so the samples match resampling the file at once."""
+    with sf.SoundFile(src) as f:
+        sr = f.samplerate
+        g = math.gcd(sr, SR)
+        unit_in, unit_out = sr // g, SR // g
+        ctx = unit_in * math.ceil(0.05 * sr / unit_in)
+        chunk = unit_in * max(1, int(chunk_s * sr) // unit_in)
+        buf, base, start, total = np.zeros(0, np.float32), 0, 0, 0
+        part = dst.with_name(f".{dst.name}.{os.getpid()}.part")
+        try:
+            with sf.SoundFile(str(part), "w", SR, 1, subtype="FLOAT", format="RF64") as o:
+                def emit(end: int) -> None:  # the output for input samples [start, end)
+                    nonlocal start, total
+                    a, b = max(0, start - ctx), min(base + len(buf), end + ctx)
+                    x = buf[a - base : b - base]
+                    y = x if sr == SR else torchaudio.functional.resample(torch.from_numpy(x), sr, SR).numpy()
+                    left, n = (start - a) // unit_in * unit_out, -(-(end - start) * SR // sr)
+                    o.write(y[left : left + n])
+                    total += len(y[left : left + n])
+                    start = end
+
+                for block in f.blocks(blocksize=chunk, dtype="float32", always_2d=True):
+                    buf = np.concatenate([buf, block[:, 0]])
+                    while base + len(buf) >= start + chunk + ctx:
+                        emit(start + chunk)
+                        drop = max(0, start - ctx) - base
+                        buf, base = buf[drop:], base + drop
+                end = base + len(buf)
+                while start < end:
+                    emit(min(start + chunk, end))
+            part.replace(dst)
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
+    return total
+
+
+def cache_audio_48k(files: list[str], cache_dir: Path) -> dict[str, str]:
+    """For a voice build: 48 kHz WAV copies of the training files that aren't 48 kHz WAV already (MP3, FLAC, 44.1 kHz...),
+    made once, so each crop is a plain read instead of a decode and a resample. Returns {file: copy}; a file that
+    can't be converted, or wouldn't fit while keeping 2 GB of the disk free, is read as it is."""
+    todo = []
+    for p in files:
+        try:
+            info = sf.info(p)
+        except Exception:
+            continue
+        if not (info.format == "WAV" and info.samplerate == SR and info.subtype in UNCOMPRESSED):
+            todo.append((p, info))
+    if not todo:
+        return {}
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    print(f"preparing {len(todo)} audio file(s) as 48 kHz WAV for faster training (once per build)", flush=True)
+    copies = {}
+    for i, (p, info) in enumerate(todo):
+        st = Path(p).stat()
+        key = hashlib.sha1(f"{Path(p).resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:16]
+        dst = cache_dir / f"{key}.wav"
+        if not dst.is_file():
+            if shutil.disk_usage(cache_dir).free < int(info.duration * SR * 4) + (2 << 30):
+                print("  not enough free disk space for the rest: reading them as they are", flush=True)
+                break
+            try:
+                write_48k_mono(p, dst)
+            except Exception as e:
+                print(f"  could not convert {Path(p).name} ({e}); reading it as it is", flush=True)
+                continue
+        copies[p] = str(dst)
+        if (i + 1) % 25 == 0 or i + 1 == len(todo):
+            print(f"  {i + 1}/{len(todo)} ready", flush=True)
+    return copies
+
+
 class Crops(torch.utils.data.Dataset):
     """A random speaker, a random file, a random crop, resampled to 48 kHz."""
 
     def __init__(self, spk: dict[str, list[str]], seconds: float, steps: int, only: list[str] | None = None,
-                 silence_share: float = 0.0, prefer_share: float = 0.2):
+                 silence_share: float = 0.0, prefer_share: float = 0.2, audio_cache: Path | None = None):
         self.names, self.spk, self.seconds, self.steps = list(spk), spk, seconds, steps
+        # Voice builds read 48 kHz WAV copies of compressed or other-rate files (masks below stay keyed by the original).
+        self.read = cache_audio_48k([p for n in only for p in spk[n]], audio_cache) if only and audio_cache else {}
         self.silence_share = silence_share
         self.pick = [self.names.index(n) for n in only] if only else list(range(len(self.names)))
         # During base training, oversample expressive / high-pitch / whisper / laugh EARS clips so 35-1000 Hz
@@ -145,6 +249,7 @@ class Crops(torch.utils.data.Dataset):
                 return torch.zeros(n), s
             # Release-into-silence crop: speech that fades cleanly to exact 0 halfway through the clip.
             path = random.choice(self.spk[self.names[s]])
+            path = self.read.get(path, path)
             info = sf.info(path)
             want = int(self.seconds * info.samplerate)
             wav, sr = sf.read(path, start=random.randint(0, max(0, info.frames - want)), frames=want, dtype="float32", always_2d=True)
@@ -165,7 +270,7 @@ class Crops(torch.utils.data.Dataset):
             exp = self.expressive.get(name)
             pool = exp if exp and random.random() < 0.40 else self.spk[name]
             path = random.choice(pool)
-            info = sf.info(path)
+            info = sf.info(self.read.get(path, path))
             want = int(self.seconds * info.samplerate)
             start = random.randint(0, max(0, info.frames - want))
             pref = self.prefer.get(str(path))
@@ -179,7 +284,7 @@ class Crops(torch.utils.data.Dataset):
                     if not mask[a:b].any():
                         break
                     start = random.randint(0, max(0, info.frames - want))
-            wav, sr = sf.read(path, start=start, frames=want, dtype="float32", always_2d=True)
+            wav, sr = sf.read(self.read.get(path, path), start=start, frames=want, dtype="float32", always_2d=True)
             wav = torch.from_numpy(wav[:, 0])
             if sr != SR:
                 wav = torchaudio.functional.resample(wav, sr, SR)
@@ -708,6 +813,8 @@ def main(on_save=None) -> None:
                     "rate is at least this (48000: ups[3] alone, cutoff 11.4 kHz, above the voice band)")
     ap.add_argument("--aa-ups-keep-hz", type=int, default=0, help="with --aa-ups-only: each low-passed upsampler passes "
                     "at least up to this (5700: the 6 -> 24 kHz one keeps F3/F4 and blocks only the 6-12 kHz images)")
+    ap.add_argument("--aa-ups-taps", type=int, default=0, help="with --aa-ups-keep-hz: the length of each widened upsampler's "
+                    "filter (0: the default 48-64 taps; 128 gives a sharp edge, e.g. 4800 is below -50 dB from 5.2 kHz)")
     ap.add_argument("--seed", type=int, default=None, help="optional RNG seed for deterministic crop order in controlled A/B runs")
     ap.add_argument("--soft-act", type=float, default=0.0, help="smooth C^inf LeakyReLU sharpness beta (e.g. 2.0): strictly monotonic "
                     "(no periodic overtones), native PyTorch/cuDNN on Windows, and weight-compatible with v4")
@@ -748,6 +855,8 @@ def main(on_save=None) -> None:
         ap.error("--crossfade needs --aper")
     if args.aa_ups_keep_hz < 0 or (args.aa_ups_keep_hz and not args.aa_ups_only):
         ap.error("--aa-ups-keep-hz needs --aa-ups-only")
+    if args.aa_ups_taps < 0 or (args.aa_ups_taps and not args.aa_ups_keep_hz):
+        ap.error("--aa-ups-taps needs --aa-ups-keep-hz")
     if args.steady_breath and (not args.aper or args.crossfade):
         ap.error("--steady-breath needs --aper, and not --crossfade")
     if args.aa_ups_only and not (args.antialias and args.aa_filter == 2):
@@ -830,6 +939,7 @@ def main(on_save=None) -> None:
         **(({"aa_res_min_hz": args.aa_res_min_hz}) if args.aa_res_min_hz else {}),
         **(({"aa_ups_min_hz": args.aa_ups_min_hz}) if args.aa_ups_min_hz else {}),
         **(({"aa_ups_keep_hz": args.aa_ups_keep_hz}) if args.aa_ups_keep_hz else {}),
+        **(({"aa_ups_taps": args.aa_ups_taps}) if args.aa_ups_taps else {}),
         **(({"vocoder": "spec", "spec_ch": args.spec_ch, "spec_blocks": args.spec_blocks, "spec_sr": args.spec_sr,
                 **({"spec_lifter_ms": args.spec_lifter_ms} if args.spec_lifter_ms else {}),
                 **({"spec_minphase_ms": args.spec_minphase_ms} if args.spec_minphase_ms else {}),
@@ -838,8 +948,13 @@ def main(on_save=None) -> None:
     }
     gen, disc, mel_loss = Decoder(len(spk), **cfg).to(dev), Discriminators(args.disc).to(dev), MelLoss(f_max=f_max).to(dev)
     print(f"generator {sum(p.numel() for p in gen.parameters()) / 1e6:.1f}M params", flush=True)
-    opt_g = torch.optim.AdamW(generator_groups(gen, args), args.lr, betas=(0.8, 0.99))
-    opt_d = torch.optim.AdamW(disc.parameters(), args.lr, betas=(0.8, 0.99))
+    fused = {"fused": True} if fused_adamw_ok(dev) else {}
+    try:
+        opt_g = torch.optim.AdamW(generator_groups(gen, args), args.lr, betas=(0.8, 0.99), **fused)
+        opt_d = torch.optim.AdamW(disc.parameters(), args.lr, betas=(0.8, 0.99), **fused)
+    except (RuntimeError, TypeError):
+        opt_g = torch.optim.AdamW(generator_groups(gen, args), args.lr, betas=(0.8, 0.99))
+        opt_d = torch.optim.AdamW(disc.parameters(), args.lr, betas=(0.8, 0.99))
     step = 0
     saved_ema = None
     if args.resume and last.exists():
@@ -927,7 +1042,8 @@ def main(on_save=None) -> None:
     for _ in range(step):
         sch_g.step(), sch_d.step()
 
-    base_anchor: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
+    anchor_params: list[torch.nn.Parameter] = []
+    anchor_refs: list[torch.Tensor] = []
     anchor_numel = 0
     if args.base_reg > 0 and (args.init or (args.resume and args.only)):
         ref_path = args.init
@@ -939,17 +1055,18 @@ def main(on_save=None) -> None:
                 if pname.startswith(("speaker.", "pre_cond.", "post.")) or ".cond." in pname:
                     continue
                 if pname in ref_gen and ref_gen[pname].shape == param.shape:
-                    base_anchor.append((param, ref_gen[pname].detach().float().clone()))
+                    anchor_params.append(param)
+                    anchor_refs.append(ref_gen[pname].detach().to(dtype=param.dtype).clone())
                     anchor_numel += param.numel()
             del ref_gen
             if anchor_numel:
-                print(f"L2-SP base anchor active on {len(base_anchor)} shared tensors ({anchor_numel / 1e6:.1f}M params, weight={args.base_reg})", flush=True)
+                print(f"L2-SP base anchor active on {len(anchor_params)} shared tensors ({anchor_numel / 1e6:.1f}M params, weight={args.base_reg})", flush=True)
 
     silence_share = (0.06 if args.expressive else 0.0) if args.silence_share < 0 else args.silence_share
     loader_gen = torch.Generator().manual_seed(args.seed) if args.seed is not None else None
     loader = torch.utils.data.DataLoader(
         Crops(spk, args.seconds, args.steps * args.batch, args.only, silence_share=silence_share,
-              prefer_share=args.prefer_share), batch_size=args.batch,
+              prefer_share=args.prefer_share, audio_cache=out / "audio48"), batch_size=args.batch,
         num_workers=args.workers, drop_last=True, persistent_workers=True,
         worker_init_fn=_seeded_worker if args.seed is not None else _quiet_worker, generator=loader_gen,
     )
@@ -1124,10 +1241,6 @@ def main(on_save=None) -> None:
                 loss_sil = (fake_f.abs().mean(-1) * silent_mask).sum() / silent_mask.sum().clamp_min(1.0)
                 loss_g = loss_g + 40.0 * loss_sil
                 log["sil"] = log.get("sil", 0.0) + loss_sil.item() / 100
-        if base_anchor:
-            loss_reg = sum((p.float() - p0).pow(2).sum() for p, p0 in base_anchor) / anchor_numel
-            loss_g = loss_g + args.base_reg * loss_reg
-            log["reg"] = log.get("reg", 0.0) + loss_reg.item() / 100
         if args.energy_loss:
             loss_en = energy_loss(fake, real)
             loss_g = loss_g + args.energy_loss * loss_en
@@ -1151,6 +1264,9 @@ def main(on_save=None) -> None:
                 log["creak"] = log.get("creak", 0.0) + creak / 100  # share of the compared frames that are creak
         opt_g.zero_grad(set_to_none=True)
         loss_g.backward()
+        if anchor_params:  # the L2-SP pull toward the base, added straight to the gradients
+            loss_reg = add_anchor_grad(anchor_params, anchor_refs, args.base_reg, anchor_numel)
+            log["reg"] = log.get("reg", 0.0) + loss_reg.item() / 100
         disc.requires_grad_(True)
         opt_g.step()
         if ema is not None:
@@ -1194,6 +1310,9 @@ def main(on_save=None) -> None:
                 stop_file.unlink(missing_ok=True)
                 prog.note(f"stopped at step {step} of {args.steps}; run the same command again to resume")
                 break
+    if step >= args.steps and (out / "audio48").is_dir():  # a finished build's audio copies (kept while it can resume)
+        del loader  # its workers close the files first
+        shutil.rmtree(out / "audio48", ignore_errors=True)
 
 
 if __name__ == "__main__":

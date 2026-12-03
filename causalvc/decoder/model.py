@@ -18,6 +18,8 @@ import torch.utils.checkpoint
 import torchaudio
 from torch.nn.utils.parametrizations import weight_norm
 
+from causalvc.decoder.filters import TIGHTER_UPS_FILTER, tighter_ups_filter  # noqa: F401 (re-exported)
+
 SR = 48000
 FRAME = 480  # samples per 100 Hz frame
 
@@ -235,11 +237,13 @@ class CUp(nn.Module):
     zero extra LPF delay); `antialias=True` on transposed convs applies a stride-scaled Fejér-Riesz LPF."""
 
     def __init__(self, cin: int, cout: int, stride: int, antialias: bool = False, linear: bool = False, strong: bool = False,
-                 keep: float = 0.0):
+                 keep: float = 0.0, taps: int = 0):
         """`keep` (strong filter only): the low-pass passes at least this share of the output Nyquist, so a
-        4x upsampler can keep its first image band (3-5.7 kHz from 6 kHz) and block only the ones above."""
+        4x upsampler can keep its first image band (3-5.7 kHz from 6 kHz) and block only the ones above.
+        `taps` (with `keep`): the filter's length, for a sharper edge than the default (0: max(48, 16 * stride))."""
         super().__init__()
         assert 0.0 <= keep < 1.0 and (not keep or (antialias and strong and not linear))
+        assert taps >= 0 and (not taps or keep)
         self.stride = stride
         self.linear = bool(linear)
         if self.linear:
@@ -254,7 +258,7 @@ class CUp(nn.Module):
             if not antialias:
                 self.lpf = None
             elif strong:  # see STRONG_AA
-                self.lpf = CausalLPF(cout, max(0.95 / float(stride), keep), taps=max(48, 16 * stride), beta=14.0)
+                self.lpf = CausalLPF(cout, max(0.95 / float(stride), keep), taps=taps or max(48, 16 * stride), beta=14.0)
             else:
                 self.lpf = CausalLPF(cout, 1.0 / float(stride), taps=max(16, 6 * stride), beta=7.0)
 
@@ -872,6 +876,7 @@ class Decoder(nn.Module):
         aa_res_min_hz: int = 0,
         aa_ups_min_hz: int = 0,
         aa_ups_keep_hz: int = 0,
+        aa_ups_taps: int = 0,
         vocoder: str = "hifigan",
         spec_ch: int = 64,
         spec_blocks: int = 8,
@@ -904,6 +909,10 @@ class Decoder(nn.Module):
         # whose own cutoff is already higher (24 -> 48 kHz: 11.4 kHz) is unchanged.
         self.aa_ups_keep_hz = int(aa_ups_keep_hz)
         assert not self.aa_ups_keep_hz or self.aa_ups_only, "aa_ups_keep_hz needs aa_ups_only"
+        # With aa_ups_keep_hz: the length of the filter on each upsampler that keep widens (0: the default 48-64 taps).
+        # 128 gives a sharp edge: 4800 passes 4.5 kHz whole and is below -50 dB from 5.2 kHz (ADR 0002).
+        self.aa_ups_taps = int(aa_ups_taps)
+        assert self.aa_ups_taps >= 0 and (not self.aa_ups_taps or self.aa_ups_keep_hz), "aa_ups_taps needs aa_ups_keep_hz"
         assert not self.aa_ups_only or (self.antialias and self.aa_filter == 2), "--aa-ups-only needs --antialias --aa-filter 2"
         assert self.aa_res_min_hz >= 0 and (not self.aa_res_min_hz or (self.antialias and self.aa_filter == 2)), (
             "--aa-res-min-hz needs --antialias --aa-filter 2"
@@ -1000,7 +1009,9 @@ class Decoder(nn.Module):
                          and SR // (remaining // r) >= self.aa_ups_min_hz)
                 out_rate = SR // (remaining // r)
                 keep = min(0.95, self.aa_ups_keep_hz / (out_rate / 2)) if (aa_up and self.aa_ups_keep_hz) else 0.0
-                self.ups.append(CUp(ch, ch // 2, r, antialias=aa_up, linear=lin_up, strong=aa_filter >= 2, keep=keep))
+                widened = keep > 0.95 / r  # keep sets this one's cutoff (24 -> 48 kHz keeps its own, higher one)
+                self.ups.append(CUp(ch, ch // 2, r, antialias=aa_up, linear=lin_up, strong=aa_filter >= 2, keep=keep,
+                                    taps=self.aa_ups_taps if widened else 0))
                 ch, remaining = ch // 2, remaining // r
                 self.stage_rates.append(SR // remaining)
                 self.stage_rem.append(remaining)
@@ -1059,6 +1070,22 @@ class Decoder(nn.Module):
         lf = torch.log2(f0.float().clamp_min(32.0) / 200.0) * active
         v = active if voicing is None else (voicing.float().clamp(0.0, 1.0) * active)
         return torch.stack([lf, v], dim=-1)
+
+    def set_ups_filter(self, keep_hz: int, taps: int) -> None:
+        """Rebuild the filter of every upsampler that aa_ups_keep_hz widens, as if built with keep_hz and taps. The
+        filters are fixed (not stored in checkpoints), so a voice's weights load unchanged; a stream must be
+        (re)started after this. Used by the realtime app to tighten v4.5 voices' 6 -> 24 kHz filter (ADR 0002)."""
+        assert self.aa_ups_keep_hz and keep_hz > 0 and taps > 0, "only for a decoder built with aa_ups_keep_hz"
+        rebuilt = 0
+        for up, out_rate in zip(self.ups, self.stage_rates):
+            keep = min(0.95, keep_hz / (out_rate / 2))
+            if up.lpf is None or up.linear or keep <= 0.95 / up.stride:
+                continue
+            w = up.lpf.weight
+            up.lpf = CausalLPF(up.lpf.channels, keep, taps=taps, beta=14.0).to(device=w.device, dtype=w.dtype)
+            rebuilt += 1
+        assert rebuilt, f"keep {keep_hz} Hz widens no upsampler"
+        self.aa_ups_keep_hz, self.aa_ups_taps = int(keep_hz), int(taps)
 
     @staticmethod
     def tone_gate(loud: torch.Tensor) -> torch.Tensor:

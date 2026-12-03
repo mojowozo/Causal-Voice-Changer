@@ -225,7 +225,11 @@ def main() -> None:
     argv += ["--aa-ups-only"] if base.get("aa_ups_only") else []
     argv += ["--aa-res-min-hz", str(base["aa_res_min_hz"])] if base.get("aa_res_min_hz") else []
     argv += ["--aa-ups-min-hz", str(base["aa_ups_min_hz"])] if base.get("aa_ups_min_hz") else []
-    argv += ["--aa-ups-keep-hz", str(base["aa_ups_keep_hz"])] if base.get("aa_ups_keep_hz") else []
+    # The base's own filter, also on v4.5: the app tightens it when it loads the voice (causalvc.decoder.filters).
+    # Training with the tighter one lets the stage after it refill the band it cuts, mirror images included.
+    keep, taps = base.get("aa_ups_keep_hz") or 0, base.get("aa_ups_taps") or 0
+    argv += ["--aa-ups-keep-hz", str(keep)] if keep else []
+    argv += ["--aa-ups-taps", str(taps)] if taps else []
     argv += ["--vocoder", "spec", "--spec-ch", str(base["spec_ch"]), "--spec-blocks", str(base["spec_blocks"]), "--spec-sr", str(base.get("spec_sr", 48000)),
                                       "--spec-lifter-ms", str(base.get("spec_lifter_ms", 0.0)),
                                       "--spec-minphase-ms", str(base.get("spec_minphase_ms", 0.0)),

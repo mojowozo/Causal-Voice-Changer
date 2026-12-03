@@ -26,6 +26,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 from causalvc import voice as voice_files
+from causalvc.decoder.filters import effective_cfg
 
 
 class MergeError(ValueError):
@@ -82,7 +83,8 @@ def family(path) -> str | None:
     except (OSError, zipfile.BadZipFile, KeyError, StopIteration, pickle.UnpicklingError, EOFError,
             AttributeError, MergeError, ValueError):
         return None
-    layout = {"cfg": data.get("cfg"), "weights": sorted(data["generator"]), "parts": parts}
+    # v4.5 voices built before and after the tighter filter run the same way, so they merge (decoder.filters).
+    layout = {"cfg": effective_cfg(data.get("cfg")), "weights": sorted(data["generator"]), "parts": parts}
     return hashlib.sha1(json.dumps(layout, sort_keys=True, default=str).encode()).hexdigest()[:12]
 
 
@@ -167,6 +169,8 @@ def merge(voices: list[tuple[Path, float]], target, name: str, settings: bytes |
     generator = {key: sums[key].to(value.dtype) if key in sums else value
                  for key, value in first["generator"].items()}
     merged = {**first, "generator": generator, "speakers": [name], "step": 0, "merged": sources}
+    if isinstance(first.get("cfg"), dict):
+        merged["cfg"] = effective_cfg(first["cfg"])  # the filter all its voices run with
     merged.pop("tone_ref", None)  # the merge's own tone: its voices' tones, weighted as they are (if all have one)
     merged.pop("tone_ref_from", None)
     if all(ref for ref, _ in refs):
