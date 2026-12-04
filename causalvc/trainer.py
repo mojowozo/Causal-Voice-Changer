@@ -16,23 +16,32 @@ Commands ({"cmd": ..., "args": {...}}):
     build_now {"index"}  start a queued build now: a running one saves a checkpoint, stops and
                       goes back to the front of the queue, so it resumes after this one
     stop              first: save a checkpoint and stop; second: end at once
+    resume_queue      move the builds saved when the window last closed into the queue (those whose
+                      dataset is missing stay saved, with a missing_saved error naming them)
+    discard_queue     forget the saved builds
 
 A config is {"name", "audio", "batch", "steps", "save_every", "base", "device",
 "restart", "fixes", "noise", "app_models"}; it is checked, and the form is remembered
 for next time (runs/gui.json, shared with the Tk window).
 
+The queue is kept in runs/queue.json whenever it changes: the build in progress (to resume
+from its checkpoint) and the builds waiting after it. A new trainer offers those as "saved"
+and starts none of them until resume_queue.
+
 Events ({"event": ..., "data": {...}}):
     hello  {"form", "bases", "gpus"}       once, at start
     gpus   {"gpus": [{"id", "label"}]}     when the GPU list is known (PyTorch loads slowly)
-    state  {"phase", "current", "queue", "progress", "exit_code", "next"}
+    state  {"phase", "current", "queue", "progress", "exit_code", "next", "saved"}
                                            next: the build that starts once the current one has saved
-                                           and stopped (build_now), else null
+                                           and stopped (build_now), else null; saved: builds kept from
+                                           the last time the window closed, waiting for resume_queue
     log    {"text"}                        a line from the build worth showing
-    error  {"code", "message", "field"}    a refused command
+    error  {"code", "message", "field"}    a refused command (missing_saved also has "names": the saved
+                                           builds resume_queue left saved because their dataset is missing)
     queued {"name", "position"}            a queued build is waiting (position 1 is next)
 
 phase: idle, starting, training, stopping, finished, stopped or failed.
-Error codes: invalid_name, missing_audio, invalid_numbers, busy, bad_request.
+Error codes: invalid_name, missing_audio, invalid_numbers, busy, bad_request, missing_saved.
 """
 
 from __future__ import annotations
@@ -48,6 +57,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SETTINGS = ROOT / "runs" / "gui.json"
+QUEUE = ROOT / "runs" / "queue.json"
+RUNNING = ("starting", "training", "stopping")
 PROGRESS = re.compile(r"^step (\d+)/(\d+) \((\d+)%\)\s+elapsed (\S+)\s+remaining (\S+)\s+([\d.]+) it/s")
 #: Library warnings that say nothing about the build.
 NOISE = ("Warning", "warnings.warn", "WeightNorm.apply", "_canonical_mask")
@@ -203,6 +214,18 @@ def save_form(config: dict) -> None:
     SETTINGS.write_text(json.dumps(keep, indent=1), encoding="utf-8")
 
 
+def load_queue(path: Path) -> list[dict]:
+    """The builds kept in the queue file; entries that are not build configs are dropped. Datasets are
+    checked on resume, not here: a network folder may not be mounted yet when the window opens."""
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [item for item in (saved if isinstance(saved, list) else [])
+            if isinstance(item, dict) and isinstance(item.get("name"), str)
+            and isinstance(item.get("steps"), int) and not isinstance(item.get("steps"), bool)]
+
+
 def check_config(args: dict, bases: list[str]) -> dict:
     """A build config from a window's form, checked; raises ConfigError naming the field."""
     if not isinstance(args, dict):
@@ -253,6 +276,9 @@ class Service:
         self.progress: dict | None = None
         self.exit_code: int | None = None
         self.next: dict | None = None  # build_now: starts once the current build has stopped
+        self.queue_file = QUEUE
+        self.saved = load_queue(self.queue_file)  # from the last time the window closed
+        self.written = json.dumps(self.saved, indent=1) if self.saved else None
 
     def hello(self) -> None:
         self.emit("hello", {"form": load_form(), "bases": ["default", *self.bases], "gpus": [],
@@ -268,7 +294,36 @@ class Service:
             "progress": self.progress,
             "exit_code": self.exit_code,
             "next": brief(self.next) if self.next else None,
+            "saved": [brief(config) for config in self.saved],
         })
+        self.save_queue()
+
+    def outstanding(self) -> list[dict]:
+        """Every build still to do, in order: the one in progress (resuming), the queue, the saved builds."""
+        live = []
+        if self.next is not None:  # build_now: the running build is already back at the front of the queue
+            live = [self.next]
+        elif self.current is not None and self.phase in RUNNING \
+                and not any(config["name"] == self.current["name"] for config in self.pending):
+            live = [{**self.current, "restart": False}]
+        return live + self.pending + self.saved
+
+    def save_queue(self) -> None:
+        builds = self.outstanding()
+        text = json.dumps(builds, indent=1) if builds else None
+        if text == self.written:
+            return
+        try:
+            if text is None:
+                self.queue_file.unlink(missing_ok=True)
+            else:
+                self.queue_file.parent.mkdir(parents=True, exist_ok=True)
+                temp = self.queue_file.with_suffix(".tmp")
+                temp.write_text(text, encoding="utf-8")
+                temp.replace(self.queue_file)
+            self.written = text
+        except OSError as error:
+            print(f"could not save the queue: {error}", file=sys.stderr)
 
     UPDATE_COMMANDS = ("check_update", "download_update", "install_update", "skip_update", "later_update",
                        "set_update_check")
@@ -348,6 +403,21 @@ class Service:
                     if not self.job.stopping:
                         self.phase = "stopping"
                         self.job.stop()
+            elif cmd == "resume_queue":
+                kept, missing = [], []
+                for config in self.saved:
+                    try:
+                        self.pending.append(check_config(config, self.bases))
+                    except ConfigError:
+                        kept.append(config)
+                        missing.append(config["name"])
+                self.saved = kept
+                self.start_next()
+                if missing:
+                    self.emit("error", {"code": "missing_saved", "field": None, "names": missing,
+                                        "message": f"Not resumed, the dataset is missing: {', '.join(missing)}"})
+            elif cmd == "discard_queue":
+                self.saved = []
             elif cmd == "stop":
                 if self.next is not None:
                     # Stop during a switch cancels the switch (the build is already saving and stopping;

@@ -5,7 +5,7 @@ use cosmic::prelude::*;
 use cosmic::widget::{self, settings};
 
 use crate::app::{
-    App, Connection, DENOISE_METHODS, LOUDNESS_TARGETS, Function, INPUT_SOURCES, Message, Num, Page,
+    App, Connection, DENOISE_METHODS, HUSHWIRE_MODELS, LOUDNESS_TARGETS, Function, INPUT_SOURCES, Message, Num, Page,
     RECORDING_MODES, Toggle, VALUE_INPUT_ID,
 };
 use crate::engine::State;
@@ -157,6 +157,7 @@ fn num_description(num: Num) -> Option<String> {
         Num::PitchBaseline => fl!("pitch-baseline-detail"),
         Num::PitchCurveStrength => fl!("pitch-curve-strength-detail"),
         Num::IndexRate => fl!("index-rate-detail"),
+        Num::ContentLookBack => fl!("look-back-detail"),
         Num::InputGain => fl!("input-gain-detail"),
         Num::OutputGain => fl!("output-gain-detail"),
         Num::MonitorGain => fl!("monitor-gain-detail"),
@@ -192,8 +193,17 @@ fn decibels(value: f32) -> String {
     format!("{value:+.1} dB")
 }
 
-fn seconds(value: f32) -> String {
-    format!("{value:.2} s")
+fn milliseconds(value: f32) -> String {
+    format!("{:.0} ms", value * 1000.0)
+}
+
+/// The content look-back: "Full" at the top of the slider (the encoder's whole window), else in ms.
+fn look_back_text(value: f32) -> String {
+    if value >= Num::ContentLookBack.range().1 - 0.001 {
+        fl!("look-back-full")
+    } else {
+        milliseconds(value)
+    }
 }
 
 pub fn mmss(seconds: f64) -> String {
@@ -262,13 +272,6 @@ fn model_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
             .title(fl!("section-levels"))
             .add(slider_item(
                 app,
-                fl!("input-gain"),
-                Num::InputGain,
-                state,
-                decibels,
-            ))
-            .add(slider_item(
-                app,
                 fl!("output-gain"),
                 Num::OutputGain,
                 state,
@@ -321,16 +324,10 @@ fn voice_section<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         .toggler(settings_.output_lpf, |value| {
             Message::Toggle(Toggle::OutputLpf, value)
         });
-    let smoothing_toggle = settings::item::builder(fl!("vowel-smoothing"))
-        .description(fl!("vowel-smoothing-detail"))
-        .toggler(settings_.vowel_smoothing, |value| {
-            Message::Toggle(Toggle::VowelSmoothing, value)
-        });
     let mut section = settings::section()
         .title(fl!("section-voice"))
         .add(slider_item(app, fl!("pitch"), Num::Pitch, state, signed(1)))
         .add(lpf_toggle)
-        .add(smoothing_toggle)
         .add(index_item(app, state))
         .add(advanced);
 
@@ -668,6 +665,7 @@ fn audio_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
             Message::SelectInput,
         ));
     }
+    input = input.add(slider_item(app, fl!("input-gain"), Num::InputGain, state, decibels));
 
     let monitor_index = match &settings_.monitor_device {
         None => Some(0),
@@ -746,7 +744,7 @@ fn monitor_listen_item<'a>(state: &'a State) -> Element<'a, Message> {
 /// What is done to the sound on its way through: noise reduction on the mic, treble softening on the voice.
 fn cleanup_section<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     let settings_ = &state.settings;
-    settings::section()
+    let section = settings::section()
         .title(fl!("section-cleanup"))
         .add(slider_item(app, fl!("noise-gate"), Num::NoiseGate, state, |value| {
             if value <= -60.0 {
@@ -762,7 +760,13 @@ fn cleanup_section<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
                     Message::Toggle(Toggle::InputDenoise, value)
                 }),
         )
-        .add(denoise_method_item(app, state))
+        .add(denoise_method_item(app, state));
+    let section = if settings_.input_denoise_method == "hushwire" {
+        section.add(hushwire_model_item(app, state))
+    } else {
+        section
+    };
+    section
         .add(
             settings::item::builder(fl!("soften-treble"))
                 .description(fl!("soften-treble-detail"))
@@ -770,6 +774,14 @@ fn cleanup_section<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
                     Message::Toggle(Toggle::SoftenTreble, value)
                 }),
         )
+        .add(
+            settings::item::builder(fl!("vowel-smoothing"))
+                .description(fl!("vowel-smoothing-detail"))
+                .toggler(settings_.vowel_smoothing, |value| {
+                    Message::Toggle(Toggle::VowelSmoothing, value)
+                }),
+        )
+        .add(slider_item(app, fl!("look-back"), Num::ContentLookBack, state, look_back_text))
         .into()
 }
 
@@ -823,7 +835,7 @@ fn performance_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> 
                 fl!("chunk"),
                 Num::BlockTime,
                 state,
-                seconds,
+                milliseconds,
             ))
             .into(),
         settings::section()
@@ -845,6 +857,21 @@ fn performance_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> 
             .into(),
         reset_row(fl!("reset-performance"), "performance"),
     ])
+}
+
+/// Which of Hushwire's models; one not downloaded yet is offered by the method row's Download button.
+fn hushwire_model_item<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
+    let index = HUSHWIRE_MODELS
+        .iter()
+        .position(|m| *m == state.settings.hushwire_model);
+    settings::item::builder(fl!("hushwire-model"))
+        .description(fl!("hushwire-model-detail"))
+        .control(widget::dropdown(
+            &app.hushwire_model_labels,
+            index,
+            Message::SelectHushwireModel,
+        ))
+        .into()
 }
 
 /// Which denoiser, and what it needs: Hushwire's model is downloaded once, after the notice.

@@ -17,7 +17,8 @@ public abstract record TrainerEvent
     public sealed record Gpus(List<Gpu> List) : TrainerEvent;
     public sealed record StateChanged(TrainerState State) : TrainerEvent;
     public sealed record Log(string Text) : TrainerEvent;
-    public sealed record Error(string Code, string Message, string? Field) : TrainerEvent;
+    /// Names: missing_saved's saved builds left waiting because their dataset is missing.
+    public sealed record Error(string Code, string Message, string? Field, List<string> Names) : TrainerEvent;
     public sealed record Queued(string Name, int Position) : TrainerEvent;
 
     public static TrainerEvent? Parse(string line)
@@ -36,7 +37,7 @@ public abstract record TrainerEvent
                 .Select(gpu => new Gpu(gpu.Str("id"), gpu.StrOrNull("label"))).ToList()),
             "state" => new StateChanged(TrainerState.From(data)),
             "log" => new Log(data.Str("text")),
-            "error" => new Error(data.Str("code"), data.Str("message"), data.StrOrNull("field")),
+            "error" => new Error(data.Str("code"), data.Str("message"), data.StrOrNull("field"), Strings(data["names"])),
             "queued" => new Queued(data.Str("name"), data["position"] is JsonValue position && position.TryGetValue(out int number) ? number : 1),
             _ => null,
         };
@@ -89,6 +90,8 @@ public sealed class TrainerState
     public long? ExitCode;
     /// The build that starts once the current one has saved and stopped (Build now).
     public Build? Next;
+    /// Builds kept from the last time the window closed, waiting for Resume queue.
+    public List<Build> Saved = [];
 
     public bool Running => Phase is "starting" or "training" or "stopping";
 
@@ -107,6 +110,7 @@ public sealed class TrainerState
                 progress.Str("elapsed"), progress.Str("remaining"), progress.DoubleOrNull("rate") ?? 0),
             ExitCode = json.LongOrNull("exit_code"),
             Next = BuildFrom(json["next"]),
+            Saved = (json["saved"] as JsonArray ?? []).Select(BuildFrom).OfType<Build>().ToList(),
         };
     }
 }

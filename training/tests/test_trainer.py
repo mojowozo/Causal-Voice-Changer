@@ -52,9 +52,10 @@ class ServiceTest(unittest.TestCase):
         self.root = Path(folder.name)
         self.audio = self.root / "speech"
         self.audio.mkdir()
-        patcher = mock.patch.object(trainer, "SETTINGS", self.root / "gui.json")
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name, path in (("SETTINGS", self.root / "gui.json"), ("QUEUE", self.root / "queue.json")):
+            patcher = mock.patch.object(trainer, name, path)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.events = []
         self.job = FakeJob()
         self.service = trainer.Service(lambda event, data: self.events.append((event, data)), bases=["Mine"], job=self.job)
@@ -255,6 +256,69 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(self.state()["phase"], "stopped")
         self.assertEqual(len(self.job.started), 1)
 
+    def saved_file(self):
+        path = self.root / "queue.json"
+        return [(c["name"], c["restart"]) for c in json.loads(path.read_text())] if path.exists() else None
+
+    def reopen(self):
+        self.events, self.job = [], FakeJob()
+        self.service = trainer.Service(lambda event, data: self.events.append((event, data)), bases=["Mine"], job=self.job)
+        self.service.hello()
+
+    def test_the_queue_is_saved_and_offered_again_without_starting(self):
+        self.service.command("queue", self.config(name="A", restart=True))
+        self.service.command("queue", self.config(name="B", restart=True))
+        self.service.command("queue", self.config(name="C"))
+        # The running build resumes from its checkpoint; the waiting ones keep their choice to start over.
+        self.assertEqual(self.saved_file(), [("A", False), ("B", True), ("C", False)])
+        self.service.close()  # the window closes: A saves a checkpoint and stops
+        self.reopen()
+        self.assertEqual([c["name"] for c in self.state()["saved"]], ["A", "B", "C"])
+        self.assertEqual((self.state()["queue"], self.job.started), ([], []))
+        self.service.command("queue", self.config(name="D"))  # a new build runs; the saved ones still wait
+        self.assertEqual(self.saved_file(), [("D", False), ("A", False), ("B", True), ("C", False)])
+        self.service.command("resume_queue", {})
+        self.assertEqual([c["name"] for c in self.state()["queue"]], ["A", "B", "C"])
+        self.assertEqual(self.state()["saved"], [])
+        self.job.finish(0)
+        self.service.pump()
+        self.assertEqual((self.job.started[-1]["name"], self.job.started[-1]["restart"]), ("A", False))
+        self.assertEqual(self.saved_file(), [("A", False), ("B", True), ("C", False)])
+
+    def test_resuming_when_idle_starts_the_first_and_missing_datasets_stay_saved(self):
+        gone = self.config(name="Gone", audio=str(self.root / "unmounted"))
+        (self.root / "queue.json").write_text(json.dumps([self.config(name="A"), gone, self.config(name="B"), "junk"]))
+        self.reopen()
+        self.assertEqual([c["name"] for c in self.state()["saved"]], ["A", "Gone", "B"])
+        self.service.command("resume_queue", {})
+        self.assertEqual([c["name"] for c in self.job.started], ["A"])
+        self.assertEqual([c["name"] for c in self.state()["queue"]], ["B"])
+        self.assertEqual([c["name"] for c in self.state()["saved"]], ["Gone"])
+        self.assertEqual((self.errors()[-1]["code"], self.errors()[-1]["names"]), ("missing_saved", ["Gone"]))
+        self.service.command("discard_queue", {})
+        self.assertEqual(self.state()["saved"], [])
+        self.assertEqual(self.saved_file(), [("A", False), ("B", False)])
+
+    def test_finished_and_stopped_builds_leave_the_saved_queue(self):
+        self.service.command("queue", self.config(name="A"))
+        self.job.finish(0)
+        self.service.pump()
+        self.assertIsNone(self.saved_file())  # nothing left to do: no file
+        self.service.command("queue", self.config(name="B"))
+        self.service.command("queue", self.config(name="C"))
+        self.service.command("stop", {})
+        self.job.finish(-15)
+        self.service.pump()
+        self.assertEqual(self.saved_file(), [("C", False)])  # stopped on purpose: B is not resumed
+
+    def test_a_switch_saves_each_build_once(self):
+        self.service.command("queue", self.config(name="A"))
+        self.service.command("queue", self.config(name="B"))
+        self.service.command("build_now", {"index": 0})
+        self.assertEqual(self.saved_file(), [("B", False), ("A", False)])
+        self.service.command("stop", {})  # cancels the switch: B waits at the front, A is saving
+        self.assertEqual(self.saved_file(), [("B", False), ("A", False)])
+
     def test_a_failed_build_stops_the_queue(self):
         self.service.command("queue", self.config(name="A"))
         self.service.command("queue", self.config(name="B"))
@@ -269,7 +333,8 @@ class CloseTest(unittest.TestCase):
         job = FakeJob()
         job.alive = True
         job.proc.wait = mock.Mock()
-        service = trainer.Service(lambda *_: None, bases=[], job=job)
+        with mock.patch.object(trainer, "QUEUE", Path(tempfile.mkdtemp()) / "queue.json"):
+            service = trainer.Service(lambda *_: None, bases=[], job=job)
         service.close()
         self.assertEqual(job.stops, 1)
         job.proc.wait.assert_called_once()
@@ -281,7 +346,7 @@ class ProcessTest(unittest.TestCase):
         folder = tempfile.mkdtemp()
         code = (
             "import sys; from pathlib import Path; from unittest import mock; from causalvc import trainer\n"
-            f"trainer.SETTINGS = Path({folder!r}) / 'gui.json'\n"
+            f"trainer.SETTINGS = Path({folder!r}) / 'gui.json'; trainer.QUEUE = Path({folder!r}) / 'queue.json'\n"
             "trainer.torch_gpus = lambda: [{'id': 'cuda:0', 'label': 'Test GPU'}]\n"
             "sys.stdout.reconfigure(encoding='utf-8'); trainer.main()\n"
         )

@@ -70,6 +70,7 @@ pub enum Num {
     PitchBaseline,
     PitchCurveStrength,
     IndexRate,
+    ContentLookBack,
     BlockTime,
     FileVolume,
 }
@@ -90,6 +91,7 @@ impl Num {
             Num::PitchBaseline => "pitch_baseline_hz",
             Num::PitchCurveStrength => "pitch_curve_strength",
             Num::IndexRate => "index_rate",
+            Num::ContentLookBack => "content_look_back",
             Num::BlockTime => "block_time",
             Num::FileVolume => "file_input_volume",
         }
@@ -112,8 +114,10 @@ impl Num {
             Num::PitchBaseline => (50.0, 500.0, 1.0),
             Num::PitchCurveStrength => (0.0, 1.0, 0.05),
             Num::IndexRate => (0.0, 1.0, 0.05),
-            // Whole 10 ms frames; delay is the model's 50 ms plus one block.
-            Num::BlockTime => (0.01, 0.2, 0.01),
+            // Seconds; the top means the encoder's whole trained window (engine CONTENT_LOOK_BACK_RANGE).
+            Num::ContentLookBack => (0.1, 1.8, 0.1),
+            // Whole 10 ms frames; delay is the model's 50 ms plus one block. Stored in seconds, shown in ms.
+            Num::BlockTime => (0.01, 0.5, 0.01),
             Num::FileVolume => (0.0, 1.0, 0.01),
         }
     }
@@ -130,10 +134,17 @@ impl Num {
         )
     }
 
+    /// Shown and typed in milliseconds, stored in seconds.
+    fn is_millis(self) -> bool {
+        matches!(self, Num::BlockTime | Num::ContentLookBack)
+    }
+
     /// The value as plain text for the edit field (no unit or sign padding).
     pub fn edit_text(self, value: f32) -> String {
         let shown = if self.is_percent() {
             value * 100.0
+        } else if self.is_millis() {
+            value * 1000.0
         } else {
             value
         };
@@ -151,7 +162,13 @@ impl Num {
         if matches!(self, Num::NoiseGate | Num::PitchFloor | Num::PitchCeiling | Num::IndexRate) && off {
             return Some(min);
         }
+        if self == Num::ContentLookBack && (text == "full" || text == fl!("look-back-full").to_lowercase()) {
+            return Some(max);
+        }
+        // A block size is typed in ms; "0.02s" (seconds, as it used to be shown) still works.
+        let typed_seconds = self.is_millis() && text.ends_with('s') && !text.ends_with("ms");
         let number = text
+            .trim_end_matches("ms")
             .trim_end_matches(['%', 's'])
             .trim_end_matches("db")
             .trim_end_matches("hz")
@@ -161,6 +178,8 @@ impl Num {
         let mut value: f32 = number.parse().ok().filter(|v: &f32| v.is_finite())?;
         if self.is_percent() {
             value /= 100.0;
+        } else if self.is_millis() && !typed_seconds {
+            value /= 1000.0;
         }
         Some(value.clamp(min, max))
     }
@@ -185,6 +204,7 @@ impl Num {
             Num::PitchBaseline => settings.pitch_baseline_hz,
             Num::PitchCurveStrength => settings.pitch_curve_strength,
             Num::IndexRate => settings.index_rate,
+            Num::ContentLookBack => settings.content_look_back,
             Num::BlockTime => settings.block_time,
             Num::FileVolume => settings.file_input_volume,
         }
@@ -205,6 +225,7 @@ impl Num {
             Num::PitchBaseline => &mut settings.pitch_baseline_hz,
             Num::PitchCurveStrength => &mut settings.pitch_curve_strength,
             Num::IndexRate => &mut settings.index_rate,
+            Num::ContentLookBack => &mut settings.content_look_back,
             Num::BlockTime => &mut settings.block_time,
             Num::FileVolume => &mut settings.file_input_volume,
         };
@@ -239,6 +260,8 @@ pub const RECORDING_MODES: [&str; 3] = ["separate", "mix", "stereo"];
 pub const LOUDNESS_TARGETS: [&str; 2] = ["voice_chat", "streaming"];
 pub const INPUT_SOURCES: [&str; 2] = ["microphone", "file"];
 pub const DENOISE_METHODS: [&str; 2] = ["hushwire", "rnnoise"];
+/// Hushwire's model sizes, lightest first (engine/settings.py HUSHWIRE_MODELS).
+pub const HUSHWIRE_MODELS: [&str; 4] = ["c10", "c20", "c50", "c100"];
 
 /// Connection to the engine process, as shown to the user.
 #[derive(Clone, Debug)]
@@ -308,6 +331,7 @@ pub enum Message {
     SelectRecordingMode(usize),
     SelectLoudnessTarget(usize),
     SelectDenoiseMethod(usize),
+    SelectHushwireModel(usize),
     /// Show Amazon's download notice for Hushwire's model, then accept or cancel it.
     AskHushwireDownload,
     AcceptHushwireDownload,
@@ -414,6 +438,7 @@ pub struct App {
     pub recording_mode_labels: Vec<String>,
     pub loudness_target_labels: Vec<String>,
     pub denoise_method_labels: Vec<String>,
+    pub hushwire_model_labels: Vec<String>,
     /// Hushwire's download notice is open.
     pub confirm_hushwire: bool,
     /// Library page: search text, sort (index into LIBRARY_SORTS) and the
@@ -523,6 +548,12 @@ impl cosmic::Application for App {
             denoise_method_labels: vec![
                 fl!("denoise-method-hushwire"),
                 fl!("denoise-method-rnnoise"),
+            ],
+            hushwire_model_labels: vec![
+                fl!("hushwire-model-c10"),
+                fl!("hushwire-model-c20"),
+                fl!("hushwire-model-c50"),
+                fl!("hushwire-model-c100"),
             ],
             confirm_hushwire: false,
             loudness_target_labels: vec![
@@ -795,6 +826,9 @@ impl cosmic::Application for App {
             }
             Message::SelectDenoiseMethod(index) => {
                 self.send_setting("input_denoise_method", json!(DENOISE_METHODS[index]));
+            }
+            Message::SelectHushwireModel(index) => {
+                self.send_setting("hushwire_model", json!(HUSHWIRE_MODELS[index]));
             }
             Message::AskHushwireDownload => self.confirm_hushwire = true,
             Message::CancelHushwireDownload => self.confirm_hushwire = false,
@@ -1798,9 +1832,12 @@ mod tests {
         assert_eq!(Num::Pitch.parse("+11.5"), Some(11.5));
         assert_eq!(Num::Pitch.parse(" -3,25 "), Some(-3.25));
         assert_eq!(Num::OutputGain.parse("-6 dB"), Some(-6.0));
-        assert_eq!(Num::BlockTime.range(), (0.01, 0.2, 0.01));
-        assert_eq!(Num::BlockTime.parse("0.01s"), Some(0.01));
+        assert_eq!(Num::BlockTime.range(), (0.01, 0.5, 0.01));
+        assert_eq!(Num::BlockTime.parse("20 ms"), Some(0.02));
+        assert_eq!(Num::BlockTime.parse("40"), Some(0.04));
         assert_eq!(Num::BlockTime.parse("0.04s"), Some(0.04));
+        assert_eq!(Num::BlockTime.parse("900ms"), Some(0.5));
+        assert_eq!(Num::BlockTime.edit_text(0.02), "20");
         assert_eq!(Num::FileVolume.parse("50%"), Some(0.5));
         assert_eq!(Num::NoiseGate.parse("Off"), Some(-60.0));
         assert_eq!(Num::PitchOffset.parse("+40 Hz"), Some(40.0));
@@ -1813,6 +1850,12 @@ mod tests {
         assert_eq!(Num::PitchFloor.parse("185 Hz"), Some(185.0));
         assert_eq!(Num::PitchFloor.parse("900"), Some(500.0));
         assert_eq!(Num::PitchFloorKeep.parse("25%"), Some(0.25));
+        assert_eq!(Num::ContentLookBack.parse("500 ms"), Some(0.5));
+        assert_eq!(Num::ContentLookBack.parse("1.2s"), Some(1.2));
+        assert_eq!(Num::ContentLookBack.parse("Full"), Some(1.8));
+        assert_eq!(Num::ContentLookBack.parse("3s"), Some(1.8));
+        assert_eq!(Num::ContentLookBack.parse("20"), Some(0.1));
+        assert_eq!(Num::ContentLookBack.edit_text(0.5), "500");
     }
 
     #[test]

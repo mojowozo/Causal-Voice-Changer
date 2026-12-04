@@ -92,6 +92,9 @@ pub struct State {
     /// The build that starts once the current one has saved and stopped (Build now).
     #[serde(default)]
     pub next: Option<Build>,
+    /// Builds kept from the last time the window closed, waiting for Resume queue.
+    #[serde(default)]
+    pub saved: Vec<Build>,
 }
 
 impl State {
@@ -106,6 +109,9 @@ pub struct ErrorInfo {
     #[serde(default)]
     pub message: String,
     pub field: Option<String>,
+    /// missing_saved: the saved builds left waiting because their dataset is missing.
+    #[serde(default)]
+    pub names: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -275,6 +281,22 @@ mod tests {
                 assert!(state.running());
                 assert_eq!(state.queue[0].name, "B");
                 assert_eq!(state.progress.unwrap().step, 10);
+                assert!(state.saved.is_empty()); // an older trainer sends no saved builds
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_line(
+            r#"{"event":"state","data":{"phase":"idle","current":null,"queue":[],"progress":null,"exit_code":null,"next":null,"saved":[{"name":"A","steps":5000}]}}"#,
+        ) {
+            Some(Event::State(state)) => assert_eq!(state.saved[0].steps, 5000),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_line(
+            r#"{"event":"error","data":{"code":"missing_saved","message":"m","field":null,"names":["A","B"]}}"#,
+        ) {
+            Some(Event::Error(error)) => {
+                assert_eq!(error.names, ["A", "B"]);
+                assert!(crate::app::error_text(&error).contains("A, B"));
             }
             other => panic!("unexpected {other:?}"),
         }

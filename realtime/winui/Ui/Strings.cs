@@ -86,6 +86,9 @@ static class S
     public const string PitchCeilingDetail = "Output pitch above this is pulled down, so squeaky peaks stay in the voice's range. Below it, notes keep their intervals, so singing stays in tune. Off by default.";
     public const string PitchCeilingKeep = "Above the ceiling";
     public const string PitchCeilingKeepDetail = "How much of the rise above the ceiling is kept, in semitones. 0% stops at the ceiling; 100% is no ceiling.";
+    public const string LookBack = "Content look-back";
+    public const string LookBackDetail = "How far back the model listens (in each of its layers) to work out what sound you're making. Lower keeps long held or sung notes from drifting noisy; speech measured nearly the same down to about 500 ms, with a little more of your own voice coming through. Full is how the voice was trained.";
+    public const string LookBackFull = "Full";
     public const string IndexRate = "Index";
     public const string IndexRateDetail = "How much of what you say is redrawn from this voice's own recordings. Higher sounds more like the voice; too high can blur words. Off by default.";
     public const string IndexRateNone = "This voice has no index. Voices built from now on carry one; an older voice can be given one from its audio (python -m causalvc.index).";
@@ -273,13 +276,13 @@ static class S
 
     // Performance page
     public const string SectionBuffering = "Buffering";
-    public const string Chunk = "Chunk";
-    public const string ChunkDetail = "How much audio is converted at a time, in steps of 10 ms. Total delay is the model's fixed 50 ms plus one chunk; shorter chunks lower the delay but can stutter if the GPU can't keep up (watch Inference in the bottom bar). Changing it restarts conversion.";
+    public const string Chunk = "Block size";
+    public const string ChunkDetail = "How much audio is converted at a time, in steps of 10 ms. Total delay is the model's fixed 50 ms plus one block; shorter blocks lower the delay but can stutter if the GPU can't keep up (watch Inference in the bottom bar). Changing it restarts conversion.";
     public const string SectionInference = "Inference";
     public const string Gpu = "GPU";
     public const string GpuDetail = "The graphics card that runs the model. Changing it restarts conversion.";
     public const string CudaGraphs = "Fast GPU replay";
-    public const string CudaGraphsDetail = "Records the model's GPU work once and replays it for every chunk: about twice as fast and much steadier, so short chunks drop out less. Turn off if conversion sounds wrong or fails to start on your graphics card. Changing it restarts conversion.";
+    public const string CudaGraphsDetail = "Records the model's GPU work once and replays it for every block: about twice as fast and much steadier, so short blocks drop out less. Turn off if conversion sounds wrong or fails to start on your graphics card. Changing it restarts conversion.";
     public const string GpuAutomatic = "Automatic (recommended)";
     public const string SoftenTreble = "Soften sudden treble";
     public const string SoftenTrebleDetail = "Smooths the brief click some voices make when their treble switches on mid-word, as when an “m” opens into an “o”. Acts only on those moments (about 3% of speech). Adds 5 ms of delay.";
@@ -289,6 +292,9 @@ static class S
     public const string DenoiseMethod = "Noise reduction model";
     public const string DenoiseMethodHushwire = "Hushwire (Amazon Voice Focus)";
     public const string DenoiseMethodRnnoise = "RNNoise";
+    public const string HushwireModel = "Hushwire model";
+    public const string HushwireModelDetail = "Larger models remove noise more thoroughly and use more CPU; the delay is the same. Switching takes effect right away. A model that isn't downloaded yet is fetched with Download model\u2026 above.";
+    public static readonly string[] HushwireModelLabels = ["c10 (lightest)", "c20 (default)", "c50", "c100 (most thorough)"];
     public const string DenoiseHushwireReady = "Strongest cleanup, keeps the voice natural. Adds about 31 ms of delay.";
     public const string DenoiseHushwireNeedsDownload = "Hushwire's model comes from Amazon and is downloaded once, after you accept. Until then your mic isn't denoised.";
     public const string DenoiseHushwireDownloading = "Downloading Hushwire's model\u2026";
@@ -333,9 +339,9 @@ static class S
     public const string MeterOut = "Out";
     public const string MeterMon = "Mon";
     public static string Latency(string value) => $"Latency: {value} ms";
-    public const string LatencyDetail = "Delay from your mic to the output: chunk and device buffers, plus the audio queued right now. If it jumps, the engine fell behind for a moment; it catches up during your next pause. The real end-to-end delay is still somewhat higher.";
+    public const string LatencyDetail = "Delay from your mic to the output: block and device buffers, plus the audio queued right now. If it jumps, the engine fell behind for a moment; it catches up during your next pause. The real end-to-end delay is still somewhat higher.";
     public static string Inference(string value) => $"Inference: {value} ms";
-    public const string InferenceDetail = "Time to convert each chunk. It must stay well below the chunk length, or the audio stutters.";
+    public const string InferenceDetail = "Time to convert each block. It must stay well below the block size, or the audio stutters.";
 
     // Engine status
     public const string StatusPreparing = "Preparing…";

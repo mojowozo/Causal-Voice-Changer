@@ -15,6 +15,8 @@ public sealed class AudioPage : PageBase
     /// engine/settings.py ASIO_BUFFER_SIZES; 0 keeps the driver's own setting.
     public static readonly int[] AsioBuffers = [0, 32, 64, 96, 128, 192, 256, 512, 1024, 2048];
     public static readonly string[] DenoiseMethods = ["hushwire", "rnnoise"];
+    /// Hushwire's model sizes, lightest first (engine/settings.py HUSHWIRE_MODELS).
+    public static readonly string[] HushwireModels = ["c10", "c20", "c50", "c100"];
 
     readonly SettingsSection _input = new(S.SectionInput);
     readonly SettingRow _sourceRow;
@@ -28,6 +30,9 @@ public sealed class AudioPage : PageBase
     readonly Slider _seek = new() { Minimum = 0, Maximum = 1, StepFrequency = 0.1, IsThumbToolTipEnabled = false };
     readonly TextBlock _time = Build.Text("00:00 / 00:00");
     readonly SliderSetting _fileVolume;
+    readonly SliderSetting _inputGain;
+    readonly SliderSetting _lookBack;
+    readonly ToggleSwitch _smoothing = new() { OnContent = "", OffContent = "", MinWidth = 0 };
     readonly SliderSetting _noiseGate;
     readonly SettingRow _inputRow;
     readonly DevicePicker _inputPicker;
@@ -47,6 +52,8 @@ public sealed class AudioPage : PageBase
     readonly ToggleSwitch _treble = new() { OnContent = "", OffContent = "", MinWidth = 0 };
     readonly SettingRow _methodRow;
     readonly Action<IReadOnlyList<string>, int> _setMethod;
+    readonly SettingRow _hushwireModelRow;
+    readonly Action<IReadOnlyList<string>, int> _setHushwireModel;
     readonly Button _download;
     bool _updatingCleanup;
     List<int> _asioBuffers = [];
@@ -81,6 +88,8 @@ public sealed class AudioPage : PageBase
         _seek.AddHandler(PointerReleasedEvent, new PointerEventHandler((_, _) => EndSeek()), true);
         _seek.ValueChanged += OnSeekChanged;
         _fileVolume = new SliderSetting(S.FileVolume, Num.FileVolume, SendNum);
+        _inputGain = new SliderSetting(S.InputGain, Num.InputGain, SendNum);
+        _lookBack = new SliderSetting(S.LookBack, Num.ContentLookBack, SendNum);
         _noiseGate = new SliderSetting(S.NoiseGate, Num.NoiseGate, SendNum);
 
         // Each device is picked by driver, then device, then channels (Ui/DevicePicker.cs).
@@ -131,15 +140,25 @@ public sealed class AudioPage : PageBase
         {
             if (!_updatingCleanup) Host.SendSetting("soften_treble", _treble.IsOn);
         };
+        _smoothing.Toggled += (_, _) =>
+        {
+            if (!_updatingCleanup) Host.SendSetting("vowel_smoothing", _smoothing.IsOn);
+        };
         var method = Choice(index => Host.SendSetting("input_denoise_method", DenoiseMethods[index]), out _setMethod);
         method.MinWidth = 220;
         _download = Build.Button(S.DenoiseHushwireDownload, async (_, _) => await ConfirmHushwireDownload(), "", "AccentButtonStyle");
         _methodRow = new SettingRow(S.DenoiseMethod, S.DenoiseHushwireReady, Build.Row(_download, method));
+        var hushwireModel = Choice(index => Host.SendSetting("hushwire_model", HushwireModels[index]), out _setHushwireModel);
+        hushwireModel.MinWidth = 220;
+        _hushwireModelRow = new SettingRow(S.HushwireModel, S.HushwireModelDetail, hushwireModel);
         Column.Children.Add(new SettingsSection(S.SectionCleanup)
             .Add(_noiseGate.Row)
             .Add(new SettingRow(S.InputDenoise, S.InputDenoiseDetail, _denoise))
             .Add(_methodRow)
-            .Add(new SettingRow(S.SoftenTreble, S.SoftenTrebleDetail, _treble)));
+            .Add(_hushwireModelRow)
+            .Add(new SettingRow(S.SoftenTreble, S.SoftenTrebleDetail, _treble))
+            .Add(new SettingRow(S.VowelSmoothing, S.VowelSmoothingDetail, _smoothing))
+            .Add(_lookBack.Row));
         Column.Children.Add(ResetRow(S.ResetCleanup, "cleanup"));
     }
 
@@ -169,10 +188,13 @@ public sealed class AudioPage : PageBase
             {
                 _input.Add(_inputRow);
             }
+            _input.Add(_inputGain.Row);
         }
         _setSource([S.SourceMicrophone, S.SourceFile], Array.IndexOf(InputSources, settings.InputSource));
         _fileName.Text = state.FilePath is null ? S.NoFile : Path.GetFileName(state.FilePath);
         _fileVolume.Update(settings.FileInputVolume);
+        _inputGain.Update(settings.InputGainDb);
+        _lookBack.Update(settings.ContentLookBack);
         _noiseGate.Update(settings.NoiseGateDb);
 
         _inputPicker.Update(state.InputDevices, NullIfEmpty(settings.InputDevice));
@@ -242,10 +264,17 @@ public sealed class AudioPage : PageBase
             _ => (S.DenoiseHushwireNeedsDownload, true),
         };
         _methodRow.Description = description;
+        _setHushwireModel(S.HushwireModelLabels, Array.IndexOf(HushwireModels, settings.HushwireModel));
+        // Only Hushwire has models to pick; the divider SettingsSection put before the row goes with it.
+        var shown = settings.InputDenoiseMethod == "hushwire" ? Visibility.Visible : Visibility.Collapsed;
+        _hushwireModelRow.Visibility = shown;
+        if (_hushwireModelRow.Parent is Panel rows && rows.Children.IndexOf(_hushwireModelRow) is > 0 and var at)
+            rows.Children[at - 1].Visibility = shown;
         _download.Visibility = download ? Visibility.Visible : Visibility.Collapsed;
         _updatingCleanup = true;
         _denoise.IsOn = settings.InputDenoise;
         _treble.IsOn = settings.SoftenTreble;
+        _smoothing.IsOn = settings.VowelSmoothing;
         _updatingCleanup = false;
     }
 

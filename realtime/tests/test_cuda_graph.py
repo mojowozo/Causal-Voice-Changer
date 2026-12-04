@@ -96,12 +96,54 @@ class CudaGraphTest(unittest.TestCase):
         half = moved.shape[0] // 2 + RATE // 5
         self.assertGreater(float((moved[half:] - plain[half:]).abs().max()), 1e-2)
 
+    def test_content_look_back_reaches_a_recorded_graph(self):
+        """Full look-back sounds as before, a shorter one matches block by block with and without a recorded graph,
+        and moving it changes the output without recording again."""
+        from engine.settings import CLEANUP_DEFAULT_KEYS, EngineSettings, coerce_setting, look_back_seconds
+
+        self.assertIn("content_look_back", CLEANUP_DEFAULT_KEYS)
+        self.assertEqual(look_back_seconds(EngineSettings().content_look_back), 0.5)
+        self.assertEqual((coerce_setting("content_look_back", 0.0), coerce_setting("content_look_back", 9)), (0.1, 1.8))
+        self.assertEqual((look_back_seconds(1.8), look_back_seconds(0.5)), (0.0, 0.5))
+        device = torch.device(f"cuda:{torch.cuda.device_count() - 1}")
+
+        def run(graphs, seconds=None, change_to=None):
+            extra = {} if seconds is None else {"content_look_back": seconds}
+            voice = causalvc_backend.CausalVC(0.0, str(find_voice().model_path), device, cuda_graphs=graphs, **extra)
+            voice.warm(1920)
+            if not graphs:
+                voice.vc.prepare(1920)
+                for _ in range(13):
+                    voice.vc.process(torch.zeros(32 * 480, device=device))
+                for _ in range(3):
+                    voice.vc.process(torch.zeros(1920, device=device))
+            x = speech_like(4.0).to(device)
+            torch.manual_seed(0)
+            out = []
+            for i in range(0, x.shape[0] - 1919, 1920):
+                if change_to is not None and i == x.shape[0] // 2 // 1920 * 1920:
+                    voice.change_look_back(change_to)
+                out.append(voice.process(x[i : i + 1920]))
+            return voice, torch.cat(out).cpu()
+
+        rms = lambda t: float(t.pow(2).mean().sqrt())  # noqa: E731
+        voice, full = run(True)
+        self.assertEqual(voice.vc.look_back.item(), voice.vc.enc.window)  # unset: nothing masked
+        _, short = run(True, 0.3)
+        _, eager = run(False, 0.3)
+        self.assertLess(rms(short - eager), 1e-3 * rms(eager))
+        self.assertGreater(rms(short - full), 1e-3 * rms(full))
+        voice, moved = run(True, 0.0, change_to=0.3)
+        self.assertIsNotNone(voice.vc.graph)  # still the recorded graph
+        half = moved.shape[0] // 2 + RATE // 2
+        self.assertGreater(float((moved[half:] - full[half:]).abs().max()), 1e-2)
+
     def test_vowel_smoothing_reaches_a_recorded_graph(self):
         """Off sounds exactly as before, on matches block by block, and switching it changes the
         output without recording again."""
-        from engine.settings import MODEL_SETTING_KEYS, EngineSettings
+        from engine.settings import CLEANUP_DEFAULT_KEYS, EngineSettings
 
-        self.assertIn("vowel_smoothing", MODEL_SETTING_KEYS)
+        self.assertIn("vowel_smoothing", CLEANUP_DEFAULT_KEYS)
         self.assertTrue(EngineSettings().vowel_smoothing)
         device = torch.device(f"cuda:{torch.cuda.device_count() - 1}")
 

@@ -28,7 +28,7 @@ import torchaudio
 
 from causalvc.decoder.disc import Discriminators, EnergyLoss, MelLoss, SpecLoss, TiltLoss, d_loss, g_loss
 from causalvc.decoder.model import FRAME, SR, CausalMel, Decoder, Source, aperiodicity, pitch_sync_loudness
-from causalvc.augment import add_noise, add_silent_transients, breathiness, colour
+from causalvc.augment import add_noise, add_silent_transients, breathiness, colour, fricative_gain
 from causalvc.decoder.model import tone as tone_of
 from causalvc.decoder.model import ENV_DIMS, envelope, relative_env, settled_env_state
 from causalvc.infer import CausalVC, extract_all, load_encoder
@@ -764,6 +764,7 @@ def main(on_save=None) -> None:
     ap.add_argument("--decorr", type=float, default=0.0, help="weight of a loss that makes unvoiced output depend on the random noise input (breaths, whispers, sibilants)")
     ap.add_argument("--noise-aug", type=float, default=0.0, help="experimental: share of examples whose input gets background noise, clicks, snaps or thumps "
                     "while the target stays clean (some are noise alone with a silent target), so non-voice sounds come out quiet")
+    ap.add_argument("--s-aug", type=float, default=0.0, help="share of examples whose input s/sh/breath highs get a random gain (-6..+12 dB), so the decoder gives the target's own s level instead of copying the input's")
     ap.add_argument("--colour-aug", type=float, default=0.0, help="share of examples whose input gets a random microphone colour "
                     "(tone curve, treble shelf, breath, low-pass, room) while the target stays clean, so the voice does not depend on the microphone")
     ap.add_argument("--breath-aug", type=float, default=0.0, help="share of examples whose voicing is made breathier or cleaner "
@@ -1132,6 +1133,12 @@ def main(on_save=None) -> None:
             src = add_silent_transients(src, wav)
         if args.colour_aug:
             src = colour(src, args.colour_aug)
+        tone_shift = None
+        if args.s_aug:  # the input's s/sh/breath louder or softer, the target's own level out (ADR 0002)
+            plain = src
+            src, gain_db = fricative_gain(src, args.s_aug)
+            if args.tone and gain_db.any():  # tone is measured on the clean target: tell it what the gain did
+                tone_shift = tone_of(src) - tone_of(plain)
         if args.breath_aug:  # breathier or cleaner voicing in, the voice's own breathiness out (loudness as it was)
             _, f0, voicing, loud = extract_all(None, rmvpe, src, content=False)
             src = breathiness(src, f0[:, : src.shape[1] // FRAME], args.breath_aug)
@@ -1147,6 +1154,9 @@ def main(on_save=None) -> None:
         elif bank is not None:
             content = looked_up(content, bank, s)
         tn = training_tone(wav, args.tone, warp_k=warp_k) if args.tone else None
+        if tn is not None and tone_shift is not None:
+            n_t = min(tn.shape[1], tone_shift.shape[1])
+            tn = torch.cat([tn[:, :n_t] + tone_shift[:, :n_t].to(tn.dtype), tn[:, n_t:]], 1)
         env = training_env(src, f0, loud, warp_k, args.rel_env) if args.rel_env is not None else None
         v_in = voicing if args.expressive else None
         f0_raw = f0  # breath, loudness, tone and envelope are measured on the input's own pitch, as conversion does

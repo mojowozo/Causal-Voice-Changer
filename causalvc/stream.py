@@ -433,6 +433,14 @@ class StreamingVC:
         """Switch gated hidden-frame smoothing (steadier held vowels) on or off; the stream carries on."""
         self.hidden_gate = HIDDEN_GATE if on else 0.0
 
+    def set_look_back(self, seconds: float) -> None:
+        """Limit the content encoder's attention to the last `seconds` (at most what it was trained with, which is
+        also what 0 or anything longer gives)."""
+        full = getattr(self, "full_window", None) or self.enc.window
+        self.full_window = full
+        frames = round(float(seconds) * 16000 / getattr(self.enc, "hop", 320)) if seconds > 0 else full
+        self.enc.window = max(1, min(full, frames))
+
     def set_voice(
         self,
         speaker: str,

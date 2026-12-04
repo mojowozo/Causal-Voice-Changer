@@ -228,6 +228,26 @@ class VoiceSettingsTest(ModelFolders):
         engine.voice_settings["Alto"] = {"pitch": -1.0}
         self.assertEqual(engine.model_settings_for("Alto")["pitch"], -1.0)
 
+    def test_input_gain_and_smoothing_are_global_and_the_voice_in_use_passes_its_on_once(self):
+        from engine.settings import MODEL_SETTING_KEYS
+
+        for key in ("input_gain_db", "vowel_smoothing", "content_look_back"):
+            self.assertNotIn(key, MODEL_SETTING_KEYS)
+        engine = self.engine(selected="Bass")
+        engine.voice_settings["Bass"] = {"input_gain_db": 6.0, "vowel_smoothing": False, "pitch": 2.0}
+        engine.voice_settings["Tenor"] = {"input_gain_db": -9.0}
+        with mock.patch.object(core, "saved_setting_keys", return_value={"output_device"}):
+            engine.adopt_former_voice_settings()
+        self.assertEqual((engine.settings.input_gain_db, engine.settings.vowel_smoothing), (6.0, False))
+        self.saved.assert_called_once()
+        # once engine.json holds them, a voice's old values are left alone
+        engine.settings.input_gain_db = 1.0
+        with mock.patch.object(core, "saved_setting_keys", return_value={"input_gain_db", "vowel_smoothing"}):
+            engine.adopt_former_voice_settings()
+        self.assertEqual(engine.settings.input_gain_db, 1.0)
+        # and switching voices keeps them
+        self.assertNotIn("input_gain_db", engine.model_settings_for("Tenor"))
+
     def test_export_packs_the_current_settings(self):
         engine = self.engine()
         engine.voice_settings["Alto"] = {"pitch": 2.5}
@@ -552,6 +572,48 @@ class CheckpointVoiceTest(ModelFolders):
         engine.rename_model("Solo-1500s", "Duet")
         self.assertEqual(engine.model_settings_for("Duet")["pitch"], 6.0)
         self.assertEqual(engine.model_settings_for("Solo-500s")["pitch"], 6.0)
+
+
+class HighEndReshapingDefaultTest(ModelFolders):
+    """Reshaping follows the voice from the moment it is selected (off for anti-aliased, v4.5+ voices), not only
+    once the voice loads, so a setting saved before then can't keep it on for good."""
+
+    def decoder(self, antialias):
+        import io
+
+        import torch
+
+        buffer = io.BytesIO()
+        torch.save({"cfg": {"antialias": antialias}, "generator": {}}, buffer)
+        return buffer.getvalue()
+
+    def setUp(self):
+        super().setUp()
+        voice_files.write_cvc(self.root / "New45.cvc", "New45", "New45", self.decoder(True))
+        voice_files.write_cvc(self.root / "Old4.cvc", "Old4", "Old4", self.decoder(None))
+
+    def test_selecting_a_new_v45_voice_while_stopped_turns_reshaping_off(self):
+        engine = self.engine(selected="Bass")
+        engine.update_settings({"model_name": "New45"})
+        self.assertIs(engine.settings.output_lpf, False)
+        engine.update_settings({"output_gain_db": 2.0})  # a setting saved before the voice ever loads
+        engine.flush_model_settings_save(force=True)
+        self.assertIs(self.saved_voice_settings()["New45"]["output_lpf"], False)
+
+    def test_older_voices_keep_it_on_and_a_saved_choice_wins(self):
+        engine = self.engine(selected="Bass")
+        engine.update_settings({"model_name": "Old4"})
+        self.assertIs(engine.settings.output_lpf, True)
+        engine.update_settings({"model_name": "New45"})
+        engine.update_settings({"output_lpf": True})
+        engine.update_settings({"model_name": "Bass"})
+        engine.update_settings({"model_name": "New45"})
+        self.assertIs(engine.settings.output_lpf, True)
+
+    def test_a_voice_file_it_cannot_read_keeps_the_old_default(self):
+        engine = self.engine(selected="Bass")  # Alto/Bass/Tenor carry a placeholder decoder
+        engine.update_settings({"model_name": "Tenor"})
+        self.assertIs(engine.settings.output_lpf, True)
 
 
 class RegistryMetadataTest(unittest.TestCase):

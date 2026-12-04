@@ -94,6 +94,58 @@ class DenoiserSelectionTest(unittest.TestCase):
 
         self.assertEqual(EngineSettings().input_denoise_method, "hushwire")
 
+    def test_hushwire_model_choices_match_its_variants_and_default_to_c20(self):
+        from engine.settings import HUSHWIRE_MODELS, EngineSettings, SettingError, coerce_setting
+
+        self.assertEqual(HUSHWIRE_MODELS, hushwire.VARIANTS)
+        self.assertEqual(EngineSettings().hushwire_model, hushwire.DEFAULT_VARIANT)
+        self.assertEqual(coerce_setting("hushwire_model", "c50"), "c50")
+        with self.assertRaises(SettingError):
+            coerce_setting("hushwire_model", "c30")
+
+    def test_the_chosen_hushwire_model_is_the_one_built_downloaded_and_reported(self):
+        built = []
+
+        class FakeHushwire:
+            def __init__(self, variant=hushwire.DEFAULT_VARIANT):
+                built.append(variant)
+                self.variant = variant
+
+            @staticmethod
+            def delay_seconds(block_frames):
+                return 0.031
+
+            def process(self, audio):
+                return audio
+
+        ready = {"c20"}
+        with mock.patch.object(hushwire, "available", return_value=True), \
+             mock.patch.object(hushwire, "model_ready", side_effect=lambda variant="c20": variant in ready), \
+             mock.patch.object(hushwire, "Hushwire", FakeHushwire):
+            engine = denoising_engine("hushwire")
+            self.assertEqual(built, ["c20"])
+            self.assertEqual(engine.hushwire_status(), "ready")
+            engine.settings.hushwire_model = "c100"  # not downloaded: no denoiser, no delay, a download offered
+            engine.refresh_denoiser()  # what update_settings does for hushwire_model (core.apply_hot_settings)
+            self.assertIsNone(engine.active_denoiser)
+            self.assertAlmostEqual(engine.delay_time, 0.1)
+            self.assertEqual(engine.hushwire_status(), "needs_download")
+            fetched = []
+            with mock.patch.object(hushwire, "accept_download"), \
+                 mock.patch.object(hushwire, "ensure_model", side_effect=lambda variant: fetched.append(variant) or ready.add(variant)), \
+                 mock.patch.object(core.threading, "Thread", side_effect=lambda target, **_: mock.Mock(start=target)):
+                engine.status = lambda *args, **kwargs: None
+                engine.emit_state = lambda: None
+                engine.download_hushwire()
+            self.assertEqual(fetched, ["c100"])
+            self.assertEqual(built, ["c20", "c100"])  # built as soon as it arrived
+            self.assertEqual(engine.active_denoiser.variant, "c100")
+            self.assertAlmostEqual(engine.delay_time, 0.1 + 0.031)
+            engine.settings.hushwire_model = "c20"  # back to the first: the one already built
+            engine.refresh_denoiser()
+            self.assertEqual(engine.active_denoiser.variant, "c20")
+            self.assertEqual(built, ["c20", "c100"])
+
     @unittest.skipUnless(rnnoise.available(), "librnnoise not installed")
     def test_passthrough_with_rnnoise_delays_by_20_ms(self):
         engine = denoising_engine("rnnoise")

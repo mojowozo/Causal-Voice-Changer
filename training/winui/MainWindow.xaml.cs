@@ -56,7 +56,8 @@ public sealed partial class MainWindow : Window, IHost
         _controlBar = new ControlBar(
             start: () => Send("start", _voicePage.Config()),
             queue: () => Send("queue", _voicePage.Config()),
-            stop: () => Send("stop"));
+            stop: () => Send("stop"),
+            resume: () => Send("resume_queue"));
         ControlBarHost.Child = _controlBar;
         _controlBar.Update(State);
 
@@ -216,7 +217,7 @@ public sealed partial class MainWindow : Window, IHost
                 AppendLog(log.Text);
                 break;
             case TrainerEvent.Error error:
-                var text = S.Error(error.Code, error.Message);
+                var text = S.Error(error.Code, error.Message, error.Names);
                 if (error.Field is { } field) _voicePage.ShowError(field, text);
                 Toast(text);
                 break;

@@ -75,6 +75,9 @@ pub struct Settings {
     /// `"hushwire"` (Amazon Voice Focus) or `"rnnoise"`.
     #[serde(default = "default_denoise_method")]
     pub input_denoise_method: String,
+    /// Hushwire's model: `"c10"` (lightest) to `"c100"` (most thorough).
+    #[serde(default = "default_hushwire_model")]
+    pub hushwire_model: String,
     /// Output-level target: `"voice_chat"` (-21 LUFS) or `"streaming"` (-16).
     #[serde(default = "default_loudness_target")]
     pub loudness_target: String,
@@ -120,6 +123,13 @@ pub struct Settings {
     /// Gated smoothing of held, voiced sounds (smoother vowels, consonants untouched, no added delay).
     #[serde(default = "default_true")]
     pub vowel_smoothing: bool,
+    /// How far back the content encoder looks, in seconds; 1.8 (the top) is all of its trained window.  Global.
+    #[serde(default = "default_look_back")]
+    pub content_look_back: f32,
+}
+
+fn default_look_back() -> f32 {
+    0.5
 }
 
 fn default_pitch_baseline() -> f32 {
@@ -154,6 +164,10 @@ fn default_true() -> bool {
 
 fn default_denoise_method() -> String {
     "hushwire".to_string()
+}
+
+fn default_hushwire_model() -> String {
+    "c20".to_string()
 }
 
 fn default_loudness_target() -> String {

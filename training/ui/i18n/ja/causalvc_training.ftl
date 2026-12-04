@@ -74,7 +74,12 @@ builds-steps = { $steps } ステップ
 remove = 削除
 build-now = 今すぐビルド
 builds-queue-drag = ハンドルをドラッグして順番を変更できます。「今すぐビルド」は現在のビルドを保存してキューの先頭に戻し、あとで再開します。
-close-note = このウィンドウを閉じると、停止と同じようにチェックポイントを保存してから学習を止めます。
+close-note = このウィンドウを閉じると、停止と同じようにチェックポイントを保存してから学習を止めます。キューは保存され、再開すると止めたビルドから続きます。
+builds-saved = 前回から保存されたビルド
+builds-saved-detail = ウィンドウを閉じたときに待っていたビルドです。再開するまで何も始まりません。
+resume-queue = キューを再開
+resume-queue-count = キューを再開（{ $count }）
+discard-queue = 破棄
 
 log-empty = 学習のメッセージがここに表示されます。
 clear-log = クリア
@@ -83,6 +88,7 @@ error-invalid_name = 声の名前には英数字、'-'、'_'、'.' を使って�
 error-missing_audio = 録音のフォルダーまたはファイルが見つかりません。
 error-invalid_numbers = ステップ数、保存間隔、バッチサイズは 1 以上の整数にしてください。
 error-busy = すでに別の声を学習中です。こちらはキューに追加してください。
+error-missing_saved = { $names } の録音が見つからないため、保存したままにしました。ドライブやフォルダーが使えることを確認してから、もう一度再開してください。
 error-other = { $message }
 
 # アップデート（リアルタイムアプリとトレーニングアプリで同じキー）
