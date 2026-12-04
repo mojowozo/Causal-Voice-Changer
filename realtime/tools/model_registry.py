@@ -182,6 +182,32 @@ def embedded_settings(model: ModelEntry):
     return saved if isinstance(saved, dict) else None
 
 
+_ANTIALIASED = {}
+
+
+def is_antialiased(model: ModelEntry):
+    """Whether a voice's decoder was trained anti-aliased (v4.5 and later), read from its .cvc without building
+    the model, so its default "High-end reshaping" is known as soon as it is selected. None when it can't tell
+    (a voice folder, or an unreadable file): the default then waits for the voice to load."""
+    if not model.is_file:
+        return None
+    try:
+        stat = model.path.stat()
+        key = (str(model.path), stat.st_size, stat.st_mtime_ns)
+        if key not in _ANTIALIASED:
+            import io
+
+            import torch
+
+            with zipfile.ZipFile(model.path) as archive:
+                data = archive.read("decoder.pt")
+            checkpoint = torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
+            _ANTIALIASED[key] = bool(checkpoint["cfg"].get("antialias", False))
+        return _ANTIALIASED[key]
+    except Exception:  # not a voice this can read: leave the default to loading
+        return None
+
+
 def decoder_size(description: Path) -> int:
     """Size of the decoder file a voice description points at, or 0 if it cannot be read."""
     try:

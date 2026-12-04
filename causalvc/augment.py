@@ -119,6 +119,38 @@ def add_silent_transients(src: torch.Tensor, target: torch.Tensor, sr: int = 480
 
 
 @torch.no_grad()
+def fricative_mask(wav: torch.Tensor, bright_db: float = 0.0, floor_db: float = -60.0) -> torch.Tensor:
+    """[B, N] at 48 kHz -> [B, T] 0/1: the s/sh/breath frames, whose 2-8 kHz power exceeds their 0.25-2 kHz power
+    (tone brightness > `bright_db`) and whose 10 ms level is above `floor_db` (dB RMS, full scale 0)."""
+    from causalvc.decoder.model import loudness, tone
+
+    bright, level = tone(wav)[..., 0], loudness(wav)
+    t = min(bright.shape[1], level.shape[1])
+    return ((bright[:, :t] > bright_db) & (level[:, :t] > floor_db)).float()
+
+
+@torch.no_grad()
+def fricative_gain(wav: torch.Tensor, share: float, lo_db: float = -6.0, hi_db: float = 12.0, cut_hz: float = 2500.0,
+                   sr: int = 48000) -> tuple[torch.Tensor, torch.Tensor]:
+    """The s/sh/breath highs of a decoder's input louder or softer, for teaching it the target's own "s" level
+    instead of copying the microphone's (ADR 0002, Dec 3): for `share` of the examples, a gain drawn from
+    U(lo_db, hi_db) on everything above `cut_hz` in their fricative frames (5 ms ramps at the edges; vowels
+    untouched). [B, N] -> ([B, N], the gain in dB per example, 0 for the ones left alone)."""
+    b, n = wav.shape
+    db = torch.empty(b, device=wav.device).uniform_(lo_db, hi_db) * (torch.rand(b, device=wav.device) < share).float()
+    if not db.any():
+        return wav, db
+    frame = 480 * sr // 48000
+    mask = F.interpolate(fricative_mask(wav)[:, None], size=n, mode="nearest")
+    ramp = torch.hann_window(frame + 1, device=wav.device)
+    mask = F.conv1d(F.pad(mask, (frame // 2, frame // 2)), (ramp / ramp.sum())[None, None])[:, 0, :n]
+    f = torch.fft.rfftfreq(n, 1 / sr, device=wav.device)
+    high = torch.fft.irfft(torch.fft.rfft(wav) * torch.sigmoid((f - cut_hz) / 150.0), n)  # zero-phase
+    gain = 10 ** (db[:, None] / 20) - 1.0
+    return (wav + gain * mask * high).clamp(-1.0, 1.0), db
+
+
+@torch.no_grad()
 def colour(wav: torch.Tensor, share: float = 0.5, sr: int = 48000) -> torch.Tensor:
     """Microphone and voice colour on a decoder's input, for teaching it to give the same voice whatever
     the microphone: [B, N] -> [B, N], for `share` of the examples (the rest pass unchanged); the clean

@@ -138,6 +138,10 @@ class FastStreamingVC:
         # app can switch it on any voice while the stream runs (0 = off, exactly as without it). Voices trained
         # with it (smooth_in "g") start with it on.
         self.hidden_gate = torch.full((), HIDDEN_GATE if "g" in self.dec.smooth_in else 0.0, device=device)
+        # How far back (encoder frames) the content encoder's attention looks, read by a recorded graph: the cache stays
+        # at the trained window and older keys are masked, so the app can shorten it while the stream runs. Shorter
+        # keeps long held notes from drifting (the encoder learned from speech, whose vowels are short).
+        self.look_back = torch.full((), float(self.enc.window), device=device)
         _ps_idx(torch.device(device))
         if self.dec.source.aper:
             _ap_buffers(torch.device(device))
@@ -218,6 +222,12 @@ class FastStreamingVC:
         """Switch gated hidden-frame smoothing (steadier held vowels) on or off; the stream carries on."""
         self.hidden_gate.fill_(HIDDEN_GATE if on else 0.0)
 
+    def set_look_back(self, seconds: float) -> None:
+        """Limit the content encoder's attention to the last `seconds` (at most what it was trained with, which is
+        also what 0 or anything longer gives); the stream carries on."""
+        frames = round(float(seconds) * 16000 / getattr(self.enc, "hop", 320)) if seconds > 0 else self.enc.window
+        self.look_back.fill_(float(max(1, min(self.enc.window, frames))))
+
     @torch.inference_mode()  # the recorded state tensors were made in inference mode
     def reset(self) -> None:
         if self.graph is not None:  # back to the recorded starting state, in place
@@ -288,12 +298,11 @@ class FastStreamingVC:
             total = k.shape[2]
             # keep what the next step may attend to: itself plus `window` frames back means `window` cached frames
             self.st["e.k", i], self.st["e.v", i] = k[:, :, -e.window :], v[:, :, -e.window :]
-            if t == 1:  # one new step sees every cached key: the cache is exactly its window
-                a = F.scaled_dot_product_attention(self._rot(q, total - 1, total), self._rot(k, 0, total), v)
-            else:
-                pos = torch.arange(total, device=x.device)
-                rel = pos[-t:, None] - pos[None, :]
-                a = F.scaled_dot_product_attention(self._rot(q, total - t, total), self._rot(k, 0, total), v, attn_mask=(rel >= 0) & (rel <= e.window))
+            # The cache holds the trained window; `look_back` (a tensor, so a recorded graph follows it) may mask the oldest.
+            pos = torch.arange(total, device=x.device)
+            rel = pos[-t:, None] - pos[None, :]
+            mask = (rel >= 0) & (rel <= self.look_back)
+            a = F.scaled_dot_product_attention(self._rot(q, total - t, total), self._rot(k, 0, total), v, attn_mask=mask)
             x = x + blk.proj(a.transpose(1, 2).reshape(b, t, c))
             hh = self._hist(("e.c", i), blk.n2(x).transpose(1, 2), blk.kernel - 1)
             x = x + blk.conv_out(F.gelu(blk.conv(hh).transpose(1, 2)))

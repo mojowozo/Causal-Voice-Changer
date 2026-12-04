@@ -55,6 +55,7 @@ class CausalVC:
         pitch_curve_pivot_hz=120.0,
         pitch_curve_points=None,
         vowel_smoothing=None,
+        content_look_back=0.0,
     ):
         if REPOSITORY not in sys.path:  # the causalvc package, when it is not installed in this environment
             sys.path.insert(0, REPOSITORY)
@@ -96,6 +97,7 @@ class CausalVC:
         self.change_pitch_map(pitch_offset, pitch_ceiling, pitch_ceiling_keep, pitch_floor, pitch_floor_keep)
         self.change_pitch_curve(pitch_curve_mode, pitch_curve_strength, pitch_curve_pivot_hz, pitch_curve_points)
         self.change_index_rate(index_rate)
+        self.change_look_back(content_look_back)
         # Gated hidden-frame smoothing is on unless told otherwise, for every voice (ADR 0002).
         self.default_smoothing = True
         self.change_vowel_smoothing(self.default_smoothing if vowel_smoothing is None else vowel_smoothing)
@@ -136,6 +138,13 @@ class CausalVC:
         self.vowel_smoothing = bool(on)
         if hasattr(self.vc, "set_hidden_gate"):
             self.vc.set_hidden_gate(self.vowel_smoothing)
+
+    def change_look_back(self, seconds):
+        """How far back the content encoder looks, in seconds (0 or more than it was trained with: all of it); the
+        stream carries on. Shorter keeps long held notes steady."""
+        self.content_look_back = float(seconds)
+        if hasattr(self.vc, "set_look_back"):
+            self.vc.set_look_back(self.content_look_back)
 
     def change_index_rate(self, rate):
         """How much of what is said is drawn from the voice's own audio (0-1); the stream carries on.

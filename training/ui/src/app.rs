@@ -80,6 +80,9 @@ pub enum Message {
     Stop,
     Remove(usize),
     BuildNow(usize),
+    /// The builds saved when the window last closed: into the queue, or forgotten.
+    ResumeQueue,
+    DiscardQueue,
     /// Dragging a queued build by its handle: pressed on one row, over another, released.
     DragStart(usize),
     DragOver(usize),
@@ -258,6 +261,8 @@ impl cosmic::Application for App {
             Message::Stop => self.send("stop", json!({})),
             Message::Remove(index) => self.send("remove", json!({"index": index})),
             Message::BuildNow(index) => self.send("build_now", json!({"index": index})),
+            Message::ResumeQueue => self.send("resume_queue", json!({})),
+            Message::DiscardQueue => self.send("discard_queue", json!({})),
             Message::DragStart(index) => {
                 self.dragging = Some(index);
                 self.drop_on = Some(index);
@@ -487,6 +492,7 @@ pub fn error_text(error: &ErrorInfo) -> String {
         "missing_audio" => fl!("error-missing_audio"),
         "invalid_numbers" => fl!("error-invalid_numbers"),
         "busy" => fl!("error-busy"),
+        "missing_saved" => fl!("error-missing_saved", names = error.names.join(", ")),
         _ => fl!("error-other", message = error.message.clone()),
     }
 }

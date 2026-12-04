@@ -37,6 +37,9 @@ from engine.gpu import Device, backend_label, cuda_indices, default_index, gpu_n
 from engine.settings import (
     DEFAULT_RECORDING_FOLDER,
     MODEL_SETTING_KEYS,
+    FORMERLY_PER_VOICE_KEYS,
+    look_back_seconds,
+    saved_setting_keys,
     PERFORMANCE_DEFAULT_KEYS,
     CLEANUP_DEFAULT_KEYS,
     PITCH_CURVE_KEYS,
@@ -87,6 +90,7 @@ from tools.model_registry import (
     VoiceGroup,
     embedded_settings,
     group_voices,
+    is_antialiased,
     model_name_problem,
     move_to_trash,
     remove_if_empty,
@@ -296,6 +300,7 @@ class RealtimeEngine:
         self.settings = load_settings()
         self.normalize_settings()
         self.migrate_voice_settings()
+        self.adopt_former_voice_settings()
         self.settings.__dict__.update(self.model_settings_for(self.settings.model_name))
         self.log_startup_diagnostics()
 
@@ -586,6 +591,26 @@ class RealtimeEngine:
         if migrate_voice_settings(self.voice_settings, self.voice_groups, self.settings.model_name):
             self.save_voice_settings()
 
+    def adopt_former_voice_settings(self):
+        """Input gain and vowel smoothing used to be saved per voice: the voice in use passes its values on to the
+        now-global settings, once (from then on engine.json holds them)."""
+        group = self.voice_group(self.settings.model_name)
+        saved = self.voice_settings.get(group.name) if group is not None else None
+        if not isinstance(saved, dict):
+            return
+        in_config = saved_setting_keys()
+        adopted = False
+        for key in FORMERLY_PER_VOICE_KEYS:
+            if key in in_config or key not in saved:
+                continue
+            try:
+                setattr(self.settings, key, coerce_setting(key, saved[key]))
+                adopted = True
+            except SettingError:
+                continue
+        if adopted:
+            self.save_global_settings()
+
     def model_settings_for(self, model_name):
         """A voice's settings, shared by its checkpoints: the ones saved for the voice here, else the
         ones its checkpoints came with (the newest that carries any)."""
@@ -594,12 +619,21 @@ class RealtimeEngine:
             return model_settings_from(None)
         saved = self.voice_settings.get(group.name)
         if has_model_settings(saved):
-            return model_settings_from(saved)
-        for entry in reversed(group.checkpoints):
-            carried = embedded_settings(entry)
-            if carried is not None:
-                return model_settings_from(carried)
-        return model_settings_from(None)
+            source = saved
+        else:
+            source = next(
+                (carried for entry in reversed(group.checkpoints) if (carried := embedded_settings(entry)) is not None),
+                None,
+            )
+        values = model_settings_from(source)
+        if not (isinstance(source, dict) and "output_lpf" in source):
+            # Unless chosen for this voice, reshaping follows the voice (off for v4.5 and later) from the moment
+            # it is selected, not only once it loads: else a setting saved before then keeps it on for good.
+            model = getattr(self, "models_by_name", {}).get(model_name) or group.latest
+            antialiased = is_antialiased(model)
+            if antialiased is not None:
+                values["output_lpf"] = not antialiased
+        return values
 
     def save_voice_settings(self):
         try:
@@ -934,10 +968,12 @@ class RealtimeEngine:
             self.voice.change_index_rate(self.settings.index_rate)
         if "vowel_smoothing" in changed and hasattr(self.voice, "change_vowel_smoothing"):
             self.voice.change_vowel_smoothing(self.settings.vowel_smoothing)
+        if "content_look_back" in changed and hasattr(self.voice, "change_look_back"):
+            self.voice.change_look_back(look_back_seconds(self.settings.content_look_back))
         if "input_gain_db" in changed and getattr(self, "loudness", None) is not None:
             # The model follows the input level: earlier readings no longer apply.
             self.loudness.reset()
-        if {"input_denoise", "input_denoise_method"} & set(changed):
+        if {"input_denoise", "input_denoise_method", "hushwire_model"} & set(changed):
             self.refresh_denoiser()
         if "soften_treble" in changed:
             self.refresh_treble_softener()
@@ -957,7 +993,6 @@ class RealtimeEngine:
         updates = {key: getattr(defaults, key) for key in keys}
         if group == "general" and hasattr(self, "voice"):
             updates["output_lpf"] = not getattr(self.voice, "is_antialiased", False)
-            updates["vowel_smoothing"] = bool(getattr(self.voice, "default_smoothing", False))
         self.update_settings(updates)
         if group == "general":
             self.flush_model_settings_save(force=True)
@@ -1284,8 +1319,6 @@ class RealtimeEngine:
         self.voice = self.build_voice(model)
         if not self._has_saved_output_lpf(model):
             self.settings.output_lpf = not getattr(self.voice, "is_antialiased", False)
-        if not self._has_saved_setting(model, "vowel_smoothing"):
-            self.settings.vowel_smoothing = bool(getattr(self.voice, "default_smoothing", False))
 
     def _has_saved_output_lpf(self, model):
         return self._has_saved_setting(model, "output_lpf")
@@ -1306,12 +1339,12 @@ class RealtimeEngine:
                 *(get(key) for key in PITCH_MAP_KEYS),
                 cuda_graphs=self.settings.cuda_graphs,
                 index_rate=get("index_rate"),
+                content_look_back=look_back_seconds(self.settings.content_look_back),
                 pitch_curve_mode=get("pitch_curve_mode"),
                 pitch_curve_strength=get("pitch_curve_strength"),
                 pitch_curve_pivot_hz=self.settings.pitch_baseline_hz,
                 pitch_curve_points=get("pitch_curve_points"),
-                # unless this voice's settings choose it, the voice decides (on when trained with it)
-                vowel_smoothing=get("vowel_smoothing") if self._has_saved_setting(model, "vowel_smoothing") else None,
+                vowel_smoothing=self.settings.vowel_smoothing,
             )
         except Exception as error:
             raise EngineError(
@@ -1321,8 +1354,6 @@ class RealtimeEngine:
             ) from error
         if voice_settings is not None and not self._has_saved_output_lpf(model):
             voice_settings["output_lpf"] = not getattr(voice, "is_antialiased", False)
-        if voice_settings is not None and not self._has_saved_setting(model, "vowel_smoothing"):
-            voice_settings["vowel_smoothing"] = bool(getattr(voice, "default_smoothing", False))
         return voice
 
     @property
@@ -1955,7 +1986,7 @@ class RealtimeEngine:
         """For the UI: "ready", "needs_download", "downloading", "failed" or "unavailable"."""
         if not hushwire.available():
             return "unavailable"
-        if hushwire.model_ready():
+        if hushwire.model_ready(self.settings.hushwire_model):
             return "ready"
         return self.hushwire_download or "needs_download"
 
@@ -1965,14 +1996,19 @@ class RealtimeEngine:
             if not rnnoise.available():
                 return None
             return rnnoise.RNNoise(), RNNOISE_DELAY_SECONDS
-        if method == "hushwire" and hushwire.available() and hushwire.model_ready():
+        variant = self.settings.hushwire_model
+        if method == "hushwire" and hushwire.available() and hushwire.model_ready(variant):
             try:
-                denoiser = hushwire.Hushwire()
+                denoiser = hushwire.Hushwire(variant)
             except Exception as error:  # a damaged model file, or the runtime refusing it
                 printt("Hushwire could not start: %s", error)
                 return None
             return denoiser, denoiser.delay_seconds(self.block_frame)
         return None
+
+    def denoiser_key(self, method):
+        """Built denoisers are kept per method, and per model for Hushwire, so switching back is instant."""
+        return f"hushwire:{self.settings.hushwire_model}" if method == "hushwire" else method
 
     def refresh_denoiser(self):
         """Use the input denoiser the settings ask for, keeping the reported delay in step."""
@@ -1982,15 +2018,16 @@ class RealtimeEngine:
             method = self.settings.input_denoise_method
             chosen = None
             if self.settings.input_denoise:
-                if method not in self.denoisers:
-                    self.denoisers[method] = self.build_denoiser(method)
-                chosen = self.denoisers[method]
+                key = self.denoiser_key(method)
+                if key not in self.denoisers:
+                    self.denoisers[key] = self.build_denoiser(method)
+                chosen = self.denoisers[key]
             denoiser, delay = chosen or (None, 0.0)
             if denoiser is self.active_denoiser:
                 return
             self.delay_time += delay - self.active_denoise_delay
             self.active_denoiser, self.active_denoise_delay = denoiser, delay
-            names = {"rnnoise": "RNNoise", "hushwire": "Hushwire (Amazon Voice Focus)"}
+            names = {"rnnoise": "RNNoise", "hushwire": f"Hushwire (Amazon Voice Focus, {self.settings.hushwire_model})"}
             if denoiser is not None:
                 printt("Input noise reduction: %s, %d ms", names[method], round(delay * 1000))
             elif self.settings.input_denoise:
@@ -2025,7 +2062,8 @@ class RealtimeEngine:
         """Accept Hushwire's download notice and fetch its model in the background."""
         if not hushwire.available():
             raise EngineError("hushwire_unavailable", "wasmtime is not installed; reinstall the project.")
-        if hushwire.model_ready() or self.hushwire_download == "downloading":
+        variant = self.settings.hushwire_model
+        if hushwire.model_ready(variant) or self.hushwire_download == "downloading":
             return
         hushwire.accept_download()
         self.hushwire_download = "downloading"
@@ -2033,7 +2071,7 @@ class RealtimeEngine:
 
         def fetch():
             try:
-                path = hushwire.ensure_model()
+                path = hushwire.ensure_model(variant)
             except Exception as error:
                 self.hushwire_download = "failed"
                 printt("Hushwire model download failed: %s", error)
@@ -2044,8 +2082,8 @@ class RealtimeEngine:
                 self.status("hushwire_downloaded")
                 with self.denoise_lock:
                     # A denoiser that was missing for want of the model is built now.
-                    if self.denoisers.get("hushwire", False) is None:
-                        del self.denoisers["hushwire"]
+                    if self.denoisers.get(f"hushwire:{variant}", False) is None:
+                        del self.denoisers[f"hushwire:{variant}"]
                     self.refresh_denoiser()
             self.emit_state()
 

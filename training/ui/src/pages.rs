@@ -230,12 +230,35 @@ fn builds_page(app: &App) -> Element<'_, Message> {
             widget::text::caption(fl!("builds-queue-drag")).into(),
         ]));
     }
-    settings::view_column(vec![
-        current.into(),
-        queue.into(),
-        widget::text::caption(fl!("close-note")).into(),
-    ])
-    .into()
+    let mut sections: Vec<Element<'_, Message>> = vec![current.into(), queue.into()];
+    if !state.saved.is_empty() {
+        let mut saved = settings::section().title(fl!("builds-saved"));
+        for build in &state.saved {
+            saved = saved.add(
+                settings::item::builder(build.name.clone())
+                    .control(widget::text::caption(fl!("builds-steps", steps = build.steps))),
+            );
+        }
+        saved = saved.add(
+            settings::item::builder(fl!("builds-saved-detail")).control(
+                widget::row::with_capacity(2)
+                    .spacing(space.space_xs)
+                    .push(
+                        widget::button::suggested(fl!("resume-queue"))
+                            .leading_icon(widget::icon::from_name("media-playback-start-symbolic"))
+                            .on_press(Message::ResumeQueue),
+                    )
+                    .push(
+                        widget::button::standard(fl!("discard-queue"))
+                            .leading_icon(widget::icon::from_name("edit-delete-symbolic"))
+                            .on_press(Message::DiscardQueue),
+                    ),
+            ),
+        );
+        sections.push(saved.into());
+    }
+    sections.push(widget::text::caption(fl!("close-note")).into());
+    settings::view_column(sections).into()
 }
 
 fn log_page(app: &App) -> Element<'_, Message> {
@@ -338,10 +361,17 @@ pub fn control_bar(app: &App) -> Element<'_, Message> {
         status = status.push(widget::progress_bar::indeterminate_linear().girth(6.0).width(Length::Fill));
     }
 
+    let resume = (!state.saved.is_empty()).then(|| {
+        widget::button::standard(fl!("resume-queue-count", count = state.saved.len()))
+            .leading_icon(widget::icon::from_name("view-refresh-symbolic"))
+            .on_press(Message::ResumeQueue)
+    });
+
     widget::container(
-        widget::row::with_capacity(3)
+        widget::row::with_capacity(4)
             .push(primary)
             .push(queue)
+            .push_maybe(resume)
             .push(status)
             .spacing(space.space_s)
             .align_y(Alignment::Center),

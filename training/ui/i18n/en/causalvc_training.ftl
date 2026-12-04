@@ -79,7 +79,12 @@ builds-steps = { $steps } steps
 remove = Remove
 build-now = Build now
 builds-queue-drag = Drag a build by its handle to change the order. Build now saves the current build and puts it first in line, to resume after.
-close-note = Closing this window stops training the same way Stop does: a checkpoint is saved first.
+close-note = Closing this window stops training the same way Stop does: a checkpoint is saved first. The queue is kept, and the stopped build resumes first when you resume it.
+builds-saved = Saved from last time
+builds-saved-detail = These builds were waiting when the window closed. Nothing starts until you resume.
+resume-queue = Resume queue
+resume-queue-count = Resume queue ({ $count })
+discard-queue = Discard
 
 log-empty = Messages from training appear here.
 clear-log = Clear
@@ -88,6 +93,7 @@ error-invalid_name = Give the voice a name using letters, digits, '-', '_' or '.
 error-missing_audio = The recordings folder or file doesn't exist.
 error-invalid_numbers = Steps, the save interval and the batch size must be whole numbers of at least 1.
 error-busy = A voice is already training. Add this one to the queue instead.
+error-missing_saved = The recordings are missing for { $names }, so they stay saved. Check that the drive or folder is available, then resume again.
 error-other = { $message }
 
 # Updates (the same keys in the realtime and training apps)

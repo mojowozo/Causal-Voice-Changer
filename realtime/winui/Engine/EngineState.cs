@@ -219,6 +219,8 @@ public sealed class Settings
     public int AsioBuffer;
     public bool InputDenoise;
     public string InputDenoiseMethod = "hushwire";
+    /// Hushwire's model: "c10" (lightest) to "c100" (most thorough).
+    public string HushwireModel = "c20";
     /// Replay each block's recorded GPU work (a CUDA graph) instead of launching it piece by piece.
     public bool CudaGraphs = true;
     /// Stretch sudden mid-word treble in the converted voice (5 ms of look-ahead).
@@ -244,6 +246,8 @@ public sealed class Settings
     public bool OutputLpf = true;
     public double IndexRate;
     public bool VowelSmoothing;
+    /// How far back the content encoder looks, in seconds; 1.8 (the top) is all of its trained window. Global.
+    public double ContentLookBack = 0.5;
 
     public static List<double[]> DefaultCurvePoints() =>
     [
@@ -280,6 +284,7 @@ public sealed class Settings
         AsioBuffer = json.IntOrNull("asio_buffer") ?? 0,
         InputDenoise = json.Bool("input_denoise"),
         InputDenoiseMethod = json.Str("input_denoise_method", "hushwire"),
+        HushwireModel = json.Str("hushwire_model", "c20"),
         CudaGraphs = json.BoolOr("cuda_graphs", true),
         SoftenTreble = json.BoolOr("soften_treble", true),
         LoudnessTarget = json.Str("loudness_target", "voice_chat"),
@@ -303,6 +308,7 @@ public sealed class Settings
         OutputLpf = json.BoolOr("output_lpf", true),
         IndexRate = json.DoubleOrNull("index_rate") ?? 0,
         VowelSmoothing = json.BoolOr("vowel_smoothing", true),
+        ContentLookBack = json.DoubleOrNull("content_look_back") ?? 0.5,
     };
 }
 

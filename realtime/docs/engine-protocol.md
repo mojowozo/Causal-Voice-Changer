@@ -112,8 +112,9 @@ translate by `code`.
 | `recording_folder` | string | live |
 | `recording_mode` | `"separate"` \| `"mix"` \| `"stereo"` | live (next recording) |
 | `file_input_volume` | number 0–1 | live |
-| `input_gain_db` / `output_gain_db` / `monitor_gain_db` | number | live, per voice |
-| `noise_gate_db` | number | live, per voice (−60 = off) |
+| `input_gain_db` | number | live, global (saved per voice before; the voice in use passed its value on once) |
+| `output_gain_db` / `monitor_gain_db` | number | live, per voice |
+| `noise_gate_db` | number | live, global (−60 = off) |
 | `pitch` | number (semitones) | live, per voice |
 | `pitch_offset_hz` | number (Hz, −300 to 300) added to the shifted pitch of voiced frames | live, per voice |
 | `pitch_floor_hz` | number (Hz, 0–500; 0 = none): output pitch below it keeps only `pitch_floor_keep` of its drop | live, per voice |
@@ -122,6 +123,8 @@ translate by `code`.
 | `pitch_ceiling_keep` | number 0–1 (default 0.25): share of the rise above the ceiling kept, in semitones | live, per voice |
 | `output_lpf` | bool (default true for v4 voices, false for antialiased ones until set): 13 kHz output low-pass against v4's high-end mirroring; the band it removes is refilled with noise shaped like the voice's own top band (breath, "s"), following its 6–9 kHz loudness; no added latency | live, per voice |
 | `index_rate` | number 0–1 (default 0 = off): how much of each content frame is drawn from the voice's index; does nothing for a voice without one (`has_index`) | live, per voice |
+| `vowel_smoothing` | bool (default true): gated smoothing of held, voiced sounds | live, global (per voice before; reset with `cleanup`) |
+| `content_look_back` | number (seconds, 0.1–1.8; default 0.5; 1.8 = full): how far back the content encoder's attention looks, per layer; the top of the range uses the encoder's whole trained window whatever its length. Shorter keeps long held notes from drifting noisy | live, global (reset with `cleanup`) |
 
 Per-voice settings are shared by every checkpoint of a voice and saved under the voice's
 name in `configs/voice_settings.json` (with `"checkpoint"`, the picked checkpoint when it is

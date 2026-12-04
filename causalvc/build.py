@@ -257,6 +257,7 @@ def main() -> None:
     argv += ["--base-reg", str(base_reg)] if base_reg > 0 else []
     argv += ["--bf16"] if a.bf16 else []
     argv += ["--colour-aug", str(a.colour_aug)] if a.colour_aug else []
+    argv += ["--s-aug", str(base["s_aug"])] if base.get("s_aug") else []  # else the voice re-learns the input's "s" level
     argv += ["--ema", str(a.ema)] if a.ema else []
     make_index(run_dir, encoder, a.audio, a.device)
     make_tone_ref(run_dir, a.audio, a.device)

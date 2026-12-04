@@ -212,7 +212,7 @@ class AntiAliasedDecoderTest(unittest.TestCase):
                 "encoder": "runs/models/enc-100hz-v4/encoder.pt", "disc": 2, "bands": 4, "lookahead": 0, "channels": 384,
                 "dim": 256, "exc": "bandlimit", "antialias": True, "aa_filter": 2, "aa_ups_only": True, "aa_ups_min_hz": 24000,
                 "aper": True, "breath_bands": "high", "steady_breath": True, "vowel_breath": True, "breath_cap": 8.0,
-                "breath_flat": 0.015, "aa_ups_keep_hz": 5700}))
+                "breath_flat": 0.015, "aa_ups_keep_hz": 5700, "s_aug": 0.6}))
             for decorr in ("10", "0"):
                 with patch.object(build, "make_index"), patch("causalvc.decoder.train.main", side_effect=fake_train_main):
                     build.sys.argv = ["build.py", "--name", "TestAir", "--audio", str(audio), "--base", str(base_dir),
@@ -220,6 +220,7 @@ class AntiAliasedDecoderTest(unittest.TestCase):
                     build.main()
                 argv3 = captured["argv"]
                 self.assertIn("--steady-breath", argv3)
+                self.assertEqual(argv3[argv3.index("--s-aug") + 1], "0.6")  # else the voice re-learns the input's "s"
                 self.assertEqual(argv3[argv3.index("--aa-ups-keep-hz") + 1], "5700")
                 self.assertEqual(argv3[argv3.index("--breath-bands") + 1], "high")
                 if decorr == "10":

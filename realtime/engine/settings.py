@@ -28,6 +28,8 @@ RECORDING_MODES = ("separate", "mix", "stereo")
 LOUDNESS_TARGETS = ("voice_chat", "streaming")
 #: Input noise reduction: Hushwire (Amazon Voice Focus, ~31 ms) or RNNoise (20 ms).
 INPUT_DENOISE_METHODS = ("hushwire", "rnnoise")
+#: Hushwire's model sizes (tools.hushwire.VARIANTS), lightest first.
+HUSHWIRE_MODELS = ("c10", "c20", "c50", "c100")
 #: The largest pitch offset, in Hz, either way, and the highest pitch floor/ceiling (0 = off).
 PITCH_OFFSET_LIMIT = 300.0
 PITCH_FLOOR_LIMIT = 500.0
@@ -80,8 +82,16 @@ ASIO_BUFFER_SIZES = (0, 32, 64, 96, 128, 192, 256, 512, 1024, 2048)
 MONITOR_HOTKEY_MAX_LENGTH = 64
 
 # Protocol name -> key in a voice's saved settings (voice_settings.json, realtime_settings.json).
+#: content_look_back in seconds: shortest, and the top, which means the encoder's whole trained window (1.8 s for the
+#: 100 Hz encoders every current voice uses; a 50 Hz encoder's 3 s also counts as full at the top).
+CONTENT_LOOK_BACK_RANGE = (0.1, 1.8)
+
+
+def look_back_seconds(value: float) -> float:
+    """The content_look_back setting as the voice takes it: 0 (the encoder's whole window) at the top of the range."""
+    return 0.0 if value >= CONTENT_LOOK_BACK_RANGE[1] - 1e-6 else float(value)
+
 MODEL_SETTING_FILE_KEYS = {
-    "input_gain_db": "input_gain_db",
     "output_gain_db": "output_gain_db",
     "monitor_gain_db": "monitor_gain_db",
     "pitch": "pitch",
@@ -95,7 +105,6 @@ MODEL_SETTING_FILE_KEYS = {
     "pitch_curve_points": "pitch_curve_points",
     "output_lpf": "output_lpf",
     "index_rate": "index_rate",
-    "vowel_smoothing": "vowel_smoothing",
 }
 MODEL_SETTING_KEYS = tuple(MODEL_SETTING_FILE_KEYS)
 #: The Model page's reset restores every per-voice setting.
@@ -142,6 +151,8 @@ class EngineSettings:
     noise_gate_db: float = -60.0
     input_denoise: bool = False
     input_denoise_method: str = "hushwire"
+    #: Which of Hushwire's models: c10 is the lightest on the CPU, c100 the most thorough.
+    hushwire_model: str = "c20"
     #: Record each block's GPU work once and replay it (a CUDA graph): about half the time per block
     #: and far steadier. Falls back on its own where recording fails; off runs block by block.
     cuda_graphs: bool = True
@@ -186,6 +197,10 @@ class EngineSettings:
     #: smoother vowels ("ee" most), consonants untouched, no added delay. On by default for every voice (v4, v6, and
     #: from male and female inputs alike it measured smoother, with onsets and syllable movement kept); a switch-off.
     vowel_smoothing: bool = True
+    #: How far back (seconds, per encoder layer) the content encoder's attention looks, CONTENT_LOOK_BACK_RANGE; the top is
+    #: "full" (what the encoder was trained with). Shorter keeps long held notes from drifting noisy (the encoder learned
+    #: from speech, whose vowels are short; ADR 0004); speech measured nearly the same down to 0.5 s.
+    content_look_back: float = 0.5
 
     @property
     def input_gain(self):
@@ -223,8 +238,14 @@ CLEANUP_DEFAULT_KEYS = (
     "noise_gate_db",
     "input_denoise",
     "input_denoise_method",
+    "hushwire_model",
     "soften_treble",
+    "vowel_smoothing",
+    "content_look_back",
 )
+#: Settings that used to be saved per voice and are now global (engine.json): until engine.json has one, the voice
+#: in use at the first start after the change passes its saved value on.
+FORMERLY_PER_VOICE_KEYS = ("input_gain_db", "vowel_smoothing")
 
 
 def db_to_linear(db):
@@ -273,6 +294,8 @@ def coerce_setting(key, value):
             value = min(max(value, 0.0), 1.0)
         if key == "file_input_volume":
             value = min(max(value, 0.0), 1.0)
+        if key == "content_look_back":
+            value = min(max(value, CONTENT_LOOK_BACK_RANGE[0]), CONTENT_LOOK_BACK_RANGE[1])
         return value
     if key == "pitch_curve_points":
         return sanitize_curve_points(value)
@@ -294,6 +317,7 @@ def coerce_setting(key, value):
         "recording_mode": RECORDING_MODES,
         "loudness_target": LOUDNESS_TARGETS,
         "input_denoise_method": INPUT_DENOISE_METHODS,
+        "hushwire_model": HUSHWIRE_MODELS,
         "pitch_curve_mode": PITCH_CURVE_MODES,
     }.get(key)
     if allowed and value not in allowed:
@@ -319,6 +343,16 @@ def load_settings(path=ENGINE_CONFIG_PATH):
         except SettingError:
             continue
     return settings
+
+
+def saved_setting_keys(path=ENGINE_CONFIG_PATH):
+    """The keys engine.json holds (empty when it is missing or unreadable)."""
+    try:
+        with open(path, "r", encoding="utf-8") as config_file:
+            saved = json.load(config_file)
+    except (OSError, ValueError):
+        return set()
+    return set(saved) if isinstance(saved, dict) else set()
 
 
 def save_settings(settings, path=ENGINE_CONFIG_PATH):

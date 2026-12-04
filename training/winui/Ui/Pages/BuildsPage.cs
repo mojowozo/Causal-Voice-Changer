@@ -12,6 +12,7 @@ public sealed class BuildsPage : PageBase
 {
     readonly SettingsSection _current = new(S.BuildsCurrent);
     readonly SettingsSection _queue = new(S.BuildsQueue);
+    readonly SettingsSection _saved = new(S.BuildsSaved);
     readonly ObservableCollection<ListViewItem> _rows = [];
     readonly ListView _list;
     int _dragFrom = -1;
@@ -44,6 +45,7 @@ public sealed class BuildsPage : PageBase
 
         Column.Children.Add(_current);
         Column.Children.Add(_queue);
+        Column.Children.Add(_saved);
         var note = Build.Caption(S.CloseNote);
         note.Margin = new Thickness(4, 12, 4, 0);
         Column.Children.Add(note);
@@ -53,9 +55,19 @@ public sealed class BuildsPage : PageBase
     {
         // Progress arrives every second; the rows only change with the phase or the queue.
         string key = $"{state.Running}\n{S.Phase(state)}\n{state.Current?.Name}\n"
-            + string.Join("\n", state.Queue.Select(build => $"{build.Name}\t{build.Steps}"));
+            + string.Join("\n", state.Queue.Select(build => $"{build.Name}\t{build.Steps}"))
+            + "\nsaved\n" + string.Join("\n", state.Saved.Select(build => $"{build.Name}\t{build.Steps}"));
         if (key == _rendered) return;
         _rendered = key;
+
+        _saved.Clear();
+        _saved.Visibility = state.Saved.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var saved in state.Saved)
+            _saved.Add(new SettingRow(saved.Name, null, Build.Caption(S.BuildsSteps(saved.Steps))));
+        if (state.Saved.Count > 0)
+            _saved.Add(new SettingRow(S.BuildsSavedDetail, null, Build.Row(
+                Build.Button(S.ResumeQueue, (_, _) => Host.Send("resume_queue"), "\uE768", "AccentButtonStyle"),
+                Build.Button(S.DiscardQueue, (_, _) => Host.Send("discard_queue"), "\uE74D"))));
 
         _current.Clear();
         _current.Add(state.Current is { } build && state.Running

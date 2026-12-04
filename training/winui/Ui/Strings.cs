@@ -75,7 +75,12 @@ static class S
     public const string Remove = "Remove";
     public const string BuildNow = "Build now";
     public const string BuildsQueueDrag = "Drag a build to change the order. Build now saves the current build and puts it first in line, to resume after.";
-    public const string CloseNote = "Closing this window terminates training and saves a checkpoint.";
+    public const string CloseNote = "Closing this window terminates training and saves a checkpoint. The queue is kept, and the stopped build resumes first when you resume it.";
+    public const string BuildsSaved = "Saved from last time";
+    public const string BuildsSavedDetail = "These builds were waiting when the window closed. Nothing starts until you resume.";
+    public const string ResumeQueue = "Resume queue";
+    public static string ResumeQueueCount(int count) => $"Resume queue ({count})";
+    public const string DiscardQueue = "Discard";
 
     public const string LogEmpty = "Messages from training appear here.";
     public const string ClearLog = "Clear";
@@ -96,8 +101,9 @@ static class S
         };
     }
 
-    public static string Error(string code, string message) => code switch
+    public static string Error(string code, string message, IReadOnlyList<string> names) => code switch
     {
+        "missing_saved" => $"The recordings are missing for {string.Join(", ", names)}, so they stay saved. Check that the drive or folder is available, then resume again.",
         "invalid_name" => "Give the voice a name using letters, digits, '-', '_' or '.'.",
         "missing_audio" => "The recordings folder or file doesn't exist.",
         "invalid_numbers" => "Steps, the save interval and the batch size must be whole numbers of at least 1.",
