@@ -74,6 +74,12 @@ public sealed class PitchCurveCanvas : UserControl
         double floorHz, double floorKeep, double ceilingHz, double ceilingKeep,
         List<double[]> points)
     {
+        // Every state the engine sends comes here; most change nothing drawn.
+        bool unchanged = mode == _mode && strength == _strength && baselineHz == _baselineHz
+            && pitchSt == _pitchSt && offsetHz == _offsetHz && floorHz == _floorHz && floorKeep == _floorKeep
+            && ceilingHz == _ceilingHz && ceilingKeep == _ceilingKeep
+            && (_draggingPoint is not null || SamePoints(points, _points));
+        if (unchanged) return;
         _mode = mode;
         _strength = strength;
         _baselineHz = baselineHz;
@@ -87,6 +93,9 @@ public sealed class PitchCurveCanvas : UserControl
             _points = points.Select(p => new[] { p[0], p[1] }).ToList();
         Redraw();
     }
+
+    static bool SamePoints(List<double[]> a, List<double[]> b) =>
+        a.Count == b.Count && a.Zip(b).All(pair => pair.First.AsSpan().SequenceEqual(pair.Second));
 
     public void UpdateLivePitch(double inHz, double outHz)
     {

@@ -29,6 +29,8 @@ public sealed partial class MainWindow : Window, IHost
     readonly DispatcherQueue _ui;
     readonly EngineConnection _engine;
     readonly Dictionary<long, Pending> _pending = [];
+    /// Commands whose senders wait for the engine's answer (SendSettingAsync).
+    readonly Dictionary<long, TaskCompletionSource> _answers = [];
     readonly Dictionary<PageKind, UIElement> _pages = [];
     readonly ModelPage _modelPage;
     readonly LibraryPage _libraryPage;
@@ -196,8 +198,26 @@ public sealed partial class MainWindow : Window, IHost
 
     public long? Send(string cmd, JsonObject? args = null) => _engine.Send(cmd, args);
 
-    public void SendSetting(string key, JsonNode? value) =>
-        Send("update_settings", new JsonObject { ["settings"] = new JsonObject { [key] = value } });
+    public void SendSetting(string key, JsonNode? value) => Send("update_settings", SettingArgs(key, value));
+
+    public Task SendSettingAsync(string key, JsonNode? value)
+    {
+        if (Send("update_settings", SettingArgs(key, value)) is not long id) return Task.CompletedTask;
+        // Answers are handled on this thread, so this one cannot have come yet.
+        var answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _answers[id] = answered;
+        return answered.Task;
+    }
+
+    static JsonObject SettingArgs(string key, JsonNode? value) =>
+        new() { ["settings"] = new JsonObject { [key] = value } };
+
+    /// No answers will come on a connection that is gone (or new): stop waiting for them.
+    void ReleaseAnswers()
+    {
+        foreach (var answered in _answers.Values) answered.TrySetResult();
+        _answers.Clear();
+    }
 
     void Run(string function)
     {
@@ -290,10 +310,12 @@ public sealed partial class MainWindow : Window, IHost
                 _failure = null;
                 ShowConnection();
                 _pending.Clear();
+                ReleaseAnswers();
                 _starting = false;
                 break;
             case EngineEvent.Disconnected(var reason):
                 _connected = false;
+                ReleaseAnswers();
                 _ready = false;
                 State = null;
                 _failure = reason;
@@ -382,6 +404,7 @@ public sealed partial class MainWindow : Window, IHost
 
     void HandleResponse(EngineEvent.Response response)
     {
+        if (_answers.Remove(response.Id, out var answered)) answered.TrySetResult();
         if (response.Id == _logRequest)
         {
             _logRequest = null;

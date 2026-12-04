@@ -14,6 +14,8 @@ public interface IHost
     Meters Meters { get; }
     long? Send(string cmd, JsonObject? args = null);
     void SendSetting(string key, JsonNode? value);
+    /// Send one setting; the task ends once the engine has answered (at once when not connected).
+    Task SendSettingAsync(string key, JsonNode? value);
     void Toast(string text);
     void ShowPage(PageKind page);
     /// Change the output gain by the output-level suggestion.
@@ -60,10 +62,10 @@ public abstract class PageBase : UserControl
     /// About 20 times a second while running.
     public virtual void UpdateMeters(EngineState state, Meters meters) { }
 
-    protected void SendNum(Num num, double value)
+    protected Task SendNum(Num num, double value)
     {
         if (Host.State is { } state) num.Set(state.Settings, value);
-        Host.SendSetting(num.Key(), JsonValue.Create(value));
+        return Host.SendSettingAsync(num.Key(), JsonValue.Create(value));
     }
 
     protected Grid ResetRow(string label, string group) => Build.Bar(
