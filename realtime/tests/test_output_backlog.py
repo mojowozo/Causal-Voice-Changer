@@ -8,6 +8,7 @@ is queued shortens a pause instead, which is inaudible.
 
 import queue
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -63,16 +64,59 @@ class BacklogTrimTest(unittest.TestCase):
 
     def test_a_normal_queue_keeps_its_silence(self):
         fifo = self.engine.output_queue
-        fifo.write(np.zeros((self.block // 2, 1), np.float32))  # usual leftover
+        self.engine.note_read_period(fifo, 480)  # the device reads 10 ms at a time
+        fifo.write(np.zeros((480, 1), np.float32))  # usual leftover: up to a period
         self.engine.queue_output(fifo, self.silence)
-        self.assertEqual(fifo.available_frames, self.block // 2 + self.block)
+        self.assertEqual(fifo.available_frames, 480 + self.block)
+        self.assertEqual(self.engine.trimmed_frames, 0)
+
+    def test_a_stall_shorter_than_a_block_does_not_stay_as_delay(self):
+        engine = engine_with_fifo(block_time=0.04)
+        engine.latest_infer_time = 5  # a GPU with Fast replay: the 25 ms floor sets the margin
+        fifo, block, period = engine.output_queue, engine.block_frame, 480
+        silence = np.zeros(block, dtype=np.float32)
+
+        def one_block():  # real time: the worker writes a block, then the device reads it in periods
+            before = fifo.available_frames
+            engine.queue_output(fifo, silence)
+            for _ in range(block // period):
+                engine.note_read_period(fifo, period)
+                fifo.read(period)
+            return before
+
+        for _ in range(3):
+            self.assertEqual(one_block(), 0)  # steady state: nothing waiting when a block is written
+        fifo.write(np.zeros((int(0.05 * RATE), 1), np.float32))  # a 50 ms stall: under a block plus margin
+        waits = [one_block() for _ in range(4)]
+        limit = int(core.BACKLOG_MARGIN_SECONDS * RATE) + period
+        self.assertEqual(waits[0], int(0.05 * RATE))
+        self.assertLessEqual(waits[1], limit)  # caught up on the next silence, keeping the margin
+        self.assertEqual(waits[-1], waits[1])
+        self.assertEqual(engine.trimmed_frames, int(0.05 * RATE) - limit)
+
+    def test_a_partial_trim_keeps_the_rest_of_the_silence_and_then_speech_whole(self):
+        fifo = self.engine.output_queue
+        self.engine.latest_infer_time = 5
+        backlog = int(core.BACKLOG_MARGIN_SECONDS * RATE) + 1000
+        fifo.write(np.zeros((backlog, 1), np.float32))
+        self.engine.queue_output(fifo, self.silence)
+        self.assertEqual(self.engine.trimmed_frames, 1000)
+        self.assertEqual(fifo.available_frames, backlog + self.block - 1000)
+        before = fifo.available_frames
+        self.engine.queue_output(fifo, self.speech)
+        self.assertEqual(fifo.available_frames, before + self.block)
 
     def test_margin_grows_with_slow_inference(self):
         fifo = self.engine.output_queue
-        self.engine.latest_infer_time = 80  # 2 x 80 ms > 60 ms
-        fifo.write(np.zeros((self.block + int(0.1 * RATE), 1), np.float32))
+        self.engine.latest_infer_time = 80  # margin 2 x 80 ms = 160 ms instead of 25 ms
+        fifo.write(np.zeros((int(0.15 * RATE), 1), np.float32))
         self.engine.queue_output(fifo, self.silence)
         self.assertEqual(self.engine.trimmed_frames, 0)
+        fifo.write(np.zeros((int(0.1 * RATE), 1), np.float32))
+        self.engine.queue_output(fifo, self.silence)
+        self.assertGreater(self.engine.trimmed_frames, 0)
+        self.assertEqual(fifo.available_frames - self.engine.block_frame + self.engine.trimmed_frames,
+                         int(0.15 * RATE) + self.engine.block_frame + int(0.1 * RATE))
 
     def test_file_playback_is_left_alone(self):
         fifo = self.engine.output_queue
@@ -260,6 +304,21 @@ class FitBlockTest(unittest.TestCase):
         self.assertAlmostEqual(engine.settings.block_time, engine.block_frame / RATE)
         self.assertEqual(engine.input_wav.shape[0], 2 * engine.block_frame)
         self.assertIn(("warm", engine.block_frame), engine.calls)
+
+    def test_a_raised_chunk_is_not_saved_and_ends_with_the_run(self):
+        engine = self.engine(0.018)
+        engine.fit_block_to_device(480)
+        self.assertGreater(engine.settings.block_time, 0.02)  # this run uses (and shows) the raised chunk
+        saved = []
+        with mock.patch.object(core, "save_settings", lambda settings: saved.append(settings.block_time)):
+            engine.save_global_settings()
+        self.assertEqual(saved, [0.02])  # the chunk as chosen
+        engine.running = False
+        with mock.patch.object(engine, "stop_file_playback", side_effect=RuntimeError("stop reached")):
+            with self.assertRaises(RuntimeError):
+                engine.stop()
+        self.assertAlmostEqual(engine.settings.block_time, 0.02)
+        self.assertIsNone(engine.requested_block_time)
 
 if __name__ == "__main__":
     unittest.main()

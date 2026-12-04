@@ -93,12 +93,17 @@ static class Build
         return grid;
     }
 
-    /// Replace a ComboBox's items only when they changed (re-setting closes an open list).
+    /// Replace a ComboBox's items only when they changed (re-setting closes an open list). The selection is
+    /// cleared first: a selected index past the end of a shorter new list (checkpoint 20 of a voice with 20,
+    /// then a voice with 10) can bring the window down. Every caller sets the index it wants right after.
     public static void SetItems(ComboBox box, IReadOnlyList<string> items)
     {
         var current = box.ItemsSource as IReadOnlyList<string>;
         if (current is null || !current.SequenceEqual(items))
+        {
+            box.SelectedIndex = -1;
             box.ItemsSource = items.ToList();
+        }
     }
 }
 

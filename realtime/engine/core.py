@@ -13,6 +13,7 @@ JACK worker, and the file decoder only touch the audio buffers and the
 ``latest_*`` meter values.
 """
 
+import dataclasses
 import gc
 import json
 import math
@@ -718,7 +719,7 @@ class RealtimeEngine:
         if self.settings.model_name == name and rest:  # the selection stays with the voice
             self.settings.model_name = VoiceGroup(group.name, tuple(rest)).latest.name
         self.reload_models()
-        save_settings(self.settings)
+        self.save_global_settings()
         self.status("model_deleted", name=name)
 
     def delete_voice(self, voice):
@@ -757,7 +758,7 @@ class RealtimeEngine:
         if forgot:
             self.save_voice_settings()
         self.reload_models()
-        save_settings(self.settings)
+        self.save_global_settings()
         self.status("voice_deleted", voice=group.name, count=len(names))
 
     def rename_model(self, name, new_name):
@@ -809,7 +810,7 @@ class RealtimeEngine:
                 self.voice_settings[new_group.name] = {**self.voice_settings.get(new_group.name, {}), **voice}
         self.save_voice_settings()
         self.reload_models()
-        save_settings(self.settings)
+        self.save_global_settings()
         self.status("model_renamed", name=name, new_name=new_name)
 
     def reload_devices(self):
@@ -819,7 +820,7 @@ class RealtimeEngine:
         self.devices.refresh()
         self.asio_sizes.clear()
         self.normalize_settings()
-        save_settings(self.settings)
+        self.save_global_settings()
         self.emit_state()
 
     # ------------------------------------------------------------------
@@ -853,6 +854,8 @@ class RealtimeEngine:
         if not changed:
             self.emit_state()
             return
+        if "block_time" in changed:  # chosen now, so no raise from an earlier start applies
+            self.requested_block_time = None
         previous_model = self.settings.model_name
         previous_model_settings = self.settings.model_dict()
         # Another checkpoint of the same voice keeps the voice's settings; switching to another voice
@@ -910,7 +913,7 @@ class RealtimeEngine:
             self.stop()
             self.status("settings_changed")
         if any(key not in MODEL_SETTING_KEYS for key in changed):
-            save_settings(self.settings)
+            self.save_global_settings()
         self.emit_state()
 
     def apply_hot_settings(self, changed):
@@ -1151,7 +1154,7 @@ class RealtimeEngine:
         self.refresh_denoiser()  # prepare_inference cleared the last stream's denoiser
         self.refresh_treble_softener()
         self.refresh_output_lpf()
-        save_settings(self.settings)
+        self.save_global_settings()
         self.status(
             "passthrough_started" if self.function == "im" else "conversion_started"
         )
@@ -1421,6 +1424,12 @@ class RealtimeEngine:
         if not graph:
             self.fit_block_to_device(multiple)
 
+    def save_global_settings(self):
+        """Save the global settings, with the chunk the user chose rather than one fit_block_to_device raised
+        for this run (the raise is redone at every start that needs it)."""
+        requested = getattr(self, "requested_block_time", None)
+        save_settings(self.settings if requested is None else dataclasses.replace(self.settings, block_time=requested))
+
     def fit_block_to_device(self, multiple):
         """Without Fast GPU replay a short chunk can take most of its own length to convert (an RTX
         5050: 11.5 ms of a 20 ms chunk), and a slower device none of it: then the output runs dry
@@ -1448,6 +1457,8 @@ class RealtimeEngine:
             round(1000 * block_seconds), round(1000 * frames / self.samplerate), 1000 * took, round(1000 * block_seconds),
         )
         self.block_frame = frames
+        if getattr(self, "requested_block_time", None) is None:  # saved as chosen; the raise lasts this run
+            self.requested_block_time = self.settings.block_time
         self.settings.block_time = frames / self.samplerate
         self.input_wav = torch.zeros(2 * self.block_frame, device=self.config.device, dtype=torch.float32)
         self.input_wav_denoise = self.input_wav.clone()
@@ -1730,6 +1741,7 @@ class RealtimeEngine:
         self.native_worker_wakeup.set()
 
     def output_audio_callback(self, outdata, frames, times, status):
+        self.note_read_period(self.output_queue, frames)
         block, dropped = self.read_audio_target(self.output_queue, frames)
         if block is not None:
             self.output_flowing = True
@@ -1739,6 +1751,20 @@ class RealtimeEngine:
         # Use the real device callback timeline for recording.  The output
         # can be delayed by the engine's buffers, which is intentionally preserved.
         self.recorder.enqueue("output", mono)
+
+    def note_read_period(self, target, frames):
+        """Audio callbacks: remember the most frames a device has read from ``target`` at once (its period)."""
+        periods = self.__dict__.setdefault("_read_periods", {})
+        entry = periods.get(id(target))
+        if entry is None or entry[0] is not target:
+            periods[id(target)] = (target, int(frames))
+        elif frames > entry[1]:
+            periods[id(target)] = (target, int(frames))
+
+    def read_period(self, target):
+        """The most frames a device has read from ``target`` at once, or 0 before it has read."""
+        entry = self.__dict__.get("_read_periods", {}).get(id(target))
+        return entry[1] if entry is not None and entry[0] is target else 0
 
     @staticmethod
     def read_audio_target(target, frames):
@@ -1832,6 +1858,7 @@ class RealtimeEngine:
 
     def write_monitor_block(self, outdata, frames):
         """Write the next monitor audio to its channels, leaving the others."""
+        self.note_read_period(self.monitor_queue, frames)
         block, dropped = self.read_audio_target(self.monitor_queue, frames)
         mono = self.play_seam("monitor", self.monitor_queue, block, frames, bool(dropped))
         if block is None and not mono.any():
@@ -1841,6 +1868,8 @@ class RealtimeEngine:
     def stop(self):
         was_running = self.running
         self.running = False
+        if getattr(self, "requested_block_time", None) is not None:  # back to the chosen chunk (fit again next start)
+            self.settings.block_time, self.requested_block_time = self.requested_block_time, None
         self.stop_file_playback()
         if self.recorder.active:
             self.stop_recording()
@@ -2120,15 +2149,24 @@ class RealtimeEngine:
         if not self.file_source_active and silent:
             margin = max(BACKLOG_MARGIN_SECONDS, 2 * self.latest_infer_time / 1000)
             queued = self.queued_frames(target)
-            if queued >= self.block_frame + int(margin * self.samplerate):
-                self.trimmed_frames += block.shape[0]
+            if isinstance(target, AudioFrameFifo):
+                # Input and output share the device's timing, so just before a block is written the queue
+                # normally holds less than one device period. Anything over a period plus the margin is a
+                # backlog from a stall: drop that much from the front of this silence (one block at most).
+                cut = min(block.shape[0], queued - int(margin * self.samplerate) - self.read_period(target))
+            else:  # whole blocks: drop one only when enough stays queued to cover it
+                cut = block.shape[0] if queued >= self.block_frame + int(margin * self.samplerate) else 0
+            if cut > 0:
+                self.trimmed_frames += cut
                 seam[2] = True
                 printt(
                     "Output backlog %.0f ms: dropped %.0f ms of silence to catch up",
                     1000 * queued / self.samplerate,
-                    1000 * block.shape[0] / self.samplerate,
+                    1000 * cut / self.samplerate,
                 )
-                return
+                if cut >= block.shape[0]:
+                    return
+                block = block[cut:]
         if seam[2] and block.size > 0:
             n = min(BACKLOG_RAMP_SAMPLES, block.shape[0])
             w = np.linspace(0.0, 1.0, n, endpoint=False, dtype=np.float32)

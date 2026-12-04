@@ -74,7 +74,7 @@ static class S
     public static string PitchBaselineLearning(int seconds) => $"Listening… {seconds} s";
     public const string PitchBaselineStartHint = "Start converting to learn your baseline pitch";
     public const string OutputLpf = "High-end reshaping";
-    public const string OutputLpfDetail = "Replaces the high-end harmonics with shaped noise to reduce aliasing (on for v4 models by default)";
+    public const string OutputLpfDetail = "Replaces the high-end harmonics with shaped noise to reduce aliasing. On by default for voices built on v4 or older; voices built on v4.5 don't need it";
     public const string VowelSmoothing = "Vowel smoothing";
     public const string VowelSmoothingDetail = "Steadies held vowels (most noticeable on \"ee\" sounds) without softening consonants or adding delay";
     public const string PitchOffset = "Pitch offset (Hz)";

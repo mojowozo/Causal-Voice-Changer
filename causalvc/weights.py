@@ -48,6 +48,18 @@ PRETRAINED_BASES: dict[str, tuple[str, str, dict[str, str]]] = {
             "args.json": "5d4c6c958193497f29abf436d6900f699a4fae1b0845ebe0d6d1f7ce1932937b",
         },
     ),
+    # v4 fine-tuned: the 24 kHz upsampler keeps up to 5.3 kHz and blocks its mirror images, with steady breath noise
+    # above 4 kHz, so the highs are neither hissy nor buzzy; needs the steady-breath and keep-hz decoder options.
+    "v4.5": (
+        "causalvc-base-v4.5",
+        "https://huggingface.co/buckets/Mojobigbones/cvc/resolve/causalvc-base-v4.5.zip?download=true",
+        {
+            "last.pt": "8c3253b311e724454eebd11e64b8470c734a6bd12aaba70e7e1e24cc2ee470d3",
+            "encoder.pt": "4b7d7fe78fe01a94648eaf3216e2a14004da8bd09caf7ae0c6661a3251c26693",
+            "pitch.pt": "a4c3f1098cd8592233203129059c93857d8575407edc05faee5b47af0b999636",
+            "args.json": "db2ffca0a09e5e83517c6155e987abdf6c4f80ae210fe7942a0835a7bc2e4756",
+        },
+    ),
 }
 
 

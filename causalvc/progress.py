@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import sys
 import time
+from collections import deque
 
 FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 COLOURS = (196, 202, 208, 214, 220, 190, 118, 48, 51, 45, 39, 63, 99, 135, 171, 207)
@@ -36,21 +37,19 @@ class Progress:
             except (UnicodeError, LookupError):
                 self.frames = "|/-\\"
         self.t0 = self.drawn = time.time()
-        self.paused = 0.0  # time spent outside training (saving, writing samples)
         self.frame = 0
         # CAUSALVC_PROGRESS_SECONDS: when not on a terminal, print by time instead of every `every` steps (for a GUI)
         self.seconds = float(os.environ.get("CAUSALVC_PROGRESS_SECONDS", 0) or 0)
-
-    def pause(self):
-        self._pause = time.time()
-
-    def resume(self):
-        self.paused += time.time() - self._pause
+        self.step_times: deque[float] = deque([])
+        self.last_step_time = time.time() # last step's time
 
     def line(self, step: int, extra: str = "") -> str:
         elapsed = time.time() - self.t0
-        done = step - self.start
-        rate = done / max(elapsed - self.paused, 1e-6)
+        if len(self.step_times) > 0:
+            rate = 1.0 / (sum(self.step_times) / len(self.step_times))
+        else:
+            rate = 0.0
+
         left = (self.total - step) / rate if rate > 0 else 0.0
         pct = 100 * step / self.total
         return f"step {step}/{self.total} ({pct:.0f}%)  elapsed {clock(elapsed)}  remaining {clock(left)}  {rate:.2f} it/s" + (f"  {extra}" if extra else "")
@@ -58,9 +57,18 @@ class Progress:
     def update(self, step: int, extra: str = "") -> None:
         """Call once per step; `extra` (losses) is shown as given."""
         now = time.time()
+
+        # average times over 20 steps
+        if len(self.step_times) >= 20:
+            self.step_times.popleft()
+
+        self.step_times.append(now - self.last_step_time)
+        self.last_step_time = now
+
         if self.tty:
             if now - self.drawn < 0.1 and step < self.total:
                 return
+            
             self.drawn, self.frame = now, self.frame + 1
             spin = f"\x1b[38;5;{COLOURS[self.frame % len(COLOURS)]}m{self.frames[self.frame % len(self.frames)]}\x1b[0m"
             self.out.write(f"\r\x1b[2K{spin} {self.line(step, extra)}")

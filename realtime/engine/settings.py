@@ -177,7 +177,8 @@ class EngineSettings:
     #: Custom monotone control points [[in_st, out_st], ...] relative to pitch_baseline_hz.
     pitch_curve_points: list = field(default_factory=default_pitch_curve_points)
     #: 13 kHz stopband Chebyshev-II output low-pass (tames v4 high-end mirroring), refilling the band it
-    #: removes with shaped noise (tools/air_fill.py); defaults on for v4.
+    #: removes with shaped noise (tools/air_fill.py). Per voice: unless a voice's settings choose it, on for voices
+    #: whose decoder doesn't filter its own upsamplers (v4 and older), off for those that do (v4-aa, v4.5).
     output_lpf: bool = True
     #: How much of what is said is drawn from the voice's own audio (its index), 0-1; 0 is off.
     index_rate: float = 0.0

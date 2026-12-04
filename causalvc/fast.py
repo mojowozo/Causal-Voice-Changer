@@ -48,6 +48,7 @@ from causalvc.voice import encoder_path
 from causalvc.pitch_causal import load_pitch
 from causalvc.stream import (
     DELAY,
+    PITCH_EDGE_FRAMES,
     F0_RANGE,
     PITCH_CURVE_LUT_SIZE,
     PITCH_CURVE_UNVOICED,
@@ -114,7 +115,7 @@ class FastStreamingVC:
         # The same filter as torchaudio.functional.resample, built once (and so recordable in a graph).
         self.resample = torchaudio.transforms.Resample(SR, 16000).to(device)
         self.hop100 = getattr(self.enc, "hop", 320) == 160
-        self.base_delay = (self.pitch.lookahead + 3) if self.hop100 else DELAY
+        self.base_delay = (self.pitch.lookahead + PITCH_EDGE_FRAMES) if self.hop100 else DELAY
         self.late = int(self.dec.source.glide == "next")
         self.delay = self.base_delay + self.late
         if self.hop100:
@@ -310,7 +311,10 @@ class FastStreamingVC:
     def _pitch_with_voicing(self, wav16: torch.Tensor, m: int) -> tuple[torch.Tensor, torch.Tensor]:
         """The last 1120 + 160 m samples at 16 kHz -> (F0 [m], voicing [m]) of m new frames."""
         p = self.pitch
-        mel = torch.log(p.mel(wav16[None]).clamp_min(1e-5))[..., 4 : 4 + m]  # frames with a full window on both sides
+        # The m newest frames the delay allows: the last one's 64 ms window runs 2 ms past the newest sample, filled by
+        # the analysis's mirror padding as in StreamingVC (Hann weight under 1% there).
+        off = 4 + self.pitch.lookahead + 3 - self.base_delay
+        mel = torch.log(p.mel(wav16[None]).clamp_min(1e-5))[..., off : off + m]
         x = p.inp(self._hist("p.mel", mel, 2))
         for i, b in enumerate(p.blocks):
             y = b.dw(self._hist(("p.b", i), x, b.pad)).transpose(1, 2)

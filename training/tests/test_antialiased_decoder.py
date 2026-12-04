@@ -166,7 +166,7 @@ class AntiAliasedDecoderTest(unittest.TestCase):
                 captured["argv"] = list(build.sys.argv[1:])
 
             with patch.object(build, "make_index"), patch("causalvc.decoder.train.main", side_effect=fake_train_main):
-                build.sys.argv = ["build.py", "--name", "TestV5", "--audio", str(audio), "--base", str(base_dir)]
+                build.sys.argv = ["build.py", "--name", "TestV5", "--audio", str(audio), "--base", str(base_dir), "--decorr", "10"]
                 build.main()
 
             argv = captured["argv"]
@@ -205,6 +205,40 @@ class AntiAliasedDecoderTest(unittest.TestCase):
             self.assertIn("--antialias", argv2)
             self.assertEqual(argv2[argv2.index("--aa-filter") + 1], "2")
             self.assertEqual(argv2[argv2.index("--aa-res-min-hz") + 1], "24000")
+
+            # A steady-breath base: the voice keeps the steady breath and the steady-pitch mask, and the breath
+            # cap goes only with --decorr (train.py refuses it otherwise).
+            (base_dir / "args.json").write_text(json.dumps({
+                "encoder": "runs/models/enc-100hz-v4/encoder.pt", "disc": 2, "bands": 4, "lookahead": 0, "channels": 384,
+                "dim": 256, "exc": "bandlimit", "antialias": True, "aa_filter": 2, "aa_ups_only": True, "aa_ups_min_hz": 24000,
+                "aper": True, "breath_bands": "high", "steady_breath": True, "vowel_breath": True, "breath_cap": 8.0,
+                "breath_flat": 0.015, "aa_ups_keep_hz": 5700}))
+            for decorr in ("10", "0"):
+                with patch.object(build, "make_index"), patch("causalvc.decoder.train.main", side_effect=fake_train_main):
+                    build.sys.argv = ["build.py", "--name", "TestAir", "--audio", str(audio), "--base", str(base_dir),
+                                      "--decorr", decorr, "--restart"]
+                    build.main()
+                argv3 = captured["argv"]
+                self.assertIn("--steady-breath", argv3)
+                self.assertEqual(argv3[argv3.index("--aa-ups-keep-hz") + 1], "5700")
+                self.assertEqual(argv3[argv3.index("--breath-bands") + 1], "high")
+                if decorr == "10":
+                    self.assertEqual(argv3[argv3.index("--breath-cap") + 1], "8.0")
+                    self.assertEqual(argv3[argv3.index("--breath-flat") + 1], "0.015")
+                    self.assertIn("--vowel-breath", argv3)
+                else:
+                    for flag in ("--breath-cap", "--breath-flat", "--vowel-breath"):
+                        self.assertNotIn(flag, argv3)
+
+            # A v4.5 base (keep 5300, no taps): the voice trains with the base's filter; the app tightens it at load.
+            base_args = json.loads((base_dir / "args.json").read_text())
+            (base_dir / "args.json").write_text(json.dumps({**base_args, "aa_ups_keep_hz": 5300}))
+            with patch.object(build, "make_index"), patch("causalvc.decoder.train.main", side_effect=fake_train_main):
+                build.sys.argv = ["build.py", "--name", "TestV45", "--audio", str(audio), "--base", str(base_dir), "--restart"]
+                build.main()
+            argv4 = captured["argv"]
+            self.assertEqual(argv4[argv4.index("--aa-ups-keep-hz") + 1], "5300")
+            self.assertNotIn("--aa-ups-taps", argv4)
 
     def test_aa_filter_3_oversamples_pre_upsampler_snakes_and_takes_a_v5_base(self):
         from causalvc.decoder.train import own_key
@@ -306,6 +340,127 @@ class AntiAliasedDecoderTest(unittest.TestCase):
         kept = dec.limit(e, f, 12000)[0, h:, 0]
         self.assertEqual(kept.tolist(), [1.0, 1.0, 0.0, 0.0, 0.0] * 2)
         self.assertEqual(dec.limit(e, f, 48000)[0, h:, 0].tolist(), [1.0] * 10)
+
+    def test_steady_breath_ignores_the_input_aperiodicity_and_reaches_only_the_high_stages(self):
+        from causalvc.decoder.model import FRAME, Source
+
+        high = Source.HIGH_BREATH_EDGES
+        src = Source(8, bands=4, with_f0=True, aper=3, breath_edges=high, steady_breath=True)
+        plain = Source(8, bands=4, with_f0=True, aper=3, breath_edges=high)
+        self.assertEqual(src.n_in, 8 + 1 + 4 + 2 * 3)
+        f0 = torch.full((1, 20), 180.0)
+        ap = torch.rand(1, 20, 3)
+        outs = []
+        for s, a in ((src, ap), (src, None), (plain, ap)):
+            torch.manual_seed(0)
+            outs.append(s(f0, ap=a))
+        self.assertTrue(torch.equal(outs[0], outs[1]))  # breathy or not, the input changes nothing
+        h = 8 + 1 + 4
+        self.assertEqual(outs[0][0, h + 3 : h + 6].abs().max().item(), 0.0)  # the scaled copies stay silent
+        self.assertGreater(outs[0][0, h : h + 3].abs().max().item(), 0.0)  # the fixed level sounds
+        self.assertTrue(torch.equal(outs[0][0, h : h + 3], outs[2][0, h : h + 3]))  # the same fixed noise as before
+        self.assertGreater(outs[2][0, h + 3 : h + 6].abs().max().item(), 0.0)
+        streamed = Source(8, bands=4, glide="next", with_f0=True, aper=3, breath_edges=high, steady_breath=True)
+        from causalvc.decoder.model import BREATH_TAPS
+        torch.manual_seed(1)
+        y = streamed(f0[:, :4], ap=ap[:, :4], prev_ap=torch.ones(1, 3), nxt_ap=ap[:, 4],
+                     breath_state=torch.zeros(1, 3, BREATH_TAPS - 1))
+        self.assertEqual(y[0, h + 3 : h + 6].abs().max().item(), 0.0)
+        with self.assertRaises(AssertionError):
+            Source(8, bands=4, aper=3, breath_edges=high, crossfade=True, steady_breath=True)
+        with self.assertRaises(AssertionError):
+            Source(8, bands=4, steady_breath=True)
+        dec = Decoder(2, channels=64, dim=48, bands=4, glide="next", exc="bandlimit", smooth_in="p", content_hz=100,
+                      aper=3, breath_edges=list(high), steady_breath=True, antialias=True, aa_filter=2,
+                      aa_ups_only=True, aa_ups_min_hz=24000)
+        self.assertTrue(dec.source.steady_breath)
+        e = torch.ones(1, src.n_in, 8)
+        f = torch.full((1, 1, 8), 200.0)
+        # 6 kHz stage holds none of the 4-24 kHz breath; 24 kHz holds 4-8 kHz; 48 kHz all of it
+        self.assertEqual(dec.limit(e, f, 6000)[0, h:, 0].tolist(), [0.0] * 6)
+        self.assertEqual(dec.limit(e, f, 24000)[0, h:, 0].tolist(), [1.0, 0.0, 0.0] * 2)
+        self.assertEqual(dec.limit(e, f, 48000)[0, h:, 0].tolist(), [1.0] * 6)
+
+    def test_aa_ups_keep_hz_widens_only_the_low_passed_upsampler_into_24_khz(self):
+        def response(up, rate):
+            h = up.lpf.weight[0, 0]
+            g = torch.fft.rfft(h, n=4096).abs()
+            fr = torch.fft.rfftfreq(4096, 1.0 / rate)
+            return lambda hz: 20 * torch.log10(g[(fr - hz).abs().argmin()] / g[0]).item()
+
+        cfg = dict(channels=64, dim=48, bands=4, glide="next", exc="bandlimit", smooth_in="p", content_hz=100,
+                   antialias=True, aa_filter=2, aa_ups_only=True, aa_ups_min_hz=24000)
+        narrow, wide = Decoder(2, **cfg), Decoder(2, **cfg, aa_ups_keep_hz=5700)
+        self.assertEqual(narrow.stage_rates, [1000, 6000, 24000, 48000])
+        self.assertIsNone(wide.ups[1].lpf)  # 1 -> 6 kHz stays unfiltered
+        n2, w2 = response(narrow.ups[2], 24000), response(wide.ups[2], 24000)
+        self.assertLess(n2(4500), -20.0)  # 2.85 kHz cutoff: F3/F4 gone
+        self.assertGreater(w2(4500), -1.0)  # 5.7 kHz cutoff: kept
+        self.assertLess(w2(7500), -40.0)  # the 6-12 kHz images still blocked
+        n3, w3 = response(narrow.ups[3], 48000), response(wide.ups[3], 48000)
+        self.assertTrue(torch.equal(narrow.ups[3].lpf.weight, wide.ups[3].lpf.weight))  # 11.4 kHz already higher
+        self.assertGreater(w3(10000), -1.0)
+        self.assertLess(w3(14000), -40.0)
+        self.assertEqual(set(narrow.state_dict()), set(wide.state_dict()))  # same weights: --init from force or long works
+        with self.assertRaises(AssertionError):
+            Decoder(2, **{**cfg, "aa_ups_only": False, "aa_ups_min_hz": 0}, aa_ups_keep_hz=5700)
+
+    def test_aa_ups_taps_sharpens_only_the_widened_upsampler_and_retunes_at_load(self):
+        from causalvc.decoder.model import tighter_ups_filter
+
+        def response(up, rate):
+            h = up.lpf.weight[0, 0]
+            g = torch.fft.rfft(h, n=8192).abs()
+            fr = torch.fft.rfftfreq(8192, 1.0 / rate)
+            return lambda hz: 20 * torch.log10(g[(fr - hz).abs().argmin()] / g[0]).item()
+
+        cfg = dict(channels=64, dim=48, bands=4, glide="next", exc="bandlimit", smooth_in="p", content_hz=100,
+                   antialias=True, aa_filter=2, aa_ups_only=True, aa_ups_min_hz=24000)
+        v45 = Decoder(2, **cfg, aa_ups_keep_hz=5300)
+        sharp = Decoder(2, **cfg, aa_ups_keep_hz=4800, aa_ups_taps=128)
+        self.assertEqual(v45.ups[2].lpf.weight.shape[-1], 64)
+        self.assertEqual(sharp.ups[2].lpf.weight.shape[-1], 128)
+        self.assertEqual(sharp.ups[3].lpf.weight.shape[-1], v45.ups[3].lpf.weight.shape[-1])  # 24 -> 48 kHz unchanged
+        self.assertTrue(torch.equal(sharp.ups[3].lpf.weight, v45.ups[3].lpf.weight))
+        r = response(sharp.ups[2], 24000)
+        self.assertGreater(r(4500), -0.5)  # F4 kept
+        self.assertLess(r(5200), -45.0)  # 6000 - k * f0 images of a high voice blocked
+        self.assertLess(response(v45.ups[2], 24000)(5200), 0.0)
+        self.assertGreater(response(v45.ups[2], 24000)(5200), -3.0)  # v4.5's own filter lets 5.2 kHz through
+        self.assertEqual(set(v45.state_dict()), set(sharp.state_dict()))  # filters aren't stored: weights load as they are
+        with self.assertRaises(AssertionError):
+            Decoder(2, **cfg, aa_ups_taps=128)  # taps need keep
+
+        # The app's retune of a v4.5 voice equals a decoder built with the tighter filter.
+        self.assertEqual(tighter_ups_filter(5300), (5000, 128))
+        self.assertIsNone(tighter_ups_filter(5300, 128))  # already has its own taps
+        self.assertIsNone(tighter_ups_filter(4800))
+        self.assertIsNone(tighter_ups_filter(0))
+        built = Decoder(2, **cfg, aa_ups_keep_hz=5000, aa_ups_taps=128)
+        v45.set_ups_filter(*tighter_ups_filter(5300))
+        for a, b in zip(v45.ups, built.ups):
+            self.assertEqual(a.lpf is None, b.lpf is None)
+            if a.lpf is not None:
+                self.assertTrue(torch.equal(a.lpf.weight, b.lpf.weight))
+        self.assertEqual((v45.aa_ups_keep_hz, v45.aa_ups_taps), (5000, 128))
+        with self.assertRaises(AssertionError):
+            v45.set_ups_filter(2000, 128)  # widens nothing: refused, not silently recorded
+
+        # Voices built before and after the tighter filter count as the same family when merging.
+        from causalvc.decoder.filters import effective_cfg
+        self.assertEqual(effective_cfg({**cfg, "aa_ups_keep_hz": 5300}), effective_cfg({**cfg, "aa_ups_keep_hz": 5000, "aa_ups_taps": 128}))
+        self.assertEqual(effective_cfg({**cfg, "aa_ups_keep_hz": 4800, "aa_ups_taps": 128})["aa_ups_keep_hz"], 4800)
+
+    def test_flat_pitch_keeps_only_steady_voiced_frames(self):
+        from causalvc.decoder.train import flat_pitch
+
+        f0 = torch.tensor([[200.0] * 8 + [200.0 * 1.01 ** i for i in range(1, 9)] + [0.0] * 3 + [150.0] * 7])
+        m = flat_pitch(f0, 0.015)[0].tolist()
+        self.assertEqual(m[:6], [1.0] * 6)  # steady
+        self.assertEqual(m[10:16], [0.0] * 6)  # a glide of 1% per frame moves 4% over 5 frames
+        self.assertEqual(m[16:21], [0.0] * 5)  # unvoiced, or next to it
+        self.assertEqual(m[-3:], [1.0] * 3)
+        self.assertEqual(flat_pitch(f0, 0.05)[0, 10:14].tolist(), [1.0] * 4)  # a looser share lets it in
 
     def test_breath_inputs_hand_the_coarse_breath_weights_to_the_fine_bands(self):
         from causalvc.decoder.model import FRAME, SR, Source

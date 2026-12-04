@@ -11,12 +11,16 @@ reconstructs the last part of the crop from them.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import os
 import random
+import shutil
 import signal
 from pathlib import Path
 
+import numpy as np
 import soundfile as sf
 import torch
 import torch.nn.functional as F
@@ -45,13 +49,73 @@ def speaker_files(args) -> dict[str, list[str]]:
     for name, t in json.loads(Path(args.manifest).read_text())["targets"].items():
         spk[name] = t["train"]
     spk.update(voice_files(args))
+    spk.update(voice_files(args, getattr(args, "add_speaker", None)))  # extra base speakers, after the rest
     return spk
 
 
-def voice_files(args) -> dict[str, list[str]]:
+def generator_groups(gen: nn.Module, args) -> list[dict]:
+    """AdamW parameter groups. With --src-revive K the excitation inputs of the stages at 24 kHz and above learn K times
+    faster and, like every excitation input, without weight decay: in plain v4 those inputs decay to almost nothing and
+    the stages build their highs from upsampler images instead of the source's harmonics."""
+    wd = 0.0 if args.base_reg else 0.01
+    k = float(getattr(args, "src_revive", 0.0) or 0.0)
+    srcs = getattr(gen, "src", None)
+    if k <= 0 or srcs is None:
+        return [{"params": list(gen.parameters()), "weight_decay": wd}]
+    rates = getattr(gen, "stage_rates", [])
+    high = {id(p) for src, rate in zip(srcs, rates) if rate >= 24000 for p in src.parameters()}
+    source = {id(p) for p in srcs.parameters()}
+    if not high:
+        raise SystemExit("--src-revive: this decoder has no excitation inputs at 24 kHz or above")
+    params = list(gen.parameters())
+    return [
+        {"params": [p for p in params if id(p) in high], "weight_decay": 0.0, "lr": args.lr * k},
+        {"params": [p for p in params if id(p) in source and id(p) not in high], "weight_decay": 0.0},
+        {"params": [p for p in params if id(p) not in source], "weight_decay": wd},
+    ]
+
+
+def fused_adamw_ok(dev) -> bool:
+    """Fused AdamW (the whole update in one kernel) on NVIDIA GPUs; the plain one on CPUs, AMD's ROCm builds and ZLUDA."""
+    return ("cuda" in str(dev) and torch.cuda.is_available() and not getattr(torch.version, "hip", None)
+            and not torch.cuda.get_device_name(dev).endswith("[ZLUDA]"))
+
+
+def add_anchor_grad(params: list[torch.Tensor], refs: list[torch.Tensor], weight: float, numel: int) -> torch.Tensor:
+    """L2-SP: adds the gradient of weight * sum((p - p0)^2) / numel to each parameter's .grad (made when missing), in a
+    few batched kernels instead of an autograd graph over every tensor. Returns the unweighted penalty, for the log."""
+    with torch.no_grad():
+        diffs = torch._foreach_sub(params, refs)
+        grads = []
+        for p in params:
+            if p.grad is None:
+                p.grad = torch.zeros_like(p)
+            grads.append(p.grad)
+        torch._foreach_add_(grads, diffs, alpha=2.0 * weight / numel)
+        return torch.stack(torch._foreach_norm(diffs)).pow(2).sum() / numel
+
+
+def smooth_f0_batch(f0: torch.Tensor) -> torch.Tensor:
+    """stream.smooth_f0 over a batch [B, T] (each row from a fresh state), for training on the pitch the runtime feeds."""
+    cur = f0.new_zeros(f0.shape[0])
+    out = []
+    for i in range(f0.shape[1]):
+        fi = f0[:, i]
+        both = (fi > 0) & (cur > 0)
+        low_w = ((145.0 - fi) / 35.0).clamp(0.0, 1.0)
+        cents = 1200.0 * torch.abs(torch.log2(fi.clamp_min(1.0) / cur.clamp_min(1.0)))
+        t = ((cents - 10.0) / 22.0).clamp(0.0, 1.0)
+        alpha = 1.0 - low_w * (1.0 - (0.28 + 0.72 * (t * t)))
+        blended = cur * (fi.clamp_min(1.0) / cur.clamp_min(1.0)) ** alpha
+        cur = torch.where(fi <= 0, torch.zeros_like(fi), torch.where(both, blended, fi))
+        out.append(cur)
+    return torch.stack(out, dim=1) if out else f0
+
+
+def voice_files(args, items: list[str] | None = None) -> dict[str, list[str]]:
     """New voices given as NAME=folder or NAME=file."""
     found: dict[str, list[str]] = {}
-    for item in args.voice or []:
+    for item in (args.voice if items is None else items) or []:
         name, src = item.split("=", 1)
         src = Path(src)
         files = sorted(str(p) for p in src.rglob("*") if p.suffix.lower() in (".wav", ".flac", ".ogg", ".mp3")) if src.is_dir() else [str(src)]
@@ -66,12 +130,93 @@ EXPRESSIVE_TAGS = (
 )
 
 
+UNCOMPRESSED = frozenset({"PCM_16", "PCM_24", "PCM_32", "FLOAT", "DOUBLE"})
+
+
+def write_48k_mono(src: str, dst: Path, chunk_s: float = 30.0) -> int:
+    """Channel 0 of `src` (as training reads it) at 48 kHz, written to `dst` as a float RF64 file; returns its length
+    in samples. Resampled in chunks so a long recording never sits in memory whole: each chunk starts on a whole
+    resampling period and gets 50 ms of context on both sides, so the samples match resampling the file at once."""
+    with sf.SoundFile(src) as f:
+        sr = f.samplerate
+        g = math.gcd(sr, SR)
+        unit_in, unit_out = sr // g, SR // g
+        ctx = unit_in * math.ceil(0.05 * sr / unit_in)
+        chunk = unit_in * max(1, int(chunk_s * sr) // unit_in)
+        buf, base, start, total = np.zeros(0, np.float32), 0, 0, 0
+        part = dst.with_name(f".{dst.name}.{os.getpid()}.part")
+        try:
+            with sf.SoundFile(str(part), "w", SR, 1, subtype="FLOAT", format="RF64") as o:
+                def emit(end: int) -> None:  # the output for input samples [start, end)
+                    nonlocal start, total
+                    a, b = max(0, start - ctx), min(base + len(buf), end + ctx)
+                    x = buf[a - base : b - base]
+                    y = x if sr == SR else torchaudio.functional.resample(torch.from_numpy(x), sr, SR).numpy()
+                    left, n = (start - a) // unit_in * unit_out, -(-(end - start) * SR // sr)
+                    o.write(y[left : left + n])
+                    total += len(y[left : left + n])
+                    start = end
+
+                for block in f.blocks(blocksize=chunk, dtype="float32", always_2d=True):
+                    buf = np.concatenate([buf, block[:, 0]])
+                    while base + len(buf) >= start + chunk + ctx:
+                        emit(start + chunk)
+                        drop = max(0, start - ctx) - base
+                        buf, base = buf[drop:], base + drop
+                end = base + len(buf)
+                while start < end:
+                    emit(min(start + chunk, end))
+            part.replace(dst)
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
+    return total
+
+
+def cache_audio_48k(files: list[str], cache_dir: Path) -> dict[str, str]:
+    """For a voice build: 48 kHz WAV copies of the training files that aren't 48 kHz WAV already (MP3, FLAC, 44.1 kHz...),
+    made once, so each crop is a plain read instead of a decode and a resample. Returns {file: copy}; a file that
+    can't be converted, or wouldn't fit while keeping 2 GB of the disk free, is read as it is."""
+    todo = []
+    for p in files:
+        try:
+            info = sf.info(p)
+        except Exception:
+            continue
+        if not (info.format == "WAV" and info.samplerate == SR and info.subtype in UNCOMPRESSED):
+            todo.append((p, info))
+    if not todo:
+        return {}
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    print(f"preparing {len(todo)} audio file(s) as 48 kHz WAV for faster training (once per build)", flush=True)
+    copies = {}
+    for i, (p, info) in enumerate(todo):
+        st = Path(p).stat()
+        key = hashlib.sha1(f"{Path(p).resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:16]
+        dst = cache_dir / f"{key}.wav"
+        if not dst.is_file():
+            if shutil.disk_usage(cache_dir).free < int(info.duration * SR * 4) + (2 << 30):
+                print("  not enough free disk space for the rest: reading them as they are", flush=True)
+                break
+            try:
+                write_48k_mono(p, dst)
+            except Exception as e:
+                print(f"  could not convert {Path(p).name} ({e}); reading it as it is", flush=True)
+                continue
+        copies[p] = str(dst)
+        if (i + 1) % 25 == 0 or i + 1 == len(todo):
+            print(f"  {i + 1}/{len(todo)} ready", flush=True)
+    return copies
+
+
 class Crops(torch.utils.data.Dataset):
     """A random speaker, a random file, a random crop, resampled to 48 kHz."""
 
     def __init__(self, spk: dict[str, list[str]], seconds: float, steps: int, only: list[str] | None = None,
-                 silence_share: float = 0.0):
+                 silence_share: float = 0.0, prefer_share: float = 0.2, audio_cache: Path | None = None):
         self.names, self.spk, self.seconds, self.steps = list(spk), spk, seconds, steps
+        # Voice builds read 48 kHz WAV copies of compressed or other-rate files (masks below stay keyed by the original).
+        self.read = cache_audio_48k([p for n in only for p in spk[n]], audio_cache) if only and audio_cache else {}
         self.silence_share = silence_share
         self.pick = [self.names.index(n) for n in only] if only else list(range(len(self.names)))
         # During base training, oversample expressive / high-pitch / whisper / laugh EARS clips so 35-1000 Hz
@@ -80,6 +225,18 @@ class Crops(torch.utils.data.Dataset):
             name: [p for p in files if any(tag in Path(p).stem for tag in EXPRESSIVE_TAGS)] if not only else []
             for name, files in spk.items()
         }
+        # Optional per-file 10 ms frame masks beside the audio. FILE.avoid.npy: a crop touching one of its frames is
+        # drawn again (e.g. vocal fry). FILE.prefer.npy: for `prefer_share` of crops from that file, one of its frames
+        # is placed in the reconstructed window (e.g. a register the recording has little of).
+        self.avoid, self.prefer, self.prefer_share = {}, {}, prefer_share
+        for files in spk.values():
+            for p in files:
+                if Path(str(p) + ".avoid.npy").is_file():
+                    self.avoid[str(p)] = np.load(str(p) + ".avoid.npy")
+                if Path(str(p) + ".prefer.npy").is_file():
+                    frames = np.flatnonzero(np.load(str(p) + ".prefer.npy"))
+                    if len(frames):
+                        self.prefer[str(p)] = frames
 
     def __len__(self) -> int:
         return self.steps
@@ -92,6 +249,7 @@ class Crops(torch.utils.data.Dataset):
                 return torch.zeros(n), s
             # Release-into-silence crop: speech that fades cleanly to exact 0 halfway through the clip.
             path = random.choice(self.spk[self.names[s]])
+            path = self.read.get(path, path)
             info = sf.info(path)
             want = int(self.seconds * info.samplerate)
             wav, sr = sf.read(path, start=random.randint(0, max(0, info.frames - want)), frames=want, dtype="float32", always_2d=True)
@@ -112,10 +270,21 @@ class Crops(torch.utils.data.Dataset):
             exp = self.expressive.get(name)
             pool = exp if exp and random.random() < 0.40 else self.spk[name]
             path = random.choice(pool)
-            info = sf.info(path)
+            info = sf.info(self.read.get(path, path))
             want = int(self.seconds * info.samplerate)
             start = random.randint(0, max(0, info.frames - want))
-            wav, sr = sf.read(path, start=start, frames=want, dtype="float32", always_2d=True)
+            pref = self.prefer.get(str(path))
+            if pref is not None and random.random() < self.prefer_share:  # the frame lands 0.06-0.5 s before the end
+                end = int(random.choice(pref)) + random.randint(6, 50)
+                start = min(max(0, (end - int(self.seconds * 100)) * info.samplerate // 100), max(0, info.frames - want))
+            mask = self.avoid.get(str(path))
+            if mask is not None:  # draw again (up to 20 times) while the crop touches a frame to avoid
+                for _again in range(20):
+                    a, b = start * 100 // info.samplerate, (start + want) * 100 // info.samplerate + 1
+                    if not mask[a:b].any():
+                        break
+                    start = random.randint(0, max(0, info.frames - want))
+            wav, sr = sf.read(self.read.get(path, path), start=start, frames=want, dtype="float32", always_2d=True)
             wav = torch.from_numpy(wav[:, 0])
             if sr != SR:
                 wav = torchaudio.functional.resample(wav, sr, SR)
@@ -444,6 +613,15 @@ def h_smooth_penalty(h: torch.Tensor, f0: torch.Tensor, loud: torch.Tensor) -> t
     return (e * w).sum() / w.sum().clamp_min(1.0)
 
 
+def flat_pitch(f0: torch.Tensor, share: float, span: int = 5) -> torch.Tensor:
+    """[B, T] -> [B, T] 1.0 where the pitch over the `span` frames around a frame is voiced throughout and moves
+    by less than `share` of itself (max - min), else 0.0. Edges repeat the end frames."""
+    pad = F.pad(f0[:, None].float(), (span // 2, span // 2), mode="replicate")
+    hi = F.max_pool1d(pad, span, 1)[:, 0]
+    lo = -F.max_pool1d(-pad, span, 1)[:, 0]
+    return ((lo > 0) & (hi - lo < share * f0.float().clamp_min(1.0))).float()
+
+
 def breath_penalty(fake: torch.Tensor, again: torch.Tensor, ap_t: torch.Tensor, weight: torch.Tensor,
                    edges: tuple[float, ...]) -> torch.Tensor:
     """How much more regular than the target the output is, per band: fake and again [B, T * FRAME] are the
@@ -546,6 +724,8 @@ def main(on_save=None) -> None:
     ap.add_argument("--steps", type=int, default=300000)
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--seconds", type=float, default=2.0, help="crop fed to the encoder")
+    ap.add_argument("--prefer-share", type=float, default=0.2,
+                    help="share of crops centred on frames marked in FILE.prefer.npy beside the audio (no file: no effect)")
     ap.add_argument("--segment", type=int, default=48, help="100 Hz frames reconstructed per crop")
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--workers", type=int, default=6)
@@ -631,6 +811,10 @@ def main(on_save=None) -> None:
                     "at (output resampled to 48 kHz, empty above half of it; the target is cut there too)")
     ap.add_argument("--aa-ups-min-hz", type=int, default=0, help="with --aa-ups-only: low-pass only the upsamplers whose output "
                     "rate is at least this (48000: ups[3] alone, cutoff 11.4 kHz, above the voice band)")
+    ap.add_argument("--aa-ups-keep-hz", type=int, default=0, help="with --aa-ups-only: each low-passed upsampler passes "
+                    "at least up to this (5700: the 6 -> 24 kHz one keeps F3/F4 and blocks only the 6-12 kHz images)")
+    ap.add_argument("--aa-ups-taps", type=int, default=0, help="with --aa-ups-keep-hz: the length of each widened upsampler's "
+                    "filter (0: the default 48-64 taps; 128 gives a sharp edge, e.g. 4800 is below -50 dB from 5.2 kHz)")
     ap.add_argument("--seed", type=int, default=None, help="optional RNG seed for deterministic crop order in controlled A/B runs")
     ap.add_argument("--soft-act", type=float, default=0.0, help="smooth C^inf LeakyReLU sharpness beta (e.g. 2.0): strictly monotonic "
                     "(no periodic overtones), native PyTorch/cuDNN on Windows, and weight-compatible with v4")
@@ -644,12 +828,23 @@ def main(on_save=None) -> None:
                     "high: 4-8, 8-16, 16-24 kHz (keeps 1-4 kHz harmonics intact on vocal fry and large pitch shifts)")
     ap.add_argument("--crossfade", action="store_true", help="with --aper: where the input is breathy, also turn the "
                     "harmonics down in that band (by a learned depth that starts at 0)")
+    ap.add_argument("--steady-breath", action="store_true", help="with --aper: the breath channels stay at a fixed "
+                    "level (the voice's own breathiness, which the decoder learns) and never follow the input's "
+                    "aperiodicity; gives --vowel-breath fresh noise to draw on without input-driven dirt")
+    ap.add_argument("--breath-flat", type=float, default=0.0, help="with --vowel-breath or --aper: ask only vowels whose pitch "
+                    "moves less than this share over 5 frames (e.g. 0.015) for breath. On a glide the target's measured "
+                    "aperiodicity reads the smeared harmonics as noise (4-8 kHz: 0.73 against 0.51 on steady pitch), while "
+                    "two renders of the output glide together; 0 = every vowel")
     ap.add_argument("--breath-cap", type=float, default=0.0, help="with --aper and --decorr: weight of a loss that keeps the "
                     "output no noisier than the target in the --breath-from bands")
     ap.add_argument("--vowel-breath", action="store_true", help="with --decorr: ask vowels for fresh noise per band from "
                     "--breath-from up, as --aper does, but without breath channels (the spectrogram vocoder shapes its own "
                     "noise channel per bin)")
     ap.add_argument("--base-reg", type=float, default=0.0, help="L2-SP weight anchoring shared layers toward --init during single-voice builds so laughs, whispers and extreme registers do not drift")
+    ap.add_argument("--smooth-f0", action="store_true", help="train on the runtime's smoothed pitch (stream.smooth_f0)")
+    ap.add_argument("--src-revive", type=float, default=0.0, help="experimental: the 24/48 kHz stages' excitation inputs "
+                    "learn this many times faster, and no excitation input has weight decay (0: off)")
+    ap.add_argument("--add-speaker", nargs="+", help="NAME=folder-or-file: extra speakers for a base run, trained with all the others")
     ap.add_argument("--voice", nargs="+", help="NAME=folder-or-file: new voices added to the base's speaker table (use with --init and --only)")
     args = ap.parse_args()
     if args.breath_cap and not ((args.aper or args.vowel_breath) and args.decorr):
@@ -658,6 +853,12 @@ def main(on_save=None) -> None:
         ap.error("--vowel-breath needs --decorr")
     if args.crossfade and not args.aper:
         ap.error("--crossfade needs --aper")
+    if args.aa_ups_keep_hz < 0 or (args.aa_ups_keep_hz and not args.aa_ups_only):
+        ap.error("--aa-ups-keep-hz needs --aa-ups-only")
+    if args.aa_ups_taps < 0 or (args.aa_ups_taps and not args.aa_ups_keep_hz):
+        ap.error("--aa-ups-taps needs --aa-ups-keep-hz")
+    if args.steady_breath and (not args.aper or args.crossfade):
+        ap.error("--steady-breath needs --aper, and not --crossfade")
     if args.aa_ups_only and not (args.antialias and args.aa_filter == 2):
         ap.error("--aa-ups-only needs --antialias --aa-filter 2")
     if args.aa_res_min_hz < 0 or (args.aa_res_min_hz and not (args.antialias and args.aa_filter == 2)):
@@ -732,10 +933,13 @@ def main(on_save=None) -> None:
         **(({"aper": len(Source.HIGH_BREATH_EDGES) - 1, "breath_edges": list(Source.HIGH_BREATH_EDGES), "causal_aper": True})
            if args.aper and args.breath_bands == "high" else {}),
         **(({"crossfade": True}) if args.aper and args.crossfade else {}),
+        **(({"steady_breath": True}) if args.steady_breath else {}),
         **(({"aa_filter": args.aa_filter}) if args.aa_filter != 1 else {}),
         **(({"aa_ups_only": True}) if args.aa_ups_only else {}),
         **(({"aa_res_min_hz": args.aa_res_min_hz}) if args.aa_res_min_hz else {}),
         **(({"aa_ups_min_hz": args.aa_ups_min_hz}) if args.aa_ups_min_hz else {}),
+        **(({"aa_ups_keep_hz": args.aa_ups_keep_hz}) if args.aa_ups_keep_hz else {}),
+        **(({"aa_ups_taps": args.aa_ups_taps}) if args.aa_ups_taps else {}),
         **(({"vocoder": "spec", "spec_ch": args.spec_ch, "spec_blocks": args.spec_blocks, "spec_sr": args.spec_sr,
                 **({"spec_lifter_ms": args.spec_lifter_ms} if args.spec_lifter_ms else {}),
                 **({"spec_minphase_ms": args.spec_minphase_ms} if args.spec_minphase_ms else {}),
@@ -744,8 +948,13 @@ def main(on_save=None) -> None:
     }
     gen, disc, mel_loss = Decoder(len(spk), **cfg).to(dev), Discriminators(args.disc).to(dev), MelLoss(f_max=f_max).to(dev)
     print(f"generator {sum(p.numel() for p in gen.parameters()) / 1e6:.1f}M params", flush=True)
-    opt_g = torch.optim.AdamW(gen.parameters(), args.lr, betas=(0.8, 0.99), weight_decay=0.0 if args.base_reg else 0.01)
-    opt_d = torch.optim.AdamW(disc.parameters(), args.lr, betas=(0.8, 0.99))
+    fused = {"fused": True} if fused_adamw_ok(dev) else {}
+    try:
+        opt_g = torch.optim.AdamW(generator_groups(gen, args), args.lr, betas=(0.8, 0.99), **fused)
+        opt_d = torch.optim.AdamW(disc.parameters(), args.lr, betas=(0.8, 0.99), **fused)
+    except (RuntimeError, TypeError):
+        opt_g = torch.optim.AdamW(generator_groups(gen, args), args.lr, betas=(0.8, 0.99))
+        opt_d = torch.optim.AdamW(disc.parameters(), args.lr, betas=(0.8, 0.99))
     step = 0
     saved_ema = None
     if args.resume and last.exists():
@@ -833,7 +1042,8 @@ def main(on_save=None) -> None:
     for _ in range(step):
         sch_g.step(), sch_d.step()
 
-    base_anchor: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
+    anchor_params: list[torch.nn.Parameter] = []
+    anchor_refs: list[torch.Tensor] = []
     anchor_numel = 0
     if args.base_reg > 0 and (args.init or (args.resume and args.only)):
         ref_path = args.init
@@ -845,16 +1055,18 @@ def main(on_save=None) -> None:
                 if pname.startswith(("speaker.", "pre_cond.", "post.")) or ".cond." in pname:
                     continue
                 if pname in ref_gen and ref_gen[pname].shape == param.shape:
-                    base_anchor.append((param, ref_gen[pname].detach().float().clone()))
+                    anchor_params.append(param)
+                    anchor_refs.append(ref_gen[pname].detach().to(dtype=param.dtype).clone())
                     anchor_numel += param.numel()
             del ref_gen
             if anchor_numel:
-                print(f"L2-SP base anchor active on {len(base_anchor)} shared tensors ({anchor_numel / 1e6:.1f}M params, weight={args.base_reg})", flush=True)
+                print(f"L2-SP base anchor active on {len(anchor_params)} shared tensors ({anchor_numel / 1e6:.1f}M params, weight={args.base_reg})", flush=True)
 
     silence_share = (0.06 if args.expressive else 0.0) if args.silence_share < 0 else args.silence_share
     loader_gen = torch.Generator().manual_seed(args.seed) if args.seed is not None else None
     loader = torch.utils.data.DataLoader(
-        Crops(spk, args.seconds, args.steps * args.batch, args.only, silence_share=silence_share), batch_size=args.batch,
+        Crops(spk, args.seconds, args.steps * args.batch, args.only, silence_share=silence_share,
+              prefer_share=args.prefer_share, audio_cache=out / "audio48"), batch_size=args.batch,
         num_workers=args.workers, drop_last=True, persistent_workers=True,
         worker_init_fn=_seeded_worker if args.seed is not None else _quiet_worker, generator=loader_gen,
     )
@@ -937,11 +1149,14 @@ def main(on_save=None) -> None:
         tn = training_tone(wav, args.tone, warp_k=warp_k) if args.tone else None
         env = training_env(src, f0, loud, warp_k, args.rel_env) if args.rel_env is not None else None
         v_in = voicing if args.expressive else None
+        f0_raw = f0  # breath, loudness, tone and envelope are measured on the input's own pitch, as conversion does
+        if args.smooth_f0:  # the pitch the decoder gets is smoothed as the runtime smooths it (stream.smooth_f0)
+            f0 = smooth_f0_batch(f0)
         with amp():
             h, g = gen.features(content, f0, loud, s, cmel(wav) if args.mel_cond else None, tn, voicing=v_in, env=env)
         th = h.shape[-1]
         # measured on what the microphone hears, as a stream can (each frame from the audio up to its end)
-        breath = aperiodicity(src, f0, causal=gen.causal_aper, edges=gen.source.breath_edges)[:, :th] if gen.source.aper else None
+        breath = aperiodicity(src, f0_raw, causal=gen.causal_aper, edges=gen.source.breath_edges)[:, :th] if gen.source.aper else None
         exc = gen.source(f0[:, :th], voicing=None if v_in is None else v_in[:, :th], ap=breath)
         # The spectrogram vocoder gets the audio before the crop (frame lo's window covers it) and one frame
         # after it (the crop's last hop needs frame hi), so the crop's edges come out as a stream makes them.
@@ -1007,6 +1222,8 @@ def main(on_save=None) -> None:
                 edges = breath_edges(args.breath_from)
                 ap_t = aperiodicity(wav, f0, edges=edges)[:, lo:hi]  # the target's own, per band
                 vowel = (v_in[:, lo:hi] if v_in is not None else (f0[:, lo:hi] > 0).float()) * audible
+                if args.breath_flat > 0:
+                    vowel = vowel * flat_pitch(f0[:, lo:hi], args.breath_flat)
                 loss_vb = breath_penalty(fake[:, 0], again[:, 0], ap_t, vowel, edges)
                 loss_dc = loss_dc + loss_vb
                 log["vbreath"] = log.get("vbreath", 0.0) + loss_vb.item() / 100
@@ -1024,10 +1241,6 @@ def main(on_save=None) -> None:
                 loss_sil = (fake_f.abs().mean(-1) * silent_mask).sum() / silent_mask.sum().clamp_min(1.0)
                 loss_g = loss_g + 40.0 * loss_sil
                 log["sil"] = log.get("sil", 0.0) + loss_sil.item() / 100
-        if base_anchor:
-            loss_reg = sum((p.float() - p0).pow(2).sum() for p, p0 in base_anchor) / anchor_numel
-            loss_g = loss_g + args.base_reg * loss_reg
-            log["reg"] = log.get("reg", 0.0) + loss_reg.item() / 100
         if args.energy_loss:
             loss_en = energy_loss(fake, real)
             loss_g = loss_g + args.energy_loss * loss_en
@@ -1051,6 +1264,9 @@ def main(on_save=None) -> None:
                 log["creak"] = log.get("creak", 0.0) + creak / 100  # share of the compared frames that are creak
         opt_g.zero_grad(set_to_none=True)
         loss_g.backward()
+        if anchor_params:  # the L2-SP pull toward the base, added straight to the gradients
+            loss_reg = add_anchor_grad(anchor_params, anchor_refs, args.base_reg, anchor_numel)
+            log["reg"] = log.get("reg", 0.0) + loss_reg.item() / 100
         disc.requires_grad_(True)
         opt_g.step()
         if ema is not None:
@@ -1065,7 +1281,6 @@ def main(on_save=None) -> None:
             shown, log = " ".join(f"{a} {b:.3f}" for a, b in log.items()), {}
         prog.update(step, shown)
         if step % args.save_every == 0 or step == args.steps or stop["now"]:
-            prog.pause()
             ck = {
                 "generator": gen.state_dict(), "discriminator": disc.state_dict(),
                 "opt_g": opt_g.state_dict(), "opt_d": opt_d.state_dict(), "step": step,
@@ -1088,12 +1303,14 @@ def main(on_save=None) -> None:
             if not args.mel_cond and sample_pairs and not stop["now"]:
                 write_samples(out / "decoder.pt", out / "samples" / f"step_{step // 1000:04d}k", sample_pairs, dev)
             gen.train()
-            prog.resume()
             prog.note(f"saved {out / 'decoder.pt'} at step {step}")
             if stop["now"]:
                 stop_file.unlink(missing_ok=True)
                 prog.note(f"stopped at step {step} of {args.steps}; run the same command again to resume")
                 break
+    if step >= args.steps and (out / "audio48").is_dir():  # a finished build's audio copies (kept while it can resume)
+        del loader  # its workers close the files first
+        shutil.rmtree(out / "audio48", ignore_errors=True)
 
 
 if __name__ == "__main__":
