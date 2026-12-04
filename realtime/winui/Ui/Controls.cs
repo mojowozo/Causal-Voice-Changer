@@ -229,10 +229,20 @@ public sealed class SettingRow : Grid
 
 /// A slider row whose value can be clicked to type an exact one (Enter or clicking away
 /// applies, Escape cancels), as in the Linux front end.
+///
+/// Values go to the engine one at a time, the next once the engine has answered the last and at
+/// most every <see cref="SendInterval"/>, and the engine's state does not move the slider until
+/// its last value has been answered. The engine answers every value with its whole state; sent
+/// as fast as a drag moves the slider, those answers queued up faster than the window could
+/// apply them (on Windows, queued work also comes before mouse input), so the slider lagged
+/// behind the mouse, and once let go it went on moving back through the values it had passed,
+/// one late answer at a time.
 public sealed class SliderSetting
 {
     const double SliderWidth = 240;
     const double ValueWidth = 80;
+    /// The shortest time between two values sent while the slider moves (20 a second).
+    public static readonly TimeSpan SendInterval = TimeSpan.FromMilliseconds(50);
 
     public readonly Num Num;
     public readonly SettingRow Row;
@@ -241,19 +251,27 @@ public sealed class SliderSetting
     readonly TextBox _valueBox;
     readonly Grid _valueHost = new() { Width = ValueWidth };
     readonly DispatcherQueueTimerWrapper _settle;
-    readonly Action<Num, double> _changed;
+    readonly ValueSender _sender;
     bool _updating;
     bool _cancelEdit;
+    /// The engine's value, from its latest state: shown once the slider is let go and its own
+    /// values have been answered.
+    double _engineValue = double.NaN;
 
     /// True while the user holds the slider: incoming state must not move it.
     public bool Dragging { get; private set; }
 
-    /// <param name="changed">Called with values to send: live while dragging, or once the
-    /// slider settles for settings that restart conversion.</param>
-    public SliderSetting(string title, Num num, Action<Num, double> changed)
+    /// Whether incoming state must leave the slider alone: it is held, about to send, or its
+    /// values are still on their way.
+    bool Held => Dragging || _settle.Pending || _sender.Busy;
+
+    /// <param name="send">Sends a value; its task ends once the engine has answered (or cannot).
+    /// Called live while dragging, or once the slider settles for settings that restart
+    /// conversion.</param>
+    public SliderSetting(string title, Num num, Func<Num, double, Task> send)
     {
         Num = num;
-        _changed = changed;
+        _sender = new ValueSender(value => send(num, value), SendInterval, ShowEngineValue);
         var (min, max, step) = num.Range();
         _slider = new Slider
         {
@@ -276,7 +294,7 @@ public sealed class SliderSetting
         _valueHost.Children.Add(_valueButton);
         _valueHost.Children.Add(_valueBox);
 
-        _settle = new DispatcherQueueTimerWrapper(TimeSpan.FromMilliseconds(400), () => _changed(Num, _slider.Value));
+        _settle = new DispatcherQueueTimerWrapper(TimeSpan.FromMilliseconds(400), () => _sender.Send(_slider.Value));
         _slider.ValueChanged += OnSliderChanged;
         _slider.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => Dragging = true), true);
         _slider.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler((_, _) => EndDrag()), true);
@@ -297,24 +315,43 @@ public sealed class SliderSetting
         if (!Dragging) return;
         Dragging = false;
         if (Num.NeedsRestart()) _settle.Fire();
+        ShowEngineValue();
     }
 
     void OnSliderChanged(object sender, RangeBaseValueChangedEventArgs args)
     {
-        _valueButton.Content = Num.Format(args.NewValue);
+        ShowValueText(args.NewValue);
         if (_updating) return;
         if (Num.NeedsRestart()) _settle.Restart(); // keyboard and drags: sent once it settles
-        else _changed(Num, args.NewValue);
+        else _sender.Send(args.NewValue);
     }
 
-    /// Show the engine's value, unless the user is moving or typing this one.
+    /// Show the engine's value, unless the user is moving this one or its values are on their way.
     public void Update(double value)
     {
-        if (Dragging || _settle.Pending) return;
+        _engineValue = value;
+        if (!Held) Show(value);
+    }
+
+    /// Once the slider is free again: the engine's value, which by then is the last one sent,
+    /// unless the engine changed it.
+    void ShowEngineValue()
+    {
+        if (!Held && !double.IsNaN(_engineValue)) Show(_engineValue);
+    }
+
+    void Show(double value)
+    {
         _updating = true;
         _slider.Value = value;
-        _valueButton.Content = Num.Format(value);
         _updating = false;
+        ShowValueText(value);
+    }
+
+    void ShowValueText(double value)
+    {
+        string text = Num.Format(value);
+        if (_valueButton.Content as string != text) _valueButton.Content = text;
     }
 
     void BeginEdit()
@@ -359,11 +396,43 @@ public sealed class SliderSetting
         // Invalid text is dropped: clicking away leaves the value as it was.
         if (apply && Num.Parse(_valueBox.Text) is double value)
         {
-            _updating = true;
-            _slider.Value = value;
-            _updating = false;
-            _changed(Num, value);
+            Show(value);
+            _sender.Send(value);
         }
+    }
+}
+
+/// Sends the latest of a stream of values, one at a time: the next once the last has been
+/// answered and at least <c>interval</c> after it was sent. Values given meanwhile replace each
+/// other, so only the newest is sent. Used on the UI thread.
+public sealed class ValueSender(Func<double, Task> send, TimeSpan interval, Action idle)
+{
+    double? _queued;
+
+    /// A value is on its way, or the interval after one has not passed yet.
+    public bool Busy { get; private set; }
+
+    public async void Send(double value)
+    {
+        _queued = value;
+        if (Busy) return;
+        Busy = true;
+        try
+        {
+            while (_queued is double next)
+            {
+                _queued = null;
+                long sent = System.Diagnostics.Stopwatch.GetTimestamp();
+                await send(next);
+                var rest = interval - System.Diagnostics.Stopwatch.GetElapsedTime(sent);
+                if (rest > TimeSpan.Zero) await Task.Delay(rest);
+            }
+        }
+        finally
+        {
+            Busy = false;
+        }
+        idle();
     }
 }
 
