@@ -28,7 +28,7 @@ import torchaudio
 
 from causalvc.decoder.disc import Discriminators, EnergyLoss, MelLoss, SpecLoss, TiltLoss, d_loss, g_loss
 from causalvc.decoder.model import FRAME, SR, CausalMel, Decoder, Source, aperiodicity, pitch_sync_loudness
-from causalvc.augment import add_noise, add_silent_transients, breathiness, colour, fricative_gain
+from causalvc.augment import add_noise, add_silent_transients, breathiness, colour, creak, fricative_gain
 from causalvc.decoder.model import tone as tone_of
 from causalvc.decoder.model import ENV_DIMS, envelope, relative_env, settled_env_state
 from causalvc.infer import CausalVC, extract_all, load_encoder
@@ -769,6 +769,9 @@ def main(on_save=None) -> None:
                     "(tone curve, treble shelf, breath, low-pass, room) while the target stays clean, so the voice does not depend on the microphone")
     ap.add_argument("--breath-aug", type=float, default=0.0, help="share of examples whose voicing is made breathier or cleaner "
                     "on the input while the target stays as it is, so the voice's own breathiness comes from the voice, not the speaker")
+    ap.add_argument("--fry-aug", type=float, default=0.0, help="share of examples whose input gets vocal fry (creak: slow, "
+                    "irregular pulses made from the speaker's own) on stretches of voicing while the target and the pitch the "
+                    "decoder is told stay as they were, so fry in comes out as the voice's ordinary voicing (see augment.creak)")
     ap.add_argument("--bf16", action="store_true", help="run the decoder and discriminators in bfloat16, about 1.5x faster at the same "
                     "quality; the excitation, spectrograms and spectral losses stay in full precision. GPUs without native "
                     "bfloat16 train in full precision")
@@ -1139,9 +1142,12 @@ def main(on_save=None) -> None:
             src, gain_db = fricative_gain(src, args.s_aug)
             if args.tone and gain_db.any():  # tone is measured on the clean target: tell it what the gain did
                 tone_shift = tone_of(src) - tone_of(plain)
-        if args.breath_aug:  # breathier or cleaner voicing in, the voice's own breathiness out (loudness as it was)
+        if args.breath_aug or args.fry_aug:  # the pitch and voicing of the input as it was; content from the changed one
             _, f0, voicing, loud = extract_all(None, rmvpe, src, content=False)
-            src = breathiness(src, f0[:, : src.shape[1] // FRAME], args.breath_aug)
+            if args.breath_aug:  # breathier or cleaner voicing in, the voice's own breathiness out (loudness as it was)
+                src = breathiness(src, f0[:, : src.shape[1] // FRAME], args.breath_aug)
+            if args.fry_aug:  # creak in, the voice's ordinary voicing out, at the pitch the creak hid
+                src = creak(src, f0[:, : src.shape[1] // FRAME], args.fry_aug)[0]
             content = extract_all(enc, None, src, pitch=False)[0]
         else:
             content, f0, voicing, loud = extract_all(enc, rmvpe, src)
