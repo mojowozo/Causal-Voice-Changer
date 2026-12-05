@@ -4,7 +4,7 @@ Causal Voice Changer is a 48Khz voice changer technology which attempts to bridg
 <img width="463" height="55" alt="Latency Measurement" src="https://github.com/user-attachments/assets/2d15c1d7-c32b-44bf-953b-d38e5f877341" />
 
 Example of realtime: 
-[causal-test.mp3](https://github.com/user-attachments/files/35002321/causal-test.mp3)
+[causal-vc-example.mp3](https://github.com/user-attachments/files/35924130/causal-vc-example.mp3)
 
 
 ## Differences from RVC
