@@ -275,3 +275,93 @@ def breathiness(wav: torch.Tensor, f0: torch.Tensor, share: float = 0.5, sr: int
         y = m * y + (1 - m) * x
         out[rows] = y * rms(x) / rms(y)
     return out.clamp(-1.0, 1.0)
+
+
+#: Pulse rates of the creak `creak` makes (Hz): typical vocal fry, under the modal pitch of almost any voice.
+CREAK_RATE = (25.0, 70.0)
+#: Most whole pitch periods merged into one creak pulse (a 280 Hz voice at 35 Hz).
+CREAK_MAX_K = 8
+
+
+@torch.no_grad()
+def creak(wav: torch.Tensor, f0: torch.Tensor, share: float = 0.3, sr: int = 48000,
+          rate: tuple[float, float] = CREAK_RATE) -> tuple[torch.Tensor, torch.Tensor]:
+    """Vocal fry (creak) on a model's input, so fry in comes out as the voice's ordinary voicing: [B, N] and
+    F0 [B, T] (Hz per 10 ms frame, 0 unvoiced) -> (input [B, N], creak frames [B, T] as 0/1). `share` of the
+    examples get it (the rest pass unchanged); the clean signal stays the target, and the pitch the model is
+    told stays the clean one, so it learns to read through the creak rather than copy it.
+
+    Creak is slow, irregular glottal pulses, often in sub-harmonic patterns of the modal pitch. Here it is
+    made from the speaker's own pulses: along a voiced stretch the pitch phase is followed cycle by cycle,
+    and of every k cycles (k chosen so the pulse rate lands in `rate`) one is kept and the others are turned
+    down to a residual, with per-pulse shimmer and some skipped or extra pulses for irregularity. k = 2 with a
+    high residual is period doubling (diplophonia). Where it goes: the tail of voiced stretches (phrase-final
+    fry, the common place) and sometimes a stretch inside one. The creaky part keeps roughly its level, and
+    everything stays time-aligned with the target."""
+    b, n = wav.shape
+    dev = wav.device
+    hop = sr // 100
+    t = min(f0.shape[1], n // hop)
+    frames = torch.zeros(b, f0.shape[1], device=dev)
+    pick = (torch.rand(b) < share).nonzero()[:, 0].tolist()
+    if not pick:
+        return wav, frames
+    f0 = f0.float()
+    out = wav.clone()
+    voiced_all = (f0[:, :t] > 0).cpu()
+    for i in pick:
+        v = voiced_all[i].tolist()
+        runs, start = [], None
+        for j, on in enumerate(v + [False]):
+            if on and start is None:
+                start = j
+            elif not on and start is not None:
+                runs.append((start, j))
+                start = None
+        mask = torch.zeros(t)
+        for a, z in runs:
+            length = z - a
+            if length < 8:  # 80 ms: too short to creak through
+                continue
+            if random.random() < 0.6:  # phrase-final fry
+                k = random.randint(8, min(50, length))
+                mask[z - k : z] = 1.0
+            if length >= 20 and random.random() < 0.25:  # a creaky stretch inside
+                k = random.randint(8, min(30, length // 2))
+                s = random.randint(a, z - k)
+                mask[s : s + k] = 1.0
+        if not mask.any():  # at least one stretch, so a picked example always changes
+            a, z = max(runs, key=lambda r: r[1] - r[0], default=(0, 0))
+            if z - a < 4:
+                continue
+            k = min(z - a, random.randint(8, 30))
+            mask[z - k : z] = 1.0
+        frames[i, :t] = mask.to(dev)
+
+        # The pitch phase per sample, counted in cycles: cycle c spans phase c..c+1.
+        hz = F.interpolate(f0[i : i + 1, None, :t], size=t * hop, mode="linear", align_corners=False)[0, 0]
+        hz = torch.where(F.interpolate(f0[i : i + 1, None, :t], size=t * hop, mode="nearest")[0, 0] > 0, hz, 0.0)
+        phase = torch.cumsum(hz.double() / sr, 0)
+        cyc = phase.floor().long()
+        cycles = int(cyc[-1].item()) + 2
+        voiced_hz = f0[i, :t][mask.to(dev) > 0]
+        med = float(voiced_hz[voiced_hz > 0].median()) if (voiced_hz > 0).any() else 100.0
+        k = int(round(med / random.uniform(*rate)))
+        k = max(2, min(CREAK_MAX_K, k))
+        resid = random.uniform(0.1, 0.5) if k == 2 else random.uniform(0.0, 0.25)
+        irregular = random.uniform(0.0, 0.25)
+        idx = torch.arange(cycles, device=dev)
+        keep = (idx % k == 0)
+        flip = torch.rand(cycles, device=dev) < irregular  # a skipped pulse, or an extra one
+        keep = keep ^ flip
+        shimmer = 10 ** (torch.randn(cycles, device=dev) * random.uniform(1.0, 4.0) / 20)
+        gain_c = torch.where(keep, shimmer, torch.full_like(shimmer, resid))
+        g = gain_c[cyc.clamp(0, cycles - 1)].float()
+        g = F.avg_pool1d(g[None, None], sr // 1000 * 2 + 1, 1, sr // 1000, count_include_pad=False)[0, 0]  # 1 ms ramps
+        m = F.interpolate(mask[None, None].to(dev), size=t * hop, mode="nearest")[0, 0]
+        m = F.avg_pool1d(m[None, None], hop + 1, 1, hop // 2, count_include_pad=False)[0, 0]  # 10 ms crossfade
+        x = wav[i, : t * hop]
+        inside = mask.to(dev).repeat_interleave(hop) > 0
+        lift = (x[inside].pow(2).mean() / (x[inside] * g[inside]).pow(2).mean().clamp_min(1e-12)).sqrt().clamp(max=4.0)
+        out[i, : t * hop] = x * (1 - m + m * g * lift)
+    return out.clamp(-1.0, 1.0), frames
