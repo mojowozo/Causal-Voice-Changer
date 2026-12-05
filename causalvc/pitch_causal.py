@@ -144,6 +144,7 @@ class Crops(torch.utils.data.Dataset):
 
 
 def main() -> None:
+    from causalvc.augment import creak
     from causalvc.pitch import Rmvpe
 
     ap = argparse.ArgumentParser()
@@ -166,6 +167,8 @@ def main() -> None:
     ap.add_argument("--eval-every", type=int, default=2500)
     ap.add_argument("--init", help="pitch.pt checkpoint to fine-tune from")
     ap.add_argument("--pitch-aug", action="store_true", help="augment crops up to +14 semitones so >500 Hz pitches track cleanly")
+    ap.add_argument("--fry-aug", type=float, default=0.0, help="share of crops given vocal fry (augment.creak) while the teacher "
+                    "labels the crop as it was, so the tracker reports the pitch and voicing under the creak, not its slow pulses")
     args = ap.parse_args()
 
     torch.manual_seed(0)
@@ -199,7 +202,10 @@ def main() -> None:
             wav = wav.to(dev, non_blocking=True)
             wav = wav * 10 ** (torch.empty(wav.shape[0], 1, device=dev).uniform_(-20, 3) / 20)
             target = teacher.salience(wav)
-            pred = model.forward(wav)
+            inp = wav
+            if args.fry_aug:
+                inp = creak(wav, teacher.decode(target)[:, : wav.shape[1] // HOP], args.fry_aug, sr=16000)[0]
+            pred = model.forward(inp)
             n = pred.shape[1] - k
             # Skip the first frames (no left context yet) and the last ones (teacher sees padding).
             p, y = pred[:, k + 20 : k + n - 8].float(), target[:, 20 : n - 8]
@@ -214,7 +220,7 @@ def main() -> None:
                 print(f"step {step} loss {loss.item():.5f} {step / (time.time() - t0):.1f} it/s", flush=True)
             if step % args.eval_every == 0 or step == args.steps:
                 model.eval()
-                fs, ft, fs_hi, ft_hi = [], [], [], []
+                fs, ft, fs_hi, ft_hi, fs_fry, ft_fry = [], [], [], [], [], []
                 with torch.no_grad():
                     for idx_v, path in enumerate(valid):
                         w, sr = sf.read(path, dtype="float32", always_2d=True)
@@ -223,6 +229,16 @@ def main() -> None:
                         a, b = model(x)[0], teacher(x)[0]
                         m = min(len(a), len(b))
                         fs.append(a[:m]), ft.append(b[:m])
+                        if idx_v < 50:  # fry check: the clip creaked, against the teacher on the clip as it was
+                            state = random.getstate()  # the same creak each eval, without touching training's randomness
+                            with torch.random.fork_rng(devices=[x.device] if x.is_cuda else []):
+                                random.seed(idx_v), torch.manual_seed(idx_v)
+                                xf, fry = creak(x, b[None, : x.shape[1] // HOP], 1.0, sr=16000)
+                            random.setstate(state)
+                            af = model(xf)[0]
+                            mf = min(len(af), len(b), fry.shape[1])
+                            sel = fry[0, :mf] > 0
+                            fs_fry.append(af[:mf][sel]), ft_fry.append(b[:mf][sel])
                         if idx_v < 50:  # +10 st high-pitch tracking check (~300-700 Hz)
                             sr_hi = int(round(sr * (2.0 ** (10.0 / 12.0)) / 100.0)) * 100
                             xh = torchaudio.functional.resample(wt, sr_hi, 16000)
@@ -232,7 +248,9 @@ def main() -> None:
                                 fs_hi.append(ah[:mh]), ft_hi.append(bh[:mh])
                 model.train()
                 hi_ag = agreement(torch.cat(fs_hi), torch.cat(ft_hi)) if fs_hi else {}
-                r = {"step": step, **agreement(torch.cat(fs), torch.cat(ft)), **({f"hi_{k}": v for k, v in hi_ag.items() if k in ("rpa50", "vuv_err")})}
+                fry_ag = agreement(torch.cat(fs_fry), torch.cat(ft_fry)) if fs_fry and torch.cat(ft_fry).numel() else {}
+                r = {"step": step, **agreement(torch.cat(fs), torch.cat(ft)), **({f"hi_{k}": v for k, v in hi_ag.items() if k in ("rpa50", "vuv_err")}),
+                     **({f"fry_{k}": v for k, v in fry_ag.items() if k in ("rpa50", "octave", "vuv_err")})}
                 log.append(r)
                 print("== " + " ".join(f"{a} {b:.4f}" if a != "step" else f"step {b}" for a, b in r.items()), flush=True)
                 torch.save({"model": model.state_dict(), "cfg": cfg, "step": step}, out / "pitch.pt")
