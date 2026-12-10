@@ -205,6 +205,9 @@ def load_form() -> dict:
                 usable = isinstance(value, str)
             if usable:
                 form[key] = value
+    from causalvc.build import BASE_ALIASES
+
+    form["base"] = BASE_ALIASES.get(form["base"], form["base"])  # a base saved under its old name (v4.5 is the default now)
     return form
 
 

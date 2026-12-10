@@ -27,14 +27,18 @@ FILES = {
 
 
 # The base a voice is built from: one zip holding these four files (checksums are of the files, not the zip).
-BASE_URL = os.environ.get("CAUSALVC_BASE_URL", "https://huggingface.co/buckets/Mojobigbones/cvc/resolve/causalvc-base-v4-100hz.zip?download=true")
+# v4.5: v4 fine-tuned, the 24 kHz upsampler keeps up to 5.3 kHz and blocks its mirror images, with steady breath noise
+# above 4 kHz, so the highs are neither hissy nor buzzy; needs the steady-breath and keep-hz decoder options.
+BASE_URL = os.environ.get("CAUSALVC_BASE_URL", "https://huggingface.co/buckets/Mojobigbones/cvc/resolve/causalvc-base-v4.5.zip?download=true")
 BASE_NAME = "causalvc-base"
 BASE_FILES = {
-    "last.pt": "e8f2fd8cf7fb61b68a454f73d1faea479d8a923aef7dd5242119a216d9ff6f61",
+    "last.pt": "8c3253b311e724454eebd11e64b8470c734a6bd12aaba70e7e1e24cc2ee470d3",
     "encoder.pt": "4b7d7fe78fe01a94648eaf3216e2a14004da8bd09caf7ae0c6661a3251c26693",
     "pitch.pt": "a4c3f1098cd8592233203129059c93857d8575407edc05faee5b47af0b999636",
-    "args.json": "e39434d48669e6d63a659214df69be7a3f2378c17163e8e3b85dadc6d5f655b2",
+    "args.json": "db2ffca0a09e5e83517c6155e987abdf6c4f80ae210fe7942a0835a7bc2e4756",
 }
+#: Where an earlier version downloaded today's default as an opt-in base: taken over instead of downloading it again.
+EARLIER_DEFAULT_FOLDERS = ("causalvc-base-v4.5",)
 
 # Additional official pretrained bases selectable alongside Default, each downloaded on demand into weights/.
 PRETRAINED_BASES: dict[str, tuple[str, str, dict[str, str]]] = {
@@ -48,16 +52,15 @@ PRETRAINED_BASES: dict[str, tuple[str, str, dict[str, str]]] = {
             "args.json": "5d4c6c958193497f29abf436d6900f699a4fae1b0845ebe0d6d1f7ce1932937b",
         },
     ),
-    # v4 fine-tuned: the 24 kHz upsampler keeps up to 5.3 kHz and blocks its mirror images, with steady breath noise
-    # above 4 kHz, so the highs are neither hissy nor buzzy; needs the steady-breath and keep-hz decoder options.
-    "v4.5": (
-        "causalvc-base-v4.5",
-        "https://huggingface.co/buckets/Mojobigbones/cvc/resolve/causalvc-base-v4.5.zip?download=true",
+    # The default base before v4.5.
+    "v4": (
+        "causalvc-base-v4",
+        "https://huggingface.co/buckets/Mojobigbones/cvc/resolve/causalvc-base-v4-100hz.zip?download=true",
         {
-            "last.pt": "8c3253b311e724454eebd11e64b8470c734a6bd12aaba70e7e1e24cc2ee470d3",
+            "last.pt": "e8f2fd8cf7fb61b68a454f73d1faea479d8a923aef7dd5242119a216d9ff6f61",
             "encoder.pt": "4b7d7fe78fe01a94648eaf3216e2a14004da8bd09caf7ae0c6661a3251c26693",
             "pitch.pt": "a4c3f1098cd8592233203129059c93857d8575407edc05faee5b47af0b999636",
-            "args.json": "db2ffca0a09e5e83517c6155e987abdf6c4f80ae210fe7942a0835a7bc2e4756",
+            "args.json": "e39434d48669e6d63a659214df69be7a3f2378c17163e8e3b85dadc6d5f655b2",
         },
     ),
 }
@@ -128,6 +131,28 @@ def _preserve_previous_base(folder: Path) -> None:
             return
 
 
+def _take_earlier_download(folder: Path) -> bool:
+    """Move a copy of today's default that an earlier version downloaded as an opt-in base (e.g. v4.5) into
+    weights/causalvc-base, so it is not downloaded again. False when there is none."""
+    for sub in EARLIER_DEFAULT_FOLDERS:
+        src = FOLDER / sub
+        try:
+            ok = all((src / f).is_file() for f in BASE_FILES) and sha256(src / "args.json") == BASE_FILES["args.json"]
+        except OSError:
+            ok = False
+        if ok:
+            print(f"using the base already downloaded in {src}", flush=True)
+            folder.mkdir(parents=True, exist_ok=True)
+            for fname in BASE_FILES:  # the files a download would have written over
+                os.replace(src / fname, folder / fname)
+            try:
+                src.rmdir()
+            except OSError:  # something else is in there: left as it is
+                pass
+            return True
+    return False
+
+
 def ensure_base(name: str = "default") -> Path:
     """Folder holding a pretrained base (last.pt, args.json, encoder.pt, pitch.pt), downloaded on first use."""
     if name == "default":
@@ -146,6 +171,8 @@ def ensure_base(name: str = "default") -> Path:
         sys.exit(f"the base is not in {folder} and no download address is set (CAUSALVC_BASE_URL)")
     if name == "default":
         _preserve_previous_base(folder)
+        if _take_earlier_download(folder):
+            return folder
     archive = FOLDER / archive_name
     download(url, archive, archive_name)
     folder.mkdir(parents=True, exist_ok=True)
