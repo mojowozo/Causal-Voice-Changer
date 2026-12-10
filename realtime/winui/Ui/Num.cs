@@ -5,7 +5,7 @@ using CausalVC.Realtime.Engine;
 
 namespace CausalVC.Realtime.Ui;
 
-public enum Num { InputGain, OutputGain, MonitorGain, NoiseGate, Pitch, PitchOffset, PitchFloor, PitchFloorKeep, PitchCeiling, PitchCeilingKeep, PitchBaseline, PitchCurveStrength, IndexRate, ContentLookBack, BlockTime, FileVolume }
+public enum Num { InputGain, OutputGain, MonitorGain, NoiseGate, Pitch, FormantShift, PitchOffset, PitchFloor, PitchFloorKeep, PitchCeiling, PitchCeilingKeep, PitchBaseline, PitchCurveStrength, IndexRate, ContentLookBack, BlockTime, FileVolume }
 
 public static class NumInfo
 {
@@ -18,6 +18,7 @@ public static class NumInfo
         Num.MonitorGain => "monitor_gain_db",
         Num.NoiseGate => "noise_gate_db",
         Num.Pitch => "pitch",
+        Num.FormantShift => "formant_shift",
         Num.PitchOffset => "pitch_offset_hz",
         Num.PitchFloor => "pitch_floor_hz",
         Num.PitchFloorKeep => "pitch_floor_keep",
@@ -38,6 +39,8 @@ public static class NumInfo
         Num.NoiseGate => (-60, 0, 1),
         // 0.1-semitone steps allow fine tuning such as +11.5.
         Num.Pitch => (-24, 24, 0.1),
+        // Output formant shift in semitones (settings.py FORMANT_SHIFT_LIMIT).
+        Num.FormantShift => (-4, 4, 0.1),
         // Hz either way, as far as the engine allows (settings.py PITCH_OFFSET_LIMIT).
         Num.PitchOffset => (-300, 300, 1),
         // 0 is no floor/ceiling (settings.py PITCH_FLOOR_LIMIT / PITCH_CEILING_LIMIT).
@@ -64,6 +67,7 @@ public static class NumInfo
         Num.MonitorGain => settings.MonitorGainDb,
         Num.NoiseGate => settings.NoiseGateDb,
         Num.Pitch => settings.Pitch,
+        Num.FormantShift => settings.FormantShift,
         Num.PitchOffset => settings.PitchOffsetHz,
         Num.PitchFloor => settings.PitchFloorHz,
         Num.PitchFloorKeep => settings.PitchFloorKeep,
@@ -86,6 +90,7 @@ public static class NumInfo
             case Num.MonitorGain: settings.MonitorGainDb = value; break;
             case Num.NoiseGate: settings.NoiseGateDb = value; break;
             case Num.Pitch: settings.Pitch = value; break;
+            case Num.FormantShift: settings.FormantShift = value; break;
             case Num.PitchOffset: settings.PitchOffsetHz = value; break;
             case Num.PitchFloor: settings.PitchFloorHz = value; break;
             case Num.PitchFloorKeep: settings.PitchFloorKeep = value; break;
@@ -103,7 +108,7 @@ public static class NumInfo
     /// The value as shown beside its slider.
     public static string Format(this Num num, double value) => num switch
     {
-        Num.Pitch => value.ToString("+0.0;-0.0;0.0", Invariant),
+        Num.Pitch or Num.FormantShift => value.ToString("+0.0;-0.0;0.0", Invariant),
         Num.PitchOffset => Hertz(value),
         Num.PitchFloor or Num.PitchCeiling => Ceiling(value),
         Num.PitchBaseline => $"{value.ToString("0", Invariant)} Hz",
@@ -157,6 +162,7 @@ public static class NumInfo
     public static string? Description(this Num num) => num switch
     {
         Num.Pitch => S.PitchDetail,
+        Num.FormantShift => S.FormantShiftDetail,
         Num.PitchOffset => S.PitchOffsetDetail,
         Num.PitchFloor => S.PitchFloorDetail,
         Num.PitchFloorKeep => S.PitchFloorKeepDetail,

@@ -149,6 +149,7 @@ fn slider_item<'a>(
 fn num_description(num: Num) -> Option<String> {
     Some(match num {
         Num::Pitch => fl!("pitch-detail"),
+        Num::FormantShift => fl!("formant-shift-detail"),
         Num::PitchOffset => fl!("pitch-offset-detail"),
         Num::PitchFloor => fl!("pitch-floor-detail"),
         Num::PitchFloorKeep => fl!("pitch-floor-keep-detail"),
@@ -327,6 +328,7 @@ fn voice_section<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     let mut section = settings::section()
         .title(fl!("section-voice"))
         .add(slider_item(app, fl!("pitch"), Num::Pitch, state, signed(1)))
+        .add(slider_item(app, fl!("formant-shift"), Num::FormantShift, state, signed(1)))
         .add(lpf_toggle)
         .add(index_item(app, state))
         .add(advanced);

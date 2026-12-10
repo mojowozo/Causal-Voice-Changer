@@ -36,6 +36,8 @@ PITCH_FLOOR_LIMIT = 500.0
 PITCH_CEILING_LIMIT = 1000.0
 PITCH_BASELINE_RANGE = (50.0, 500.0)
 PITCH_CURVE_MODES = ("off", "m2f", "f2m", "custom")
+#: Maximum output formant shift in either direction, in semitones (0 = off).
+FORMANT_SHIFT_LIMIT = 4.0
 #: The advanced pitch settings, applied together (CausalVC.change_pitch_map).
 PITCH_MAP_KEYS = ("pitch_offset_hz", "pitch_ceiling_hz", "pitch_ceiling_keep", "pitch_floor_hz", "pitch_floor_keep")
 #: The pitch curve settings, applied together (CausalVC.change_pitch_curve).
@@ -95,6 +97,7 @@ MODEL_SETTING_FILE_KEYS = {
     "output_gain_db": "output_gain_db",
     "monitor_gain_db": "monitor_gain_db",
     "pitch": "pitch",
+    "formant_shift": "formant_shift",
     "pitch_offset_hz": "pitch_offset_hz",
     "pitch_floor_hz": "pitch_floor_hz",
     "pitch_floor_keep": "pitch_floor_keep",
@@ -172,6 +175,8 @@ class EngineSettings:
     output_gain_db: float = 0.0
     monitor_gain_db: float = 0.0
     pitch: float = 0.0
+    #: Output formant shift in semitones (-FORMANT_SHIFT_LIMIT..+FORMANT_SHIFT_LIMIT); 0 is off (0 ms delay).
+    formant_shift: float = 0.0
     #: Hz added to the shifted pitch of voiced frames: output pitch = input * 2^(pitch/12) + this.
     pitch_offset_hz: float = 0.0
     #: Output pitch below which only ``pitch_floor_keep`` (0-1) of the drop is kept, in semitones; 0 is off.
@@ -282,6 +287,8 @@ def coerce_setting(key, value):
             raise SettingError(key, f"{key} must be finite")
         if key in ("block_time",):
             value = max(0.01, value)
+        if key == "formant_shift":
+            value = min(max(value, -FORMANT_SHIFT_LIMIT), FORMANT_SHIFT_LIMIT)
         if key == "pitch_offset_hz":
             value = min(max(value, -PITCH_OFFSET_LIMIT), PITCH_OFFSET_LIMIT)
         if key == "pitch_floor_hz":
