@@ -80,6 +80,7 @@ from causalvc import upgrades as voice_upgrades
 from tools import asio as asio_driver
 from tools import hushwire, rnnoise
 from tools.limiter import SAFETY_KNEE, PeakLimiter, soft_clip
+from tools.formant import FormantShifter, DELAY_SECONDS as FORMANT_SHIFTER_DELAY
 from tools.lowpass import OutputLowPass
 from tools.noise_gate import NoiseGate
 from tools.treble_softener import TrebleSoftener, DELAY_SECONDS as TREBLE_SOFTENER_DELAY
@@ -275,6 +276,8 @@ class RealtimeEngine:
         self.denoise_lock = threading.RLock()
         #: The treble softener on the converted voice, or None; read by the audio callback.
         self.treble_softener = None
+        #: The streaming formant shifter on the converted voice, or None; read by the audio callback.
+        self.formant_shifter = None
         #: The 13 kHz stopband Chebyshev-II output low-pass filter, or None.
         self.output_lpf = None
         #: Hushwire's model download: None, "downloading" or "failed".
@@ -977,6 +980,8 @@ class RealtimeEngine:
             self.refresh_denoiser()
         if "soften_treble" in changed:
             self.refresh_treble_softener()
+        if "formant_shift" in changed:
+            self.refresh_formant_shifter()
         if "output_lpf" in changed:
             self.refresh_output_lpf()
 
@@ -1188,6 +1193,7 @@ class RealtimeEngine:
             self.delay_time = self.compute_initial_delay()
         self.refresh_denoiser()  # prepare_inference cleared the last stream's denoiser
         self.refresh_treble_softener()
+        self.refresh_formant_shifter()
         self.refresh_output_lpf()
         self.save_global_settings()
         self.status(
@@ -1403,6 +1409,7 @@ class RealtimeEngine:
             self.loudness.reset()
         if not checkpoint and getattr(self, "output_lpf", None) is not None:
             self.output_lpf.reset_air_shape()  # the new voice's top band is learned afresh
+        self.refresh_formant_shifter()
         self.refresh_output_lpf()
         if checkpoint:
             printt("Switched to checkpoint %s", model.name)
@@ -1436,6 +1443,7 @@ class RealtimeEngine:
         self.active_denoise_delay = 0.0
         self.denoisers = {}
         self.treble_softener = None  # refresh_treble_softener builds this stream's
+        self.formant_shifter = None  # refresh_formant_shifter builds this stream's
         self.output_lpf = None  # refresh_output_lpf builds this stream's
         # Per-stream counters (see __init__).
         self.trimmed_frames = 0
@@ -2046,6 +2054,25 @@ class RealtimeEngine:
         self.delay_time += TREBLE_SOFTENER_DELAY if wanted else -TREBLE_SOFTENER_DELAY
         printt("Treble softener: %s", "on, 5 ms" if wanted else "off")
 
+    def refresh_formant_shifter(self):
+        """Shift formants on the converted voice when formant_shift is non-zero, keeping reported delay in step."""
+        if not self.running or getattr(self, "block_frame", None) is None:
+            return
+        shift = float(self.settings.formant_shift)
+        wanted = abs(shift) >= 1e-4 and self.function == "vc"
+        shifter = self.formant_shifter
+        if wanted:
+            if shifter is None:
+                self.formant_shifter = FormantShifter(shift, self.samplerate)
+                self.delay_time += FORMANT_SHIFTER_DELAY
+                printt("Formant shift: %+.1f st (15 ms)", shift)
+            else:
+                shifter.set_shift(shift)
+        elif shifter is not None:
+            self.formant_shifter = None
+            self.delay_time -= FORMANT_SHIFTER_DELAY
+            printt("Formant shift: off")
+
     def refresh_output_lpf(self):
         """Enable or disable the 13 kHz stopband Chebyshev-II output LPF with a 1-block crossfade."""
         if not self.running or getattr(self, "samplerate", None) is None:
@@ -2127,6 +2154,9 @@ class RealtimeEngine:
         softener = self.treble_softener
         if softener is not None:
             before_gain = softener.process(before_gain)
+        shifter = self.__dict__.get("formant_shifter")
+        if shifter is not None:
+            before_gain = shifter.process(before_gain)
         lpf = self.output_lpf
         if lpf is not None:
             before_gain = lpf.process(before_gain)

@@ -235,6 +235,7 @@ public sealed class Settings
     public double MonitorGainDb;
     public double NoiseGateDb = -60;
     public double Pitch;
+    public double FormantShift;
     public double PitchOffsetHz;
     public double PitchFloorHz;
     public double PitchFloorKeep = 0.25;
@@ -297,6 +298,7 @@ public sealed class Settings
         MonitorGainDb = json.DoubleOrNull("monitor_gain_db") ?? 0,
         NoiseGateDb = json.DoubleOrNull("noise_gate_db") ?? -60,
         Pitch = json.DoubleOrNull("pitch") ?? 0,
+        FormantShift = json.DoubleOrNull("formant_shift") ?? 0,
         PitchOffsetHz = json.DoubleOrNull("pitch_offset_hz") ?? 0,
         PitchFloorHz = json.DoubleOrNull("pitch_floor_hz") ?? 0,
         PitchFloorKeep = json.DoubleOrNull("pitch_floor_keep") ?? 0.25,
