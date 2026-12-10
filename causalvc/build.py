@@ -28,17 +28,14 @@ if sys.platform != "win32":  # PyTorch supports this only on Linux
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_BASES = (
-    "runs/models/dec-s8-100hz-v4",
-    "runs/models/dec-s7-100hz",
-    "runs/models/dec-s6-100hz",
-    "runs/models/dec-s6",
-)
+DEFAULT_BASES = ("runs/models/v4ft-wide",)  # a locally trained v4.5, else the downloaded one
 LOCAL_BASES: dict[str, tuple[str, ...]] = {
+    "v4": ("runs/models/dec-s8-100hz-v4",),
     "v4-aa": ("runs/models/dec-s16-100hz-v5-aa3-hi4k",),
 }
 BASE_ALIASES: dict[str, str] = {
     "v5": "v4-aa",
+    "v4.5": "default",  # v4.5 was an opt-in base before it became the default
 }
 CUSTOM = ROOT / "custom-base"
 
@@ -60,13 +57,13 @@ def bases() -> dict[str, Path]:
 
 
 def resolve_base(value: str) -> Path:
-    from causalvc.weights import PRETRAINED_BASES, ensure_base
+    from causalvc.weights import PRETRAINED_BASES, base_folder, ensure_base
 
     value = BASE_ALIASES.get(value, value)
     known = bases()
     path = known.get(value) or Path(value)
-    if value == "default" and not (path / "last.pt").is_file():
-        path = ensure_base()
+    if value == "default" and (path == base_folder() or not (path / "last.pt").is_file()):
+        path = ensure_base()  # checked against today's default, so an older download is replaced (and kept as its own base)
     elif value in PRETRAINED_BASES and not ((path / "last.pt").is_file() and (path / "args.json").is_file()):
         path = ensure_base(value)
     if not (path / "last.pt").is_file() or not (path / "args.json").is_file():
@@ -74,17 +71,60 @@ def resolve_base(value: str) -> Path:
     return path
 
 
-def checkpoint_step(run_dir: Path) -> int | None:
-    """Step of the run's last checkpoint, or None when there is none to resume."""
+def checkpoint_info(run_dir: Path) -> tuple[int, dict] | None:
+    """Step and decoder options of the run's last checkpoint, or None when there is none to resume."""
     import torch
 
     last = run_dir / "last.pt"
     if not last.is_file():
         return None
     try:
-        return int(torch.load(last, map_location="cpu", weights_only=False)["step"])
+        ck = torch.load(last, map_location="cpu", weights_only=False)
+        return int(ck["step"]), dict(ck.get("cfg") or {})
     except Exception:
         return None
+
+
+def _arch(options: dict) -> tuple:
+    """The decoder's shape and filters from a base's args.json or a checkpoint's cfg, comparable between the two
+    (a cfg names only what is not the default)."""
+    def num(k):
+        v = options.get(k)
+        return None if v in (None, False, 0) else v
+
+    return (
+        *(bool(options.get(k)) for k in ("antialias", "snake", "silu", "steady_breath", "aa_ups_only", "expressive", "aper")),
+        *(num(k) for k in ("aa_ups_keep_hz", "aa_ups_min_hz", "aa_res_min_hz", "aa_ups_taps", "channels", "dim", "bands")),
+        None if options.get("aa_filter") in (None, 1) else options.get("aa_filter"),
+        None if options.get("rates") in (None, [10, 6, 4, 2]) else list(options["rates"]),
+        options.get("vocoder") == "spec",
+    )
+
+
+def base_for_resume(value: str, cfg: dict) -> Path:
+    """The base a half-trained voice carries on from: the chosen one when it matches the checkpoint's decoder, else
+    a base already here that does (the default base changed since the voice started, say), else the chosen one.
+    Only the last downloads anything."""
+    want = _arch(cfg)
+    known = bases()
+    chosen = known.get(BASE_ALIASES.get(value, value)) or Path(value)
+
+    def matches(path: Path) -> bool:
+        args = path / "args.json"
+        return (path / "last.pt").is_file() and args.is_file() and _arch(json.loads(args.read_text())) == want
+
+    if not cfg:
+        return resolve_base(value)
+    if matches(chosen):
+        return chosen
+    for name, path in known.items():
+        if matches(path):
+            print(f"this voice started on another base than '{value}'; resuming on {name} ({path})", flush=True)
+            return path
+    path = resolve_base(value)
+    if not matches(path):
+        print(f"warning: this voice started on a base unlike '{value}', and no such base is here; resuming anyway", flush=True)
+    return path
 
 
 def make_index(run_dir: Path, encoder: str, audio: str, device: str) -> None:
@@ -162,10 +202,14 @@ def main() -> None:
 
     if not Path(a.audio).exists():
         raise SystemExit(f"audio not found: {a.audio}")
-    base_dir = resolve_base(a.base)
-    base = json.loads((base_dir / "args.json").read_text())
     run = a.run or f"voice-{a.name}"
     run_dir = ROOT / "runs/models" / run
+    resume = None if a.restart else checkpoint_info(run_dir)
+    if resume is not None and resume[0] >= a.steps:
+        print(f"{run} is already trained to step {resume[0]}; raise --steps to continue or pass --restart", flush=True)
+        return
+    base_dir = resolve_base(a.base) if resume is None else base_for_resume(a.base, resume[1])
+    base = json.loads((base_dir / "args.json").read_text())
 
     def beside(name: str, fallback: str) -> str:
         """A file shipped inside the base folder, if it is there; otherwise the path the base was trained with."""
@@ -200,10 +244,7 @@ def main() -> None:
             install(made, voice_folder(Path(a.app_models), a.name) / made.name)  # the same file, in the voice changer's folder for this voice
         print(f"voice {label} ready: {made}" + (f" (installed in {voice_folder(Path(a.app_models), a.name)})" if a.app_models else ""), flush=True)
 
-    done = None if a.restart else checkpoint_step(run_dir)
-    if done is not None and done >= a.steps:
-        print(f"{run} is already trained to step {done}; raise --steps to continue or pass --restart", flush=True)
-        return
+    done = None if resume is None else resume[0]
     if done:
         print(f"resuming {run} from step {done}", flush=True)
     index_bank = max(0, a.index_bank)

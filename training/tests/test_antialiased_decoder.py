@@ -126,7 +126,7 @@ class AntiAliasedDecoderTest(unittest.TestCase):
         y = torch.randn(2, 1, 9600)
         self.assertTrue(torch.isfinite(sl(x, y)))
 
-        self.assertEqual(build.DEFAULT_BASES[0], "runs/models/dec-s8-100hz-v4")
+        self.assertEqual(build.DEFAULT_BASES[0], "runs/models/v4ft-wide")
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)
             base_dir = p / "base"
@@ -644,7 +644,7 @@ class AntiAliasedDecoderTest(unittest.TestCase):
             ys.append(torch.nn.functional.conv1d(z, src.breath_fir, groups=5) * src.amp)
         self.assertLess(float((y_whole - torch.cat(ys, dim=-1)).abs().max().item()), 1e-6)
 
-    def test_pretrained_v4_default_and_v4_aa_opt_in_side_by_side(self) -> None:
+    def test_pretrained_default_and_v4_aa_opt_in_side_by_side(self) -> None:
         import tempfile
         from pathlib import Path
         from unittest.mock import patch
@@ -676,7 +676,7 @@ class AntiAliasedDecoderTest(unittest.TestCase):
                 self.assertFalse(old_base.exists())
                 self.assertTrue((wdir / "causalvc-base-v4-aa" / "last.pt").is_file())
 
-                # Both default (v4) and v4-aa appear in build.bases() and resolve cleanly (with legacy "v5" alias).
+                # Both default and v4-aa appear in build.bases() and resolve cleanly (with legacy "v5" alias).
                 found = build.bases()
                 self.assertIn("default", found)
                 self.assertIn("v4-aa", found)
@@ -684,6 +684,72 @@ class AntiAliasedDecoderTest(unittest.TestCase):
                 self.assertEqual(found["v4-aa"], wdir / "causalvc-base-v4-aa")
                 self.assertEqual(build.resolve_base("v4-aa"), wdir / "causalvc-base-v4-aa")
                 self.assertEqual(build.resolve_base("v5"), wdir / "causalvc-base-v4-aa")
+
+    def test_v45_default_keeps_v4_and_takes_an_earlier_v45_download(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from causalvc import build, weights
+
+        def fake(folder, files, args):
+            folder.mkdir(parents=True)
+            for fname in files:
+                (folder / fname).write_bytes(args if fname == "args.json" else b"stub")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wdir = root / "weights"
+            v4_args, v45_args = b'{"v": 4}', b'{"v": 45}'
+            v4_files = {**weights.PRETRAINED_BASES["v4"][2], "args.json": weights.hashlib.sha256(v4_args).hexdigest()}
+            v45_files = {**weights.BASE_FILES, "args.json": weights.hashlib.sha256(v45_args).hexdigest()}
+            fake(wdir / weights.BASE_NAME, v4_files, v4_args)  # the old default, downloaded before
+            fake(wdir / "causalvc-base-v4.5", v45_files, v45_args)  # v4.5, downloaded when it was opt-in
+            with (
+                patch.object(weights, "FOLDER", wdir),
+                patch.object(weights, "BASE_FILES", v45_files),
+                patch.object(weights, "PRETRAINED_BASES", {**weights.PRETRAINED_BASES, "v4": ("causalvc-base-v4", "https://example.invalid/v4.zip", v4_files)}),
+                patch.object(weights, "download", side_effect=AssertionError("nothing should be downloaded")),
+                patch.object(build, "ROOT", root),
+                patch.object(build, "CUSTOM", root / "custom-base"),
+            ):
+                # The old default stays available as v4, and the earlier v4.5 download becomes the default.
+                self.assertEqual(build.resolve_base("default"), wdir / weights.BASE_NAME)
+                self.assertEqual((wdir / weights.BASE_NAME / "args.json").read_bytes(), v45_args)
+                self.assertFalse((wdir / "causalvc-base-v4.5").exists())
+                self.assertEqual((wdir / "causalvc-base-v4" / "args.json").read_bytes(), v4_args)
+                self.assertEqual(build.resolve_base("v4"), wdir / "causalvc-base-v4")
+                self.assertEqual(build.resolve_base("v4.5"), wdir / weights.BASE_NAME)  # the old name still works
+
+    def test_a_half_trained_voice_resumes_on_the_base_it_started_from(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        from causalvc import build
+
+        v4 = {"bands": 4, "channels": 384, "rates": [10, 6, 4, 2], "aa_filter": 1, "antialias": False}  # as args.json has them
+        v45 = {"bands": 4, "channels": 384, "antialias": True, "steady_breath": True, "aa_ups_only": True, "aa_ups_keep_hz": 5300, "aa_filter": 2}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            found = {}
+            for name, args in (("default", v45), ("v4", v4)):
+                d = root / name
+                d.mkdir()
+                (d / "last.pt").write_bytes(b"stub")
+                (d / "args.json").write_text(json.dumps(args))
+                found[name] = d
+            with (
+                patch.object(build, "bases", return_value=found),
+                patch.object(build, "resolve_base", side_effect=lambda value: found[value]),
+            ):
+                # A checkpoint's cfg only names options that are not the default; a v4 voice has none of these.
+                v4_cfg = {"channels": 384, "bands": 4}
+                self.assertEqual(build.base_for_resume("default", v4_cfg), found["v4"])
+                self.assertEqual(build.base_for_resume("v4.5", v4_cfg), found["v4"])
+                self.assertEqual(build.base_for_resume("default", dict(v45)), found["default"])
+                self.assertEqual(build.base_for_resume("v4", {**v4_cfg, "snake": True}), found["v4"])  # no match: as chosen
 
     def test_snake_skips_triton_compile_on_windows(self) -> None:
         import sys
