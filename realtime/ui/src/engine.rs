@@ -92,6 +92,9 @@ pub struct Settings {
     pub monitor_gain_db: f32,
     pub noise_gate_db: f32,
     pub pitch: f32,
+    /// Output formant shift in semitones (-4..+4; 0 = off).
+    #[serde(default)]
+    pub formant_shift: f32,
     /// Hz added to the shifted pitch of voiced frames (0 = off).
     #[serde(default)]
     pub pitch_offset_hz: f32,
