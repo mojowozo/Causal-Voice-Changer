@@ -62,6 +62,7 @@ pub enum Num {
     MonitorGain,
     NoiseGate,
     Pitch,
+    FormantShift,
     PitchOffset,
     PitchFloor,
     PitchFloorKeep,
@@ -83,6 +84,7 @@ impl Num {
             Num::MonitorGain => "monitor_gain_db",
             Num::NoiseGate => "noise_gate_db",
             Num::Pitch => "pitch",
+            Num::FormantShift => "formant_shift",
             Num::PitchOffset => "pitch_offset_hz",
             Num::PitchFloor => "pitch_floor_hz",
             Num::PitchFloorKeep => "pitch_floor_keep",
@@ -104,6 +106,8 @@ impl Num {
             Num::NoiseGate => (-60.0, 0.0, 1.0),
             // 0.1-semitone steps allow fine tuning such as +11.5.
             Num::Pitch => (-24.0, 24.0, 0.1),
+            // Output formant shift in semitones (settings.py FORMANT_SHIFT_LIMIT).
+            Num::FormantShift => (-4.0, 4.0, 0.1),
             // Hz either way, as far as the engine allows (settings.py PITCH_OFFSET_LIMIT).
             Num::PitchOffset => (-300.0, 300.0, 1.0),
             // 0 is no floor/ceiling (settings.py PITCH_FLOOR_LIMIT / PITCH_CEILING_LIMIT).
@@ -196,6 +200,7 @@ impl Num {
             Num::MonitorGain => settings.monitor_gain_db,
             Num::NoiseGate => settings.noise_gate_db,
             Num::Pitch => settings.pitch,
+            Num::FormantShift => settings.formant_shift,
             Num::PitchOffset => settings.pitch_offset_hz,
             Num::PitchFloor => settings.pitch_floor_hz,
             Num::PitchFloorKeep => settings.pitch_floor_keep,
@@ -217,6 +222,7 @@ impl Num {
             Num::MonitorGain => &mut settings.monitor_gain_db,
             Num::NoiseGate => &mut settings.noise_gate_db,
             Num::Pitch => &mut settings.pitch,
+            Num::FormantShift => &mut settings.formant_shift,
             Num::PitchOffset => &mut settings.pitch_offset_hz,
             Num::PitchFloor => &mut settings.pitch_floor_hz,
             Num::PitchFloorKeep => &mut settings.pitch_floor_keep,

@@ -44,9 +44,10 @@ public sealed class ModelPage : PageBase
     readonly Action<IReadOnlyList<string>, int> _setTarget;
     List<string> _modelNames = [];
 
-    // Voice section: pitch, per-voice 13 kHz LPF, index, and unified Pitch Shaping card.
+    // Voice section: pitch, formant, per-voice 13 kHz LPF, index, and unified Pitch Shaping card.
     readonly SettingsSection _voice = new(S.SectionVoice);
     readonly SettingRow _pitchRow;
+    readonly SettingRow _formantRow;
     readonly ToggleSwitch _lpf = new() { OnContent = "", OffContent = "", MinWidth = 0 };
     readonly SettingRow _lpfRow;
     bool _updatingLpf;
@@ -99,6 +100,7 @@ public sealed class ModelPage : PageBase
         RenderModels(false);
 
         _pitchRow = Slider(S.Pitch, Num.Pitch);
+        _formantRow = Slider(S.FormantShift, Num.FormantShift);
         _lpf.Toggled += (_, _) =>
         {
             if (!_updatingLpf) Host.SendSetting("output_lpf", _lpf.IsOn);
@@ -304,7 +306,7 @@ public sealed class ModelPage : PageBase
     void RenderVoice()
     {
         _voice.Clear();
-        _voice.Add(_pitchRow).Add(_lpfRow).Add(_hasIndex ? _indexRow : _noIndexRow).Add(_advancedRow);
+        _voice.Add(_pitchRow).Add(_formantRow).Add(_lpfRow).Add(_hasIndex ? _indexRow : _noIndexRow).Add(_advancedRow);
         if (_advancedOpen)
         {
             _voice.Add(_shapingPanel);

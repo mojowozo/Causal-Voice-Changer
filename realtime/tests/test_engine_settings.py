@@ -19,6 +19,9 @@ from engine.settings import (
 class CoerceSettingTest(unittest.TestCase):
     def test_numbers_are_converted_and_clamped(self):
         self.assertEqual(coerce_setting("pitch", 12), 12.0)
+        self.assertEqual(coerce_setting("formant_shift", 1.5), 1.5)
+        self.assertEqual(coerce_setting("formant_shift", 10), 4.0)
+        self.assertEqual(coerce_setting("formant_shift", -10), -4.0)
         self.assertEqual(coerce_setting("block_time", 0.001), 0.01)
         self.assertEqual(coerce_setting("block_time", 0.01), 0.01)
         self.assertEqual(coerce_setting("file_input_volume", -1), 0.0)
