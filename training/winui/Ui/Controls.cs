@@ -188,6 +188,13 @@ public sealed class SettingRow : Grid
 
     public UIElement? Control { set => _control.Content = value; }
 
+    /// Run an action when the title/description area is clicked (disjoint from the control slot).
+    public void OnTextTapped(Action action)
+    {
+        _text.Background = new SolidColorBrush(Color.FromArgb(0, 0, 0, 0));
+        _text.Tapped += (_, _) => action();
+    }
+
     /// An optional leading control before the title (e.g. a checkbox), or null for none.
     public UIElement? Leading
     {

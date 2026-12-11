@@ -33,6 +33,27 @@ from causalvc.trainer import (
 
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 COLOURS = ("#ff5f5f", "#ff875f", "#ffaf5f", "#ffd75f", "#d7ff5f", "#87ff5f", "#5fffaf", "#5fffff", "#5fafff", "#875fff", "#d75fff", "#ff5fd7")
+RUN_FILTERS = ("All", "In progress", "Finished", "Missing recordings")
+
+
+def filter_runs(runs: list[dict], query: str = "", status: str = "All") -> list[dict]:
+    """Filter existing runs by status and case-insensitive multi-word name match."""
+    words = query.lower().split()
+    out: list[dict] = []
+    for run in runs:
+        cfg = run.get("config", {})
+        finished = bool(run.get("has_checkpoint")) and run.get("step", 0) >= cfg.get("steps", 0)
+        if status == "In progress" and finished:
+            continue
+        if status == "Finished" and not finished:
+            continue
+        if status == "Missing recordings" and run.get("audio_exists", True):
+            continue
+        name = str(run.get("name", "")).lower()
+        if words and not all(word in name for word in words):
+            continue
+        out.append(run)
+    return out
 
 
 def main() -> None:
@@ -131,18 +152,63 @@ def main() -> None:
     row += 1
 
     runs_data: list[dict] = []
+    visible_runs: list[dict] = []
+    runs_open = {"value": False}
+    runs_query = tk.StringVar(value="")
+    runs_status = tk.StringVar(value=RUN_FILTERS[0])
     current_name = {"value": ""}
 
-    runs_frame = ttk.LabelFrame(frame, text="Continue a training", padding=6)
-    runs_frame.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+    runs_frame = ttk.Frame(frame)
+    runs_frame.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(8, 0))
     runs_frame.columnconfigure(0, weight=1)
-    runs_list = tk.Listbox(runs_frame, height=4, selectmode="extended", exportselection=False)
-    runs_list.grid(row=0, column=0, sticky="ew")
+    runs_toggle = ttk.Button(runs_frame, text="▸ Continue a training")
+    runs_toggle.grid(row=0, column=0, sticky="w")
 
-    def refresh_runs() -> None:
-        runs_data[:] = list_runs()
+    runs_body = ttk.Frame(runs_frame, padding=(0, 6, 0, 0))
+    runs_body.columnconfigure(0, weight=1)
+    filter_row = ttk.Frame(runs_body)
+    filter_row.grid(row=0, column=0, columnspan=3, sticky="ew", pady=(0, 6))
+    filter_row.columnconfigure(1, weight=1)
+    ttk.Label(filter_row, text="Filter").grid(row=0, column=0, padx=(0, 6))
+    ttk.Entry(filter_row, textvariable=runs_query).grid(row=0, column=1, sticky="ew")
+    ttk.Combobox(filter_row, textvariable=runs_status, values=RUN_FILTERS, state="readonly", width=18).grid(
+        row=0, column=2, padx=(6, 0))
+
+    def clear_runs_filter() -> None:
+        runs_query.set("")
+        runs_status.set(RUN_FILTERS[0])
+
+    ttk.Button(filter_row, text="Clear", command=clear_runs_filter).grid(row=0, column=3, padx=(6, 0))
+
+    runs_list = tk.Listbox(runs_body, height=6, selectmode="extended", exportselection=False)
+    runs_list.grid(row=1, column=0, sticky="ew")
+    runs_scroll = ttk.Scrollbar(runs_body, orient="vertical", command=runs_list.yview)
+    runs_scroll.grid(row=1, column=1, sticky="ns")
+    runs_list.configure(yscrollcommand=runs_scroll.set)
+
+    def render_runs(*_args) -> None:
+        if not runs_data:
+            runs_frame.grid_remove()
+            return
+        runs_frame.grid()
+        query = runs_query.get()
+        status_filter = runs_status.get()
+        filtered = filter_runs(runs_data, query, status_filter)
+        visible_runs[:] = filtered
+        filter_active = bool(query.strip()) or status_filter != RUN_FILTERS[0]
+        arrow = "▾" if runs_open["value"] else "▸"
+        if runs_open["value"] and filter_active:
+            count_text = f"{len(filtered)} of {len(runs_data)}"
+        else:
+            count_text = str(len(runs_data))
+        runs_toggle.configure(text=f"{arrow} Continue a training ({count_text})")
+        if runs_open["value"]:
+            runs_body.grid(row=1, column=0, sticky="ew")
+        else:
+            runs_body.grid_remove()
+            return
         runs_list.delete(0, "end")
-        for run in runs_data:
+        for run in visible_runs:
             cfg = run["config"]
             if not run["has_checkpoint"]:
                 prog = "no checkpoint yet"
@@ -152,12 +218,25 @@ def main() -> None:
                 prog = f"step {run['step']}/{cfg['steps']}"
             extra = " · recordings missing" if not run["audio_exists"] else ""
             runs_list.insert("end", f"{run['name']} — {prog} · batch {cfg['batch']}{extra}")
+        update_run_selection_buttons()
+
+    def toggle_runs() -> None:
+        runs_open["value"] = not runs_open["value"]
+        render_runs()
+
+    runs_toggle.configure(command=toggle_runs)
+    runs_query.trace_add("write", render_runs)
+    runs_status.trace_add("write", render_runs)
+
+    def refresh_runs() -> None:
+        runs_data[:] = list_runs()
+        render_runs()
 
     def load_selected_run(_event=None) -> None:
         selection = runs_list.curselection()
-        if not selection:
+        if not selection or selection[0] >= len(visible_runs):
             return
-        run = runs_data[selection[0]]
+        run = visible_runs[selection[0]]
         cfg = run["config"]
         v["audio"].set(cfg.get("audio", ""))
         v["name"].set(cfg.get("name", run["name"]))
@@ -179,12 +258,17 @@ def main() -> None:
 
     def select_all_runs() -> None:
         runs_list.select_set(0, "end")
+        update_run_selection_buttons()
+
+    def clear_run_selection() -> None:
+        runs_list.selection_clear(0, "end")
+        update_run_selection_buttons()
 
     def delete_selected_runs() -> None:
         selection = runs_list.curselection()
         if not selection:
             return
-        chosen = [runs_data[i]["name"] for i in selection]
+        chosen = [visible_runs[i]["name"] for i in selection if i < len(visible_runs)]
         busy = [name for name in chosen
                 if (job.running() and current_name["value"] == name) or any(c["name"] == name for c in pending)]
         deletable = [name for name in chosen if name not in busy]
@@ -216,11 +300,26 @@ def main() -> None:
             state.configure(text=f"Deleted {deleted} trainings.")
 
     runs_list.bind("<Double-Button-1>", load_selected_run)
-    run_btns = ttk.Frame(runs_frame)
-    run_btns.grid(row=0, column=1, padx=(8, 0), sticky="n")
+    run_btns = ttk.Frame(runs_body)
+    run_btns.grid(row=1, column=2, padx=(8, 0), sticky="n")
     ttk.Button(run_btns, text="Load", command=load_selected_run).pack(fill="x")
     ttk.Button(run_btns, text="Select all", command=select_all_runs).pack(fill="x", pady=(4, 0))
-    ttk.Button(run_btns, text="Delete…", command=delete_selected_runs).pack(fill="x", pady=(4, 0))
+    clear_sel_btn = ttk.Button(run_btns, text="Clear selection", command=clear_run_selection)
+    delete_runs_btn = ttk.Button(run_btns, text="Delete…", command=delete_selected_runs)
+
+    def update_run_selection_buttons(_event=None) -> None:
+        count = len(runs_list.curselection())
+        clear_sel_btn.pack_forget()
+        delete_runs_btn.pack_forget()
+        if count > 1:
+            clear_sel_btn.pack(fill="x", pady=(4, 0))
+            delete_runs_btn.configure(text=f"Delete selected ({count})…")
+            delete_runs_btn.pack(fill="x", pady=(4, 0))
+        elif count == 1:
+            delete_runs_btn.configure(text="Delete…")
+            delete_runs_btn.pack(fill="x", pady=(4, 0))
+
+    runs_list.bind("<<ListboxSelect>>", update_run_selection_buttons)
     row += 1
 
     queue_frame = ttk.LabelFrame(frame, text="Build queue (runs in order)", padding=6)

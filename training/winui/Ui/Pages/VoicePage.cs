@@ -14,7 +14,18 @@ public sealed class VoicePage : PageBase
 
     static readonly string[] AudioExtensions = [".wav", ".flac", ".mp3", ".ogg", ".m4a", ".opus", ".aac", ".wma"];
 
-    readonly SettingsSection _runsSection = new(S.SectionRuns) { Visibility = Visibility.Collapsed };
+    readonly SettingsSection _runsSection = new(null) { Margin = new Thickness(0, 12, 0, 0), Visibility = Visibility.Collapsed };
+    readonly Button _runsToggle;
+    readonly SettingRow _runsHeader;
+    readonly AutoSuggestBox _runsSearch = new() { PlaceholderText = S.RunsSearch, QueryIcon = new SymbolIcon(Symbol.Find) };
+    readonly ComboBox _runsFilter = new()
+    {
+        ItemsSource = new[] { S.RunsFilterAll, S.RunsFilterInProgress, S.RunsFilterFinished, S.RunsFilterMissingAudio },
+        SelectedIndex = 0,
+    };
+    readonly StackPanel _runsList = new();
+    readonly Border _runsFooter = new();
+    readonly StackPanel _runsBody = new() { Visibility = Visibility.Collapsed };
     /// Typed or pasted, or filled in by the pickers.
     readonly TextBox _audio = new() { Width = 320, PlaceholderText = S.AudioPlaceholder };
     readonly TextBox _name = new() { Width = 240 };
@@ -65,6 +76,33 @@ public sealed class VoicePage : PageBase
         _saveEvery.ValueChanged += (_, _) => ClearError("save_every");
         _batch.ValueChanged += (_, _) => ClearError("batch");
 
+        _runsToggle = Build.IconButton("\uE70D", S.RunsShow, (_, _) => ToggleRunsOpen());
+        _runsHeader = new SettingRow(S.SectionRuns, "", _runsToggle);
+        _runsHeader.OnTextTapped(ToggleRunsOpen);
+        _runsSearch.TextChanged += (_, _) => RenderRuns();
+        _runsFilter.SelectionChanged += (_, _) => RenderRuns();
+        var filterBar = new Grid { ColumnSpacing = 8 };
+        filterBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        filterBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        filterBar.Children.Add(_runsSearch);
+        Grid.SetColumn(_runsFilter, 1);
+        filterBar.Children.Add(_runsFilter);
+        _runsBody.Children.Add(new Border { Style = Build.Style("SettingsDividerStyle") });
+        _runsBody.Children.Add(new Border { Padding = new Thickness(16, 12, 16, 12), Child = filterBar });
+        _runsBody.Children.Add(new Border { Style = Build.Style("SettingsDividerStyle") });
+        _runsBody.Children.Add(new ScrollViewer
+        {
+            MaxHeight = 360,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Content = _runsList,
+        });
+        _runsBody.Children.Add(new Border { Style = Build.Style("SettingsDividerStyle") });
+        _runsBody.Children.Add(_runsFooter);
+        var runsStack = new StackPanel();
+        runsStack.Children.Add(_runsHeader);
+        runsStack.Children.Add(_runsBody);
+        _runsSection.AddUnpadded(runsStack);
         Column.Children.Add(_runsSection);
 
         var audioRow = Row("audio", S.Audio, S.AudioDetail, Build.Row(
@@ -160,6 +198,7 @@ public sealed class VoicePage : PageBase
     }
 
     readonly HashSet<string> _checkedRuns = [];
+    bool _runsOpen;
     string _renderedRuns = "";
 
     public void SetRuns(List<Run> runs)
@@ -182,80 +221,162 @@ public sealed class VoicePage : PageBase
         || _state.Next?.Name == name
         || _state.Queue.Any(b => b.Name == name);
 
+    void ToggleRunsOpen()
+    {
+        _runsOpen = !_runsOpen;
+        RenderRuns();
+    }
+
+    void ClearRunsFilter()
+    {
+        _runsSearch.Text = "";
+        _runsFilter.SelectedIndex = 0;
+        RenderRuns();
+    }
+
+    static bool RunMatches(Run run, string query, int filterIndex)
+    {
+        bool statusOk = filterIndex switch
+        {
+            1 => !run.HasCheckpoint || run.Step < run.Config.Steps,
+            2 => run.HasCheckpoint && run.Step >= run.Config.Steps,
+            3 => !run.AudioExists,
+            _ => true,
+        };
+        if (!statusOk) return false;
+        if (string.IsNullOrWhiteSpace(query)) return true;
+        foreach (var word in query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+            if (!run.Name.Contains(word, StringComparison.OrdinalIgnoreCase))
+                return false;
+        return true;
+    }
+
     void RenderRuns()
     {
-        string key = $"{_selectedRun}\n{_name.Text.Trim()}\n" + string.Join("\n", _runs.Select(r =>
+        string query = _runsSearch.Text ?? "";
+        int filterIndex = Math.Max(0, _runsFilter.SelectedIndex);
+        string key = $"{_runsOpen}\n{query}\n{filterIndex}\n{_selectedRun}\n{_name.Text.Trim()}\n" + string.Join("\n", _runs.Select(r =>
             $"{r.Name}\t{r.Step}\t{r.HasCheckpoint}\t{r.AudioExists}\t{r.Config.Steps}\t{r.Config.Batch}\t{r.Config.SaveEvery}\t{IsRunBusy(r.Name)}\t{_checkedRuns.Contains(r.Name)}"));
         if (key == _renderedRuns) return;
         _renderedRuns = key;
 
-        _runsSection.Clear();
         _runsSection.Visibility = _runs.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         if (_runs.Count == 0) return;
 
+        bool filterActive = !string.IsNullOrWhiteSpace(query) || filterIndex != 0;
+        var filtered = _runs.Where(r => RunMatches(r, query, filterIndex)).ToList();
+
+        string summary = _runsOpen && filterActive
+            ? S.RunsCountFiltered(filtered.Count, _runs.Count)
+            : S.RunsCount(_runs.Count);
+        if (_selectedRun is { } loaded && _name.Text.Trim() == loaded)
+            summary += $" · {S.RunsLoadedTag(loaded)}";
+
+        _runsHeader.Description = summary;
+        ((FontIcon)_runsToggle.Content).Glyph = _runsOpen ? "\uE70E" : "\uE70D";
+        ToolTipService.SetToolTip(_runsToggle, _runsOpen ? S.RunsHide : S.RunsShow);
+        _runsBody.Visibility = _runsOpen ? Visibility.Visible : Visibility.Collapsed;
+        if (!_runsOpen) return;
+
+        _runsList.Children.Clear();
         bool multi = _runs.Count > 1;
         int deletableCount = 0;
         int checkedCount = 0;
-        foreach (var run in _runs)
-        {
-            var chosen = run;
-            string progress = !chosen.HasCheckpoint
-                ? S.RunNoCheckpoint
-                : chosen.Step >= chosen.Config.Steps
-                    ? S.RunComplete(chosen.Step, chosen.Config.Steps)
-                    : S.Progress(chosen.Step, chosen.Config.Steps);
-            string detail = $"{progress} · {S.RunSummary(chosen.Config.Batch, chosen.Config.SaveEvery)}";
-            if (!chosen.AudioExists) detail += $" · {S.RunMissingAudio}";
 
-            bool selected = _selectedRun == chosen.Name && _name.Text.Trim() == chosen.Name;
-            var selectButton = selected
-                ? Build.Button(S.RunSelected, (_, _) => SelectRun(chosen), "\uE73E", "AccentButtonStyle")
-                : Build.Button(S.RunSelect, (_, _) => SelectRun(chosen));
-            bool busy = IsRunBusy(chosen.Name);
-            if (!busy)
+        if (filtered.Count == 0)
+        {
+            _runsList.Children.Add(new SettingRow(
+                S.RunsNoMatch,
+                null,
+                Build.Button(S.RunsClearFilter, (_, _) => ClearRunsFilter())));
+        }
+        else
+        {
+            foreach (var run in filtered)
             {
-                deletableCount++;
-                if (_checkedRuns.Contains(chosen.Name)) checkedCount++;
-            }
-            var deleteButton = Build.CriticalButton(S.Delete, async (_, _) => await ConfirmDeleteRuns([chosen.Name]), "\uE74D");
-            deleteButton.IsEnabled = !busy;
-            var row = new SettingRow(chosen.Name, detail, Build.Row(selectButton, deleteButton));
-            if (multi)
-            {
-                var box = new CheckBox
+                if (_runsList.Children.Count > 0)
+                    _runsList.Children.Add(new Border { Style = Build.Style("SettingsDividerStyle") });
+
+                var chosen = run;
+                string progress = !chosen.HasCheckpoint
+                    ? S.RunNoCheckpoint
+                    : chosen.Step >= chosen.Config.Steps
+                        ? S.RunComplete(chosen.Step, chosen.Config.Steps)
+                        : S.Progress(chosen.Step, chosen.Config.Steps);
+                string detail = $"{progress} · {S.RunSummary(chosen.Config.Batch, chosen.Config.SaveEvery)}";
+                if (!chosen.AudioExists) detail += $" · {S.RunMissingAudio}";
+
+                bool selected = _selectedRun == chosen.Name && _name.Text.Trim() == chosen.Name;
+                var selectButton = selected
+                    ? Build.Button(S.RunSelected, (_, _) => SelectRun(chosen), "\uE73E", "AccentButtonStyle")
+                    : Build.Button(S.RunSelect, (_, _) => SelectRun(chosen));
+                bool busy = IsRunBusy(chosen.Name);
+                if (!busy)
                 {
-                    MinWidth = 0,
-                    IsEnabled = !busy,
-                    IsChecked = !busy && _checkedRuns.Contains(chosen.Name),
-                };
-                box.Checked += (_, _) => { _checkedRuns.Add(chosen.Name); RenderRuns(); };
-                box.Unchecked += (_, _) => { _checkedRuns.Remove(chosen.Name); RenderRuns(); };
-                row.Leading = box;
+                    deletableCount++;
+                    if (_checkedRuns.Contains(chosen.Name)) checkedCount++;
+                }
+                var deleteButton = Build.CriticalButton(S.Delete, async (_, _) => await ConfirmDeleteRuns([chosen.Name]), "\uE74D");
+                deleteButton.IsEnabled = !busy;
+                var row = new SettingRow(chosen.Name, detail, Build.Row(selectButton, deleteButton));
+                if (multi)
+                {
+                    var box = new CheckBox
+                    {
+                        MinWidth = 0,
+                        IsEnabled = !busy,
+                        IsChecked = !busy && _checkedRuns.Contains(chosen.Name),
+                    };
+                    box.Checked += (_, _) => { _checkedRuns.Add(chosen.Name); RenderRuns(); };
+                    box.Unchecked += (_, _) => { _checkedRuns.Remove(chosen.Name); RenderRuns(); };
+                    row.Leading = box;
+                }
+                _runsList.Children.Add(row);
             }
-            _runsSection.Add(row);
         }
 
         if (multi)
         {
-            bool allChecked = deletableCount > 0 && checkedCount == deletableCount;
-            var toggleAll = Build.Button(allChecked ? S.RunsClearSelection : S.RunsSelectAll, (_, _) =>
+            if (checkedCount > 0)
             {
-                if (allChecked) _checkedRuns.Clear();
-                else foreach (var r in _runs.Where(r => !IsRunBusy(r.Name))) _checkedRuns.Add(r.Name);
-                RenderRuns();
-            });
-            toggleAll.IsEnabled = deletableCount > 0;
-            var deleteSelected = Build.CriticalButton(S.RunsDeleteSelected(checkedCount), async (_, _) =>
+                var actions = new List<UIElement>();
+                if (checkedCount < deletableCount)
+                {
+                    actions.Add(Build.Button(S.RunsSelectAll, (_, _) =>
+                    {
+                        foreach (var r in filtered.Where(r => !IsRunBusy(r.Name))) _checkedRuns.Add(r.Name);
+                        RenderRuns();
+                    }));
+                }
+                actions.Add(Build.Button(S.RunsClearSelection, (_, _) =>
+                {
+                    foreach (var r in filtered) _checkedRuns.Remove(r.Name);
+                    RenderRuns();
+                }));
+                actions.Add(Build.CriticalButton(S.RunsDeleteSelected(checkedCount), async (_, _) =>
+                {
+                    var names = filtered.Where(r => _checkedRuns.Contains(r.Name) && !IsRunBusy(r.Name)).Select(r => r.Name).ToList();
+                    if (names.Count > 0) await ConfirmDeleteRuns(names);
+                }, "\uE74D"));
+                _runsFooter.Child = new SettingRow(S.RunsSelectedCount(checkedCount), null, Build.Row([.. actions]));
+            }
+            else if (deletableCount > 0)
             {
-                var names = _runs.Where(r => _checkedRuns.Contains(r.Name) && !IsRunBusy(r.Name)).Select(r => r.Name).ToList();
-                if (names.Count > 0) await ConfirmDeleteRuns(names);
-            }, "\uE74D");
-            deleteSelected.IsEnabled = checkedCount > 0;
-            _runsSection.Add(new SettingRow(S.RunsDetail, null, Build.Row(toggleAll, deleteSelected)));
+                var selectAll = Build.Button(S.RunsSelectAll, (_, _) =>
+                {
+                    foreach (var r in filtered.Where(r => !IsRunBusy(r.Name))) _checkedRuns.Add(r.Name);
+                    RenderRuns();
+                });
+                _runsFooter.Child = new SettingRow(S.RunsDetail, null, selectAll);
+            }
+            else
+            {
+                _runsFooter.Child = new Border { Padding = new Thickness(16, 12, 16, 12), Child = Build.Caption(S.RunsDetail) };
+            }
         }
         else
         {
-            _runsSection.Add(Build.Caption(S.RunsDetail));
+            _runsFooter.Child = new Border { Padding = new Thickness(16, 12, 16, 12), Child = Build.Caption(S.RunsDetail) };
         }
     }
 

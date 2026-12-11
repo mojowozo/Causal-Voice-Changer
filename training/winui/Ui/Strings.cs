@@ -102,6 +102,18 @@ static class S
     }
 
     public const string SectionRuns = "Continue a training";
+    public static string RunsCount(int count) => count == 1 ? "1 training" : $"{count:N0} trainings";
+    public static string RunsCountFiltered(int shown, int total) => $"{shown:N0} of {total:N0} trainings";
+    public static string RunsLoadedTag(string name) => $"{name} loaded";
+    public const string RunsShow = "Show trainings";
+    public const string RunsHide = "Hide trainings";
+    public const string RunsSearch = "Filter trainings…";
+    public const string RunsFilterAll = "All";
+    public const string RunsFilterInProgress = "In progress";
+    public const string RunsFilterFinished = "Finished";
+    public const string RunsFilterMissingAudio = "Missing recordings";
+    public const string RunsNoMatch = "No trainings match your filter.";
+    public const string RunsClearFilter = "Clear filter";
     public const string RunsDetail = "Load a training into the form below to start or queue it, or check multiple trainings to delete them.";
     public const string RunSelect = "Load";
     public const string RunSelected = "Loaded";
@@ -114,6 +126,7 @@ static class S
     public static string RunsDeleted(int count) => $"Deleted {count:N0} trainings.";
     public const string RunsSelectAll = "Select all";
     public const string RunsClearSelection = "Clear selection";
+    public static string RunsSelectedCount(int count) => $"{count:N0} selected";
     public static string RunsDeleteSelected(int count) => $"Delete selected ({count:N0})";
     public const string Delete = "Delete";
     public const string Cancel = "Cancel";
