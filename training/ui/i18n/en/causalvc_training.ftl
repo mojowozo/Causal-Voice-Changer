@@ -94,7 +94,30 @@ error-missing_audio = The recordings folder or file doesn't exist.
 error-invalid_numbers = Steps, the save interval and the batch size must be whole numbers of at least 1.
 error-busy = A voice is already training. Add this one to the queue instead.
 error-missing_saved = The recordings are missing for { $names }, so they stay saved. Check that the drive or folder is available, then resume again.
+error-run_busy = That voice is currently training or in the queue. Stop or remove it first.
+error-missing_run = That training could not be found.
 error-other = { $message }
+
+section-runs = Continue a training
+runs-detail = Load a training into the form below to start or queue it, or check multiple trainings to delete them.
+run-select = Load
+run-selected = Loaded
+run-no-checkpoint = No checkpoint yet
+run-complete = Step { $step } of { $total } (finished)
+run-summary = batch { $batch } · save every { $save_every }
+run-missing-audio = recordings missing
+run-loaded = Loaded settings for { $name }.
+run-deleted = Deleted training for { $name }.
+runs-deleted = Deleted { $count } trainings.
+runs-select-all = Select all
+runs-clear-selection = Clear selection
+runs-delete-selected = Delete selected ({ $count })
+delete = Delete
+cancel = Cancel
+delete-run-title = Delete training for { $name }?
+delete-run-body = This removes its checkpoints and training data so it can no longer be resumed. Voices already added to the voice changer are kept.
+delete-runs-title = Delete { $count } trainings?
+delete-runs-body = This removes checkpoints and training data for { $names } so they can no longer be resumed. Voices already added to the voice changer are kept.
 
 # Updates (the same keys in the realtime and training apps)
 page-about = About

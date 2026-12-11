@@ -14,6 +14,7 @@ public sealed class VoicePage : PageBase
 
     static readonly string[] AudioExtensions = [".wav", ".flac", ".mp3", ".ogg", ".m4a", ".opus", ".aac", ".wma"];
 
+    readonly SettingsSection _runsSection = new(S.SectionRuns) { Visibility = Visibility.Collapsed };
     /// Typed or pasted, or filled in by the pickers.
     readonly TextBox _audio = new() { Width = 320, PlaceholderText = S.AudioPlaceholder };
     readonly TextBox _name = new() { Width = 240 };
@@ -31,8 +32,12 @@ public sealed class VoicePage : PageBase
     readonly Dictionary<string, (SettingRow Row, string Description)> _rows = [];
     List<string> _bases = ["default"];
     List<Gpu> _gpus = [];
+    List<Run> _runs = [];
+    TrainerState _state = new();
+    string? _selectedRun;
     string _wantedGpu = "cuda:0";
     bool _formApplied;
+    bool _loadingRun;
 
     public VoicePage(IHost host) : base(host)
     {
@@ -47,10 +52,20 @@ public sealed class VoicePage : PageBase
             if (_gpu.SelectedIndex >= 0 && _gpu.SelectedIndex < _gpus.Count) _wantedGpu = _gpus[_gpu.SelectedIndex].Id;
         };
         _install.Toggled += (_, _) => _appModelsRow!.Visibility = _install.IsOn ? Visibility.Visible : Visibility.Collapsed;
-        _name.TextChanged += (_, _) => ClearError("name");
+        _name.TextChanged += (_, _) =>
+        {
+            ClearError("name");
+            if (!_loadingRun && _selectedRun is not null && _name.Text.Trim() != _selectedRun)
+            {
+                _selectedRun = null;
+                RenderRuns();
+            }
+        };
         _steps.ValueChanged += (_, _) => ClearError("steps");
         _saveEvery.ValueChanged += (_, _) => ClearError("save_every");
         _batch.ValueChanged += (_, _) => ClearError("batch");
+
+        Column.Children.Add(_runsSection);
 
         var audioRow = Row("audio", S.Audio, S.AudioDetail, Build.Row(
             _audio,
@@ -112,18 +127,200 @@ public sealed class VoicePage : PageBase
         _base.SelectedIndex = Math.Max(0, _bases.IndexOf(form.Base));
         if (_formApplied) return;
         _formApplied = true;
-        SetAudio(form.Audio);
-        _name.Text = form.Name;
-        _steps.Value = form.Steps;
-        _saveEvery.Value = form.SaveEvery;
-        _batch.Value = form.Batch;
-        _noise.IsOn = form.Noise;
-        _install.IsOn = form.AppModels.Length > 0;
-        _appModels.Text = form.AppModels.Length > 0
-            ? form.AppModels
-            : TrainerConnection.ProjectDir() is { } root ? Path.Combine(root, "realtime", "models") : "";
-        if (form.Device.Length > 0) _wantedGpu = form.Device;
-        ClearErrors();
+        LoadForm(form);
+    }
+
+    void LoadForm(Form form)
+    {
+        _loadingRun = true;
+        try
+        {
+            _base.SelectedIndex = Math.Max(0, _bases.IndexOf(form.Base));
+            SetAudio(form.Audio);
+            _name.Text = form.Name;
+            _steps.Value = form.Steps;
+            _saveEvery.Value = form.SaveEvery;
+            _batch.Value = form.Batch;
+            _noise.IsOn = form.Noise;
+            _install.IsOn = form.AppModels.Length > 0;
+            _appModels.Text = form.AppModels.Length > 0
+                ? form.AppModels
+                : TrainerConnection.ProjectDir() is { } root ? Path.Combine(root, "realtime", "models") : "";
+            if (form.Device.Length > 0)
+            {
+                _wantedGpu = form.Device;
+                if (_gpus.Count > 0) _gpu.SelectedIndex = Math.Max(0, _gpus.FindIndex(gpu => gpu.Id == _wantedGpu));
+            }
+            ClearErrors();
+        }
+        finally
+        {
+            _loadingRun = false;
+        }
+    }
+
+    readonly HashSet<string> _checkedRuns = [];
+    string _renderedRuns = "";
+
+    public void SetRuns(List<Run> runs)
+    {
+        _runs = runs;
+        if (_selectedRun is not null && !runs.Any(run => run.Name == _selectedRun)) _selectedRun = null;
+        _checkedRuns.RemoveWhere(name => !runs.Any(run => run.Name == name));
+        RenderRuns();
+    }
+
+    public override void Update(TrainerState state)
+    {
+        _state = state;
+        _checkedRuns.RemoveWhere(IsRunBusy);
+        if (_runs.Count > 0) RenderRuns();
+    }
+
+    bool IsRunBusy(string name) =>
+        (_state.Running && _state.Current?.Name == name)
+        || _state.Next?.Name == name
+        || _state.Queue.Any(b => b.Name == name);
+
+    void RenderRuns()
+    {
+        string key = $"{_selectedRun}\n{_name.Text.Trim()}\n" + string.Join("\n", _runs.Select(r =>
+            $"{r.Name}\t{r.Step}\t{r.HasCheckpoint}\t{r.AudioExists}\t{r.Config.Steps}\t{r.Config.Batch}\t{r.Config.SaveEvery}\t{IsRunBusy(r.Name)}\t{_checkedRuns.Contains(r.Name)}"));
+        if (key == _renderedRuns) return;
+        _renderedRuns = key;
+
+        _runsSection.Clear();
+        _runsSection.Visibility = _runs.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (_runs.Count == 0) return;
+
+        bool multi = _runs.Count > 1;
+        int deletableCount = 0;
+        int checkedCount = 0;
+        foreach (var run in _runs)
+        {
+            var chosen = run;
+            string progress = !chosen.HasCheckpoint
+                ? S.RunNoCheckpoint
+                : chosen.Step >= chosen.Config.Steps
+                    ? S.RunComplete(chosen.Step, chosen.Config.Steps)
+                    : S.Progress(chosen.Step, chosen.Config.Steps);
+            string detail = $"{progress} · {S.RunSummary(chosen.Config.Batch, chosen.Config.SaveEvery)}";
+            if (!chosen.AudioExists) detail += $" · {S.RunMissingAudio}";
+
+            bool selected = _selectedRun == chosen.Name && _name.Text.Trim() == chosen.Name;
+            var selectButton = selected
+                ? Build.Button(S.RunSelected, (_, _) => SelectRun(chosen), "\uE73E", "AccentButtonStyle")
+                : Build.Button(S.RunSelect, (_, _) => SelectRun(chosen));
+            bool busy = IsRunBusy(chosen.Name);
+            if (!busy)
+            {
+                deletableCount++;
+                if (_checkedRuns.Contains(chosen.Name)) checkedCount++;
+            }
+            var deleteButton = Build.CriticalButton(S.Delete, async (_, _) => await ConfirmDeleteRuns([chosen.Name]), "\uE74D");
+            deleteButton.IsEnabled = !busy;
+            var row = new SettingRow(chosen.Name, detail, Build.Row(selectButton, deleteButton));
+            if (multi)
+            {
+                var box = new CheckBox
+                {
+                    MinWidth = 0,
+                    IsEnabled = !busy,
+                    IsChecked = !busy && _checkedRuns.Contains(chosen.Name),
+                };
+                box.Checked += (_, _) => { _checkedRuns.Add(chosen.Name); RenderRuns(); };
+                box.Unchecked += (_, _) => { _checkedRuns.Remove(chosen.Name); RenderRuns(); };
+                row.Leading = box;
+            }
+            _runsSection.Add(row);
+        }
+
+        if (multi)
+        {
+            bool allChecked = deletableCount > 0 && checkedCount == deletableCount;
+            var toggleAll = Build.Button(allChecked ? S.RunsClearSelection : S.RunsSelectAll, (_, _) =>
+            {
+                if (allChecked) _checkedRuns.Clear();
+                else foreach (var r in _runs.Where(r => !IsRunBusy(r.Name))) _checkedRuns.Add(r.Name);
+                RenderRuns();
+            });
+            toggleAll.IsEnabled = deletableCount > 0;
+            var deleteSelected = Build.CriticalButton(S.RunsDeleteSelected(checkedCount), async (_, _) =>
+            {
+                var names = _runs.Where(r => _checkedRuns.Contains(r.Name) && !IsRunBusy(r.Name)).Select(r => r.Name).ToList();
+                if (names.Count > 0) await ConfirmDeleteRuns(names);
+            }, "\uE74D");
+            deleteSelected.IsEnabled = checkedCount > 0;
+            _runsSection.Add(new SettingRow(S.RunsDetail, null, Build.Row(toggleAll, deleteSelected)));
+        }
+        else
+        {
+            _runsSection.Add(Build.Caption(S.RunsDetail));
+        }
+    }
+
+    void SelectRun(Run run)
+    {
+        LoadForm(run.Config);
+        _restart.IsOn = false;
+        _selectedRun = run.Name;
+        RenderRuns();
+        Host.Toast(S.RunLoaded(run.Name));
+    }
+
+    async Task ConfirmDeleteRuns(List<string> names)
+    {
+        if (names.Count == 0 || Host.XamlRoot is not { } root) return;
+        string title;
+        string body;
+        if (names.Count == 1)
+        {
+            title = S.DeleteRunTitle(names[0]);
+            body = S.DeleteRunBody;
+        }
+        else
+        {
+            string preview = names.Count <= 6
+                ? string.Join(", ", names)
+                : $"{string.Join(", ", names.Take(6))}, … (+{names.Count - 6})";
+            title = S.DeleteRunsTitle(names.Count);
+            body = S.DeleteRunsBody(preview);
+        }
+        var dialog = new ContentDialog
+        {
+            XamlRoot = root,
+            Title = title,
+            Content = Build.Text(body),
+            PrimaryButtonText = S.Delete,
+            CloseButtonText = S.Cancel,
+            DefaultButton = ContentDialogButton.Close,
+        };
+        try
+        {
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        }
+        catch (Exception error) when (error is InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+            return;
+        }
+        foreach (var name in names)
+        {
+            _checkedRuns.Remove(name);
+            if (_selectedRun == name) _selectedRun = null;
+        }
+        if (names.Count == 1)
+        {
+            Host.Send("delete_run", new JsonObject { ["name"] = names[0] });
+            Host.Toast(S.RunDeleted(names[0]));
+        }
+        else
+        {
+            var list = new JsonArray();
+            foreach (var name in names) list.Add(name);
+            Host.Send("delete_runs", new JsonObject { ["names"] = list });
+            Host.Toast(S.RunsDeleted(names.Count));
+        }
+        RenderRuns();
     }
 
     public void SetGpus(List<Gpu> gpus)

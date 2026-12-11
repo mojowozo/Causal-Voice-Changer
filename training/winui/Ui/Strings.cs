@@ -101,6 +101,27 @@ static class S
         };
     }
 
+    public const string SectionRuns = "Continue a training";
+    public const string RunsDetail = "Load a training into the form below to start or queue it, or check multiple trainings to delete them.";
+    public const string RunSelect = "Load";
+    public const string RunSelected = "Loaded";
+    public const string RunNoCheckpoint = "No checkpoint yet";
+    public static string RunComplete(long step, long total) => $"Step {step:N0} of {total:N0} (finished)";
+    public static string RunSummary(long batch, long saveEvery) => $"batch {batch:N0} · save every {saveEvery:N0}";
+    public const string RunMissingAudio = "recordings missing";
+    public static string RunLoaded(string name) => $"Loaded settings for {name}.";
+    public static string RunDeleted(string name) => $"Deleted training for {name}.";
+    public static string RunsDeleted(int count) => $"Deleted {count:N0} trainings.";
+    public const string RunsSelectAll = "Select all";
+    public const string RunsClearSelection = "Clear selection";
+    public static string RunsDeleteSelected(int count) => $"Delete selected ({count:N0})";
+    public const string Delete = "Delete";
+    public const string Cancel = "Cancel";
+    public static string DeleteRunTitle(string name) => $"Delete training for {name}?";
+    public const string DeleteRunBody = "This removes its checkpoints and training data so it can no longer be resumed. Voices already added to the voice changer are kept.";
+    public static string DeleteRunsTitle(int count) => $"Delete {count:N0} trainings?";
+    public static string DeleteRunsBody(string names) => $"This removes checkpoints and training data for {names} so they can no longer be resumed. Voices already added to the voice changer are kept.";
+
     public static string Error(string code, string message, IReadOnlyList<string> names) => code switch
     {
         "missing_saved" => $"The recordings are missing for {string.Join(", ", names)}, so they stay saved. Check that the drive or folder is available, then resume again.",
@@ -108,6 +129,8 @@ static class S
         "missing_audio" => "The recordings folder or file doesn't exist.",
         "invalid_numbers" => "Steps, the save interval and the batch size must be whole numbers of at least 1.",
         "busy" => "A voice is already training. Add this one to the queue instead.",
+        "run_busy" => "That voice is currently training or in the queue. Stop or remove it first.",
+        "missing_run" => "That training could not be found.",
         _ => message,
     };
 }

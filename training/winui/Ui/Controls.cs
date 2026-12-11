@@ -144,6 +144,7 @@ public sealed class SettingRow : Grid
     readonly TextBlock _title;
     readonly TextBlock _description;
     readonly ContentPresenter _control = new() { VerticalAlignment = VerticalAlignment.Center };
+    readonly ContentPresenter _leading = new() { Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
     readonly FontIcon _icon = new() { FontSize = 16, Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
 
     public SettingRow(string title, string? description = null, UIElement? control = null)
@@ -166,6 +167,7 @@ public sealed class SettingRow : Grid
         _control.Content = control;
 
         Children.Add(_icon);
+        Children.Add(_leading);
         SetColumn(_text, 1);
         Children.Add(_text);
         Children.Add(_control);
@@ -185,6 +187,16 @@ public sealed class SettingRow : Grid
     }
 
     public UIElement? Control { set => _control.Content = value; }
+
+    /// An optional leading control before the title (e.g. a checkbox), or null for none.
+    public UIElement? Leading
+    {
+        set
+        {
+            _leading.Content = value;
+            _leading.Visibility = value is null ? Visibility.Collapsed : Visibility.Visible;
+        }
+    }
 
     /// A Segoe Fluent glyph before the title, or null for none.
     public string? Glyph
