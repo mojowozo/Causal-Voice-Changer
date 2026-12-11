@@ -38,6 +38,30 @@ class IndexMathTest(unittest.TestCase):
         nearest = torch.cdist(centres, picked).min(1).values
         self.assertLess(float(nearest.max()), 0.2)
 
+    def test_frames_follow_the_encoders_own_hop(self):
+        """A 100 Hz encoder: every 10 ms frame of the audio is looked at, and silence is found frame by frame."""
+        import soundfile as sf
+
+        class Encoder:
+            def __init__(self, hop):
+                self.hop = hop
+
+            def encode(self, wav):  # frame t holds t, so the kept frames say which ones were kept
+                n = wav.shape[-1] // self.hop
+                return torch.arange(n, dtype=torch.float32)[None, :, None].expand(1, n, 4).clone()
+
+        sr = 16000
+        audio = torch.zeros(10 * sr)
+        audio[: 4 * sr] = 0.1 * torch.sin(torch.arange(4 * sr) * 0.05)  # 4 s of sound, then 6 s of silence
+        audio[8 * sr : 9 * sr] = 0.1 * torch.sin(torch.arange(sr) * 0.05)  # and 1 s more
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "a.wav"
+            sf.write(path, audio.numpy(), sr)
+            for hop in (160, 320):
+                kept = voice_index.content_frames(Encoder(hop), [path], "cpu")[:, 0].long()
+                expected = [t for t in range(10 * sr // hop) if t * hop < 4 * sr or 8 * sr <= t * hop < 9 * sr]
+                self.assertEqual(kept.tolist(), expected)
+
     def test_a_frame_in_the_index_looks_up_itself(self):
         torch.manual_seed(1)
         bank = torch.randn(64, 32)
