@@ -26,6 +26,33 @@ def formant_vowel(seconds=0.5, f0=150.0, f1=600.0, f2=1800.0):
     return (0.25 * audio).astype(np.float32)
 
 
+def shifted_vowel(shift_st, seconds=0.5, f0=150.0, formants=((600.0, 140.0, 1.0), (1800.0, 220.0, 0.7)), floor=0.05,
+                  shape="gauss"):
+    """What an ideal formant shift of a harmonic vowel is: the same harmonics, under the envelope read at
+    f / 2^(st/12). Gaussian formants as formant_vowel(), or "speech": resonance peaks over a -3 dB/octave tilt.
+    Also returns the harmonic numbers and each harmonic's ideal level (dB)."""
+    n = round(seconds * SAMPLE_RATE)
+    t = np.arange(n, dtype=np.float64) / SAMPLE_RATE
+    alpha = 2.0 ** (shift_st / 12.0)
+    top = 8000.0 if shape == "gauss" else 16000.0  # a speech-like vowel goes on above the 8 kHz that is scored
+    ks = np.arange(1, int(top // f0) + 1)
+    if shape == "gauss":
+        env = lambda f: sum(g * np.exp(-0.5 * ((f - c) / bw) ** 2) for c, bw, g in formants) + floor  # noqa: E731
+    else:
+        env = lambda f: (sum(g / (1 + ((f - c) / bw) ** 2) for c, bw, g in formants) + floor) / np.sqrt(f / 100)  # noqa: E731
+    amps = env(ks * f0 / alpha)
+    audio = (amps[:, None] * np.sin(2.0 * np.pi * ks[:, None] * f0 * t)).sum(0)
+    scored = ks * f0 <= 8000.0
+    return (0.25 * audio / (np.max(np.abs(audio)) + 1e-12)).astype(np.float32), ks[scored], 20 * np.log10(amps[scored])
+
+
+def harmonic_levels(audio, f0, ks):
+    seg = audio.astype(np.float64)
+    spec = np.abs(np.fft.rfft(seg * np.hanning(len(seg))))
+    freqs = np.fft.rfftfreq(len(seg), 1.0 / SAMPLE_RATE)
+    return np.array([20 * np.log10(spec[np.argmin(np.abs(freqs - k * f0))] + 1e-12) for k in ks])
+
+
 def stream(audio, shift_st, block=960):
     shifter = FormantShifter(shift_st)
     return np.concatenate([shifter.process(audio[i : i + block]) for i in range(0, len(audio), block)])
@@ -48,16 +75,45 @@ class FormantShifterTest(unittest.TestCase):
         np.testing.assert_array_equal(out[:DELAY], 0.0)
 
     def test_positive_and_negative_shift_move_formant_centroid(self):
+        # Most of the way to where an ideal shift moves it (even that moves it only ~100 Hz here: the flat floor
+        # between and above the formants holds the centroid back).
         audio = formant_vowel(0.5, f0=150.0, f1=600.0, f2=1800.0)
-        dry = stream(audio, 0.0)[DELAY + 4800 :]
-        up = stream(audio, +3.0)[DELAY + 4800 :]
-        down = stream(audio, -3.0)[DELAY + 4800 :]
+        c_dry = spectral_centroid(stream(audio, 0.0)[DELAY + 4800 :])
+        for shift in (+3.0, -3.0):
+            ideal = spectral_centroid(shifted_vowel(shift)[0][4800:]) - c_dry
+            moved = spectral_centroid(stream(audio, shift)[DELAY + 4800 :]) - c_dry
+            self.assertGreater(moved / ideal, 0.6, f"{shift:+} st moved the centroid {moved:.0f} Hz of {ideal:.0f}")
 
-        c_dry = spectral_centroid(dry)
-        c_up = spectral_centroid(up)
-        c_down = spectral_centroid(down)
-        self.assertGreater(c_up, c_dry + 80.0)
-        self.assertLess(c_down, c_dry - 80.0)
+    def test_high_voices_keep_their_harmonics_out_of_the_envelope(self):
+        # At F0 600 Hz the pitch period (1.67 ms) is inside the old fixed lifter: harmonics leaked into the
+        # envelope and the warp scrambled their levels.
+        f0, formants = 600.0, ((800.0, 90.0, 1.0), (1200.0, 110.0, 0.6), (2500.0, 160.0, 0.25))
+        dry, ks, dry_db = shifted_vowel(0.0, 0.6, f0, formants, floor=0.01, shape="speech")
+        for shift in (+4.0, -4.0):
+            _, _, ideal_db = shifted_vowel(shift, 0.6, f0, formants, floor=0.01, shape="speech")
+            got = harmonic_levels(stream(dry, shift)[DELAY + 9600 : DELAY + 24000], f0, ks)
+            err = got - ideal_db
+            rms = float(np.sqrt(np.mean((err - err.mean()) ** 2)))
+            self.assertLess(rms, 4.5, f"{shift:+} st: {rms:.1f} dB off an ideal shift")  # the fixed lifter: 5.2 and 6.5
+
+    def test_a_rough_high_voice_keeps_the_short_lifter(self):
+        # 560 Hz with 6 Hz vibrato of +-40 Hz, breath noise and every other cycle louder (a cepstral peak at two
+        # periods): every hop must keep the lifter below the pitch period. Taking the tallest peak, or going back to
+        # the full lifter on a hop where the pitch doesn't show, put 16% of hops on the full-length lifter, which
+        # warps the harmonics themselves.
+        t = np.arange(round(0.8 * SAMPLE_RATE)) / SAMPLE_RATE
+        phase = 2 * np.pi * (560.0 * t - 40.0 / (2 * np.pi * 6.0) * np.cos(2 * np.pi * 6.0 * t))
+        audio = sum(np.sin(k * phase) / np.sqrt(k) * (1.0 + 2.0 * np.exp(-((k * 560.0 - 900.0) / 300.0) ** 2))
+                    for k in range(1, 28))
+        audio = audio * (1 + 0.4 * np.sign(np.sin(phase / 2)))
+        audio = audio / np.std(audio) + 0.3 * np.random.default_rng(0).standard_normal(len(t))
+        audio = (0.2 * audio / np.max(np.abs(audio))).astype(np.float32)
+        shifter, caps = FormantShifter(+3.0), []
+        for i in range(0, len(audio), HOP):
+            shifter.process(audio[i : i + HOP])
+            caps.append(shifter._cap)
+        period = SAMPLE_RATE / 600.0  # the shortest period in the vibrato
+        self.assertLess(max(caps[8:]), period)
 
     def test_block_size_does_not_change_output(self):
         audio = formant_vowel(0.4)

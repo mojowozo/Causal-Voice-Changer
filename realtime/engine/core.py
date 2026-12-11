@@ -2060,7 +2060,7 @@ class RealtimeEngine:
             return
         shift = float(self.settings.formant_shift)
         wanted = abs(shift) >= 1e-4 and self.function == "vc"
-        shifter = self.formant_shifter
+        shifter = self.__dict__.get("formant_shifter")  # engines built without __init__ (tests) have none yet
         if wanted:
             if shifter is None:
                 self.formant_shifter = FormantShifter(shift, self.samplerate)
