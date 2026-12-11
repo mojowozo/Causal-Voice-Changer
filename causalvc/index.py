@@ -51,9 +51,11 @@ def content_frames(enc, files, device, max_frames: int = MAX_FRAMES, seconds: fl
             if len(seg) < 8000:
                 continue
             f = enc.encode(seg[None]).float()[0]
-            # each content frame covers 20 ms (320 samples): keep the ones within 40 dB of the loudest
-            n = min(len(f), len(seg) // 320)
-            db = 10 * seg[: n * 320].view(n, 320).pow(2).mean(1).add(1e-10).log10()
+            # each content frame covers the encoder's hop (320 samples, 20 ms; 160, 10 ms, on 100 Hz encoders):
+            # keep the ones within 40 dB of the loudest
+            hop = getattr(enc, "hop", 320)
+            n = min(len(f), len(seg) // hop)
+            db = 10 * seg[: n * hop].view(n, hop).pow(2).mean(1).add(1e-10).log10()
             feats.append(f[:n][db > db.max() - 40].half())
     if not feats:
         raise ValueError("no speech found in the audio")
