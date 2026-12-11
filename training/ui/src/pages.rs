@@ -6,10 +6,12 @@ use cosmic::widget::{self, settings};
 
 use crate::app::{App, Connection, Field, Message, Page, PickTarget};
 use crate::fl;
-use crate::trainer::State;
+use crate::trainer::{Run, State};
 
 const NUMBER_WIDTH: f32 = 120.0;
 const PATH_WIDTH: f32 = 320.0;
+const MAX_UNSCROLLED_RUNS: usize = 6;
+const RUNS_LIST_MAX_HEIGHT: f32 = 360.0;
 
 pub fn view(app: &App, page: Page) -> Element<'_, Message> {
     if !matches!(app.connection, Connection::Ready) && page != Page::About {
@@ -72,92 +74,189 @@ fn field<'a>(app: &'a App, field: Field, value: &'a str, width: f32) -> Element<
     input.into()
 }
 
-fn voice_page(app: &App) -> Element<'_, Message> {
+fn run_row<'a>(app: &'a App, run: &'a Run, multi: bool) -> Element<'a, Message> {
     let space = cosmic::theme::spacing();
-    let mut sections: Vec<Element<'_, Message>> = Vec::with_capacity(5);
-    if !app.runs.is_empty() {
-        let multi = app.runs.len() > 1;
-        let mut runs = settings::section().title(fl!("section-runs"));
-        let mut deletable_count = 0usize;
-        let mut checked_count = 0usize;
-        for run in &app.runs {
-            let progress = if !run.has_checkpoint {
-                fl!("run-no-checkpoint")
-            } else if run.step >= run.config.steps {
-                fl!("run-complete", step = run.step, total = run.config.steps)
-            } else {
-                fl!("progress", step = run.step, total = run.config.steps)
-            };
-            let mut detail = format!(
-                "{progress} · {}",
-                fl!(
-                    "run-summary",
-                    batch = run.config.batch,
-                    save_every = run.config.save_every
-                )
-            );
-            if !run.audio_exists {
-                detail.push_str(" · ");
-                detail.push_str(&fl!("run-missing-audio"));
-            }
-            let selected = app.selected_run.as_deref() == Some(run.name.as_str())
-                && app.name.trim() == run.name;
-            let select_button: Element<'_, Message> = if selected {
-                widget::button::suggested(fl!("run-selected"))
-                    .leading_icon(widget::icon::from_name("object-select-symbolic"))
-                    .on_press(Message::SelectRun(run.name.clone()))
-                    .into()
-            } else {
-                widget::button::standard(fl!("run-select"))
-                    .on_press(Message::SelectRun(run.name.clone()))
-                    .into()
-            };
-            let busy = app.is_run_busy(&run.name);
-            if !busy {
-                deletable_count += 1;
-                if app.checked_runs.contains(&run.name) {
-                    checked_count += 1;
-                }
-            }
-            let delete_button = widget::button::destructive(fl!("delete"))
-                .leading_icon(widget::icon::from_name("edit-delete-symbolic"))
-                .on_press_maybe((!busy).then(|| Message::AskDeleteRun(run.name.clone())));
-            let controls = widget::row::with_capacity(2)
-                .spacing(space.space_xs)
-                .push(select_button)
-                .push(delete_button);
-            let mut item = settings::item::builder(run.name.clone()).description(detail);
-            if multi {
-                let checked = !busy && app.checked_runs.contains(&run.name);
-                let mut checkbox = widget::checkbox(checked);
-                if !busy {
-                    let name = run.name.clone();
-                    checkbox = checkbox.on_toggle(move |on| Message::ToggleRunCheck(name.clone(), on));
-                }
-                item = item.icon(checkbox);
-            }
-            runs = runs.add(item.control(controls));
+    let progress = if !run.has_checkpoint {
+        fl!("run-no-checkpoint")
+    } else if run.step >= run.config.steps {
+        fl!("run-complete", step = run.step, total = run.config.steps)
+    } else {
+        fl!("progress", step = run.step, total = run.config.steps)
+    };
+    let mut detail = format!(
+        "{progress} · {}",
+        fl!(
+            "run-summary",
+            batch = run.config.batch,
+            save_every = run.config.save_every
+        )
+    );
+    if !run.audio_exists {
+        detail.push_str(" · ");
+        detail.push_str(&fl!("run-missing-audio"));
+    }
+    let selected = app.selected_run.as_deref() == Some(run.name.as_str())
+        && app.name.trim() == run.name;
+    let select_button: Element<'_, Message> = if selected {
+        widget::button::suggested(fl!("run-selected"))
+            .leading_icon(widget::icon::from_name("object-select-symbolic"))
+            .on_press(Message::SelectRun(run.name.clone()))
+            .into()
+    } else {
+        widget::button::standard(fl!("run-select"))
+            .on_press(Message::SelectRun(run.name.clone()))
+            .into()
+    };
+    let busy = app.is_run_busy(&run.name);
+    let delete_button = widget::button::destructive(fl!("delete"))
+        .leading_icon(widget::icon::from_name("edit-delete-symbolic"))
+        .on_press_maybe((!busy).then(|| Message::AskDeleteRun(run.name.clone())));
+    let controls = widget::row::with_capacity(2)
+        .spacing(space.space_xs)
+        .push(select_button)
+        .push(delete_button);
+    let mut item = settings::item::builder(run.name.clone()).description(detail);
+    if multi {
+        let checked = !busy && app.checked_runs.contains(&run.name);
+        let mut checkbox = widget::checkbox(checked);
+        if !busy {
+            let name = run.name.clone();
+            checkbox = checkbox.on_toggle(move |on| Message::ToggleRunCheck(name.clone(), on));
         }
-        if multi {
-            let all_checked = deletable_count > 0 && checked_count == deletable_count;
-            let toggle_all = widget::button::standard(if all_checked {
-                fl!("runs-clear-selection")
-            } else {
-                fl!("runs-select-all")
-            })
-            .on_press_maybe((deletable_count > 0).then_some(Message::ToggleAllRuns));
-            let delete_selected = widget::button::destructive(fl!(
-                "runs-delete-selected",
-                count = checked_count
-            ))
-            .leading_icon(widget::icon::from_name("edit-delete-symbolic"))
-            .on_press_maybe((checked_count > 0).then_some(Message::AskDeleteChecked));
+        item = item.icon(checkbox);
+    }
+    item.control(controls).into()
+}
+
+fn runs_section(app: &App) -> Element<'_, Message> {
+    let space = cosmic::theme::spacing();
+    let multi = app.runs.len() > 1;
+    let filtered = app.filtered_runs();
+    let filter_active = app.runs_filter_active();
+
+    let mut summary = if app.runs_open && filter_active {
+        fl!(
+            "runs-count-filtered",
+            shown = filtered.len(),
+            total = app.runs.len()
+        )
+    } else {
+        fl!("runs-count", count = app.runs.len())
+    };
+    if let Some(selected) = app
+        .selected_run
+        .as_deref()
+        .filter(|selected| app.name.trim() == *selected)
+    {
+        summary.push_str(" · ");
+        summary.push_str(&fl!("runs-loaded-tag", name = selected));
+    }
+
+    let chevron = widget::icon::from_name(if app.runs_open {
+        "go-up-symbolic"
+    } else {
+        "go-down-symbolic"
+    })
+    .size(16);
+    let header = widget::list_column::button(
+        settings::item::builder(fl!("section-runs"))
+            .description(summary)
+            .control(chevron),
+    )
+    .on_press(Message::ToggleRunsOpen);
+
+    let mut runs = settings::section().add(header);
+    if !app.runs_open {
+        return runs.into();
+    }
+
+    let filter_bar = widget::row::with_capacity(2)
+        .push(
+            widget::search_input(fl!("runs-search"), app.runs_query.as_str())
+                .on_input(Message::RunsSearch)
+                .on_clear(Message::RunsSearch(String::new()))
+                .width(Length::Fill),
+        )
+        .push(widget::dropdown(
+            &app.runs_filter_labels,
+            Some(app.runs_filter),
+            Message::RunsFilter,
+        ))
+        .spacing(space.space_xs)
+        .align_y(Alignment::Center);
+    runs = runs.add(filter_bar);
+
+    let mut deletable_count = 0usize;
+    let mut checked_count = 0usize;
+    for run in &filtered {
+        if !app.is_run_busy(&run.name) {
+            deletable_count += 1;
+            if app.checked_runs.contains(&run.name) {
+                checked_count += 1;
+            }
+        }
+    }
+
+    if filtered.is_empty() {
+        runs = runs.add(
+            settings::item::builder(fl!("runs-no-match")).control(
+                widget::button::standard(fl!("runs-clear-filter"))
+                    .on_press(Message::ClearRunsFilter),
+            ),
+        );
+    } else if filtered.len() <= MAX_UNSCROLLED_RUNS {
+        for run in &filtered {
+            runs = runs.add(run_row(app, run, multi));
+        }
+    } else {
+        let mut inner = widget::list_column::with_capacity(filtered.len())
+            .style(cosmic::theme::Container::Transparent)
+            .list_item_padding(cosmic::iced::Padding {
+                top: space.space_xxs as f32,
+                right: space.space_s as f32,
+                bottom: space.space_xxs as f32,
+                left: 0.0,
+            });
+        for run in &filtered {
+            inner = inner.add(run_row(app, run, multi));
+        }
+        runs = runs.add(
+            widget::container(widget::scrollable(inner).width(Length::Fill))
+                .max_height(RUNS_LIST_MAX_HEIGHT),
+        );
+    }
+
+    if multi {
+        if checked_count > 0 {
+            let mut actions = widget::row::with_capacity(3).spacing(space.space_xs);
+            if checked_count < deletable_count {
+                actions = actions.push(
+                    widget::button::standard(fl!("runs-select-all"))
+                        .on_press(Message::SelectAllRuns),
+                );
+            }
+            actions = actions
+                .push(
+                    widget::button::standard(fl!("runs-clear-selection"))
+                        .on_press(Message::ClearRunSelection),
+                )
+                .push(
+                    widget::button::destructive(fl!(
+                        "runs-delete-selected",
+                        count = checked_count
+                    ))
+                    .leading_icon(widget::icon::from_name("edit-delete-symbolic"))
+                    .on_press(Message::AskDeleteChecked),
+                );
+            runs = runs.add(
+                settings::item::builder(fl!("runs-selected-count", count = checked_count))
+                    .control(actions),
+            );
+        } else if deletable_count > 0 {
             runs = runs.add(
                 settings::item::builder(fl!("runs-detail")).control(
-                    widget::row::with_capacity(2)
-                        .spacing(space.space_xs)
-                        .push(toggle_all)
-                        .push(delete_selected),
+                    widget::button::standard(fl!("runs-select-all"))
+                        .on_press(Message::SelectAllRuns),
                 ),
             );
         } else {
@@ -165,7 +264,19 @@ fn voice_page(app: &App) -> Element<'_, Message> {
                 widget::text::caption(fl!("runs-detail")).into(),
             ]));
         }
-        sections.push(runs.into());
+    } else {
+        runs = runs.add(settings::item_row(vec![
+            widget::text::caption(fl!("runs-detail")).into(),
+        ]));
+    }
+    runs.into()
+}
+
+fn voice_page(app: &App) -> Element<'_, Message> {
+    let space = cosmic::theme::spacing();
+    let mut sections: Vec<Element<'_, Message>> = Vec::with_capacity(5);
+    if !app.runs.is_empty() {
+        sections.push(runs_section(app));
     }
 
     // Typed or pasted, or filled in by the pickers; the trainer's complaint shows under it.

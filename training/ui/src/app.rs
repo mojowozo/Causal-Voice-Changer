@@ -55,6 +55,43 @@ pub enum PickTarget {
     AppModels,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RunFilter {
+    All,
+    InProgress,
+    Finished,
+    MissingAudio,
+}
+
+impl RunFilter {
+    pub fn from_index(index: usize) -> Self {
+        match index {
+            1 => Self::InProgress,
+            2 => Self::Finished,
+            3 => Self::MissingAudio,
+            _ => Self::All,
+        }
+    }
+
+    /// Whether `run` passes the status filter and contains every whitespace-separated word of `query`.
+    pub fn matches(self, run: &Run, query: &str) -> bool {
+        let status_ok = match self {
+            Self::All => true,
+            Self::InProgress => !run.has_checkpoint || run.step < run.config.steps,
+            Self::Finished => run.has_checkpoint && run.step >= run.config.steps,
+            Self::MissingAudio => !run.audio_exists,
+        };
+        if !status_ok {
+            return false;
+        }
+        let name = run.name.to_lowercase();
+        query
+            .to_lowercase()
+            .split_whitespace()
+            .all(|word| name.contains(word))
+    }
+}
+
 /// The trainer process, as shown to the user.
 #[derive(Clone, Debug)]
 pub enum Connection {
@@ -77,10 +114,15 @@ pub enum Message {
     SelectGpu(usize),
     Pick(PickTarget),
     Picked(PickTarget, Option<String>),
-    /// Existing trainings under runs/models: populate the form, or delete one/many with confirmation.
+    /// Existing trainings under runs/models: expand/filter, populate the form, or delete one/many with confirmation.
+    ToggleRunsOpen,
+    RunsSearch(String),
+    RunsFilter(usize),
+    ClearRunsFilter,
     SelectRun(String),
     ToggleRunCheck(String, bool),
-    ToggleAllRuns,
+    SelectAllRuns,
+    ClearRunSelection,
     AskDeleteRun(String),
     AskDeleteChecked,
     ConfirmDeleteRun,
@@ -109,6 +151,10 @@ pub struct App {
     pub state: State,
     /// Existing trainings that can be selected to continue or deleted.
     pub runs: Vec<Run>,
+    pub runs_open: bool,
+    pub runs_query: String,
+    pub runs_filter: usize,
+    pub runs_filter_labels: Vec<String>,
     pub selected_run: Option<String>,
     pub checked_runs: HashSet<String>,
     pub confirm_delete: Option<Vec<String>>,
@@ -181,6 +227,15 @@ impl cosmic::Application for App {
                 ..State::default()
             },
             runs: Vec::new(),
+            runs_open: false,
+            runs_query: String::new(),
+            runs_filter: 0,
+            runs_filter_labels: vec![
+                fl!("runs-filter-all"),
+                fl!("runs-filter-in-progress"),
+                fl!("runs-filter-finished"),
+                fl!("runs-filter-missing-audio"),
+            ],
             selected_run: None,
             checked_runs: HashSet::new(),
             confirm_delete: None,
@@ -278,6 +333,13 @@ impl cosmic::Application for App {
                 };
                 return self.update(Message::Text(field, path));
             }
+            Message::ToggleRunsOpen => self.runs_open = !self.runs_open,
+            Message::RunsSearch(text) => self.runs_query = text,
+            Message::RunsFilter(index) => self.runs_filter = index,
+            Message::ClearRunsFilter => {
+                self.runs_query.clear();
+                self.runs_filter = 0;
+            }
             Message::SelectRun(name) => {
                 if let Some(run) = self.runs.iter().find(|run| run.name == name).cloned() {
                     self.load_form_fields(run.config);
@@ -294,19 +356,23 @@ impl cosmic::Application for App {
                     self.checked_runs.remove(&name);
                 }
             }
-            Message::ToggleAllRuns => {
+            Message::SelectAllRuns => {
                 let deletable: Vec<String> = self
-                    .runs
-                    .iter()
+                    .filtered_runs()
+                    .into_iter()
                     .filter(|run| !self.is_run_busy(&run.name))
                     .map(|run| run.name.clone())
                     .collect();
-                let all_checked = !deletable.is_empty()
-                    && deletable.iter().all(|name| self.checked_runs.contains(name));
-                if all_checked {
-                    self.checked_runs.clear();
-                } else {
-                    self.checked_runs = deletable.into_iter().collect();
+                self.checked_runs.extend(deletable);
+            }
+            Message::ClearRunSelection => {
+                let visible: Vec<String> = self
+                    .filtered_runs()
+                    .into_iter()
+                    .map(|run| run.name.clone())
+                    .collect();
+                for name in &visible {
+                    self.checked_runs.remove(name);
                 }
             }
             Message::AskDeleteRun(name) => {
@@ -314,8 +380,8 @@ impl cosmic::Application for App {
             }
             Message::AskDeleteChecked => {
                 let names: Vec<String> = self
-                    .runs
-                    .iter()
+                    .filtered_runs()
+                    .into_iter()
                     .filter(|run| self.checked_runs.contains(&run.name) && !self.is_run_busy(&run.name))
                     .map(|run| run.name.clone())
                     .collect();
@@ -428,6 +494,18 @@ impl App {
             && self.state.current.as_ref().is_some_and(|b| b.name == name))
             || self.state.next.as_ref().is_some_and(|b| b.name == name)
             || self.state.queue.iter().any(|b| b.name == name)
+    }
+
+    pub fn runs_filter_active(&self) -> bool {
+        !self.runs_query.trim().is_empty() || self.runs_filter != 0
+    }
+
+    pub fn filtered_runs(&self) -> Vec<&Run> {
+        let filter = RunFilter::from_index(self.runs_filter);
+        self.runs
+            .iter()
+            .filter(|run| filter.matches(run, &self.runs_query))
+            .collect()
     }
 
     fn update_title(&mut self) -> Task<Message> {
@@ -670,4 +748,49 @@ fn pick(target: PickTarget, title: String) -> Task<Message> {
             .map(|path| path.to_string_lossy().into_owned());
         Message::Picked(target, path)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_run(name: &str, step: u64, steps: u64, has_checkpoint: bool, audio_exists: bool) -> Run {
+        Run {
+            name: name.to_string(),
+            step,
+            has_checkpoint,
+            audio_exists,
+            config: Form {
+                name: name.to_string(),
+                steps,
+                ..Form::default()
+            },
+        }
+    }
+
+    #[test]
+    fn run_filter_matches_status_and_multi_word_query() {
+        let in_progress = sample_run("Kira-v2-clean", 2500, 10_000, true, true);
+        let no_ckpt = sample_run("Kira-fresh", 0, 10_000, false, true);
+        let finished = sample_run("Nova-final", 10_000, 10_000, true, true);
+        let missing_audio = sample_run("Old-voice", 4000, 10_000, true, false);
+
+        assert!(RunFilter::All.matches(&in_progress, ""));
+        assert!(RunFilter::All.matches(&in_progress, "kira clean"));
+        assert!(RunFilter::All.matches(&in_progress, "  V2  KIRA "));
+        assert!(!RunFilter::All.matches(&in_progress, "kira nova"));
+
+        assert!(RunFilter::InProgress.matches(&in_progress, ""));
+        assert!(RunFilter::InProgress.matches(&no_ckpt, ""));
+        assert!(!RunFilter::InProgress.matches(&finished, ""));
+
+        assert!(RunFilter::Finished.matches(&finished, ""));
+        assert!(!RunFilter::Finished.matches(&in_progress, ""));
+        assert!(!RunFilter::Finished.matches(&no_ckpt, ""));
+
+        assert!(RunFilter::MissingAudio.matches(&missing_audio, ""));
+        assert!(RunFilter::MissingAudio.matches(&missing_audio, "old"));
+        assert!(!RunFilter::MissingAudio.matches(&in_progress, ""));
+        assert!(!RunFilter::MissingAudio.matches(&missing_audio, "kira"));
+    }
 }

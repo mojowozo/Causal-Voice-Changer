@@ -471,5 +471,24 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class GuiFilterTest(unittest.TestCase):
+    def test_filter_runs_by_query_and_status(self):
+        from causalvc.gui import filter_runs
+
+        runs = [
+            {"name": "Kira-v2-clean", "step": 2500, "has_checkpoint": True, "audio_exists": True, "config": {"steps": 10000}},
+            {"name": "Kira-fresh", "step": 0, "has_checkpoint": False, "audio_exists": True, "config": {"steps": 10000}},
+            {"name": "Nova-final", "step": 10000, "has_checkpoint": True, "audio_exists": True, "config": {"steps": 10000}},
+            {"name": "Old-voice", "step": 4000, "has_checkpoint": True, "audio_exists": False, "config": {"steps": 10000}},
+        ]
+        self.assertEqual([r["name"] for r in filter_runs(runs, "kira clean")], ["Kira-v2-clean"])
+        self.assertEqual([r["name"] for r in filter_runs(runs, "", "In progress")],
+                         ["Kira-v2-clean", "Kira-fresh", "Old-voice"])
+        self.assertEqual([r["name"] for r in filter_runs(runs, "", "Finished")], ["Nova-final"])
+        self.assertEqual([r["name"] for r in filter_runs(runs, "", "Missing recordings")], ["Old-voice"])
+        self.assertEqual([r["name"] for r in filter_runs(runs, "old", "Missing recordings")], ["Old-voice"])
+        self.assertEqual(filter_runs(runs, "kira", "Finished"), [])
+
+
 if __name__ == "__main__":
     unittest.main()

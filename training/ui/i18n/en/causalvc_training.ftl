@@ -99,6 +99,21 @@ error-missing_run = That training could not be found.
 error-other = { $message }
 
 section-runs = Continue a training
+runs-count = { $count ->
+    [1] 1 training
+   *[other] { $count } trainings
+}
+runs-count-filtered = { $shown } of { $total } trainings
+runs-loaded-tag = { $name } loaded
+runs-show = Show trainings
+runs-hide = Hide trainings
+runs-search = Filter trainings…
+runs-filter-all = All
+runs-filter-in-progress = In progress
+runs-filter-finished = Finished
+runs-filter-missing-audio = Missing recordings
+runs-no-match = No trainings match your filter.
+runs-clear-filter = Clear filter
 runs-detail = Load a training into the form below to start or queue it, or check multiple trainings to delete them.
 run-select = Load
 run-selected = Loaded
@@ -111,6 +126,7 @@ run-deleted = Deleted training for { $name }.
 runs-deleted = Deleted { $count } trainings.
 runs-select-all = Select all
 runs-clear-selection = Clear selection
+runs-selected-count = { $count } selected
 runs-delete-selected = Delete selected ({ $count })
 delete = Delete
 cancel = Cancel
