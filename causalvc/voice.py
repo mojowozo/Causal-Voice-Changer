@@ -63,7 +63,7 @@ class VoiceFileError(ValueError):
 #: Where the shared networks were trained, on a machine that has them there instead of the downloaded base.
 SHARED_LOCAL = {
     "encoder.pt": ("runs/models/enc-100hz-v4/encoder.pt",),
-    "pitch.pt": ("runs/models/pitch-la1-v4/pitch.pt",),
+    "pitch.pt": ("runs/models/pitch-degrade/pitch.pt", "runs/models/pitch-la1-v4/pitch.pt"),
 }
 
 
@@ -282,7 +282,7 @@ def own_parts(spec: dict, bases: list[Path], decoder) -> dict:
     path the checkpoint recorded. Compared with the shared files already on this machine, so
     nothing is downloaded."""
     import torch
-    from causalvc.weights import base_folder
+    from causalvc.weights import OLD_TRACKERS, base_folder, sha256
 
     recorded = torch.load(decoder, map_location="cpu").get("encoder")
     found = {
@@ -293,6 +293,8 @@ def own_parts(spec: dict, bases: list[Path], decoder) -> dict:
     for key, path in found.items():
         if path is None:
             continue
+        if key == "pitch" and sha256(path) in OLD_TRACKERS:
+            continue  # the tracker every voice shared before it was updated: the shared one stands in for it
         member = CVC_PARTS[key]
         shared_copies = [
             p for p in (base_folder() / member, *(ROOT / rel for rel in SHARED_LOCAL[member])) if p.is_file()

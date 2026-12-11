@@ -7,6 +7,7 @@ already in weights/ is used as it is. CAUSALVC_WEIGHTS points somewhere else.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import os
 import shutil
 import sys
@@ -37,6 +38,14 @@ BASE_FILES = {
     "pitch.pt": "a4c3f1098cd8592233203129059c93857d8575407edc05faee5b47af0b999636",
     "args.json": "db2ffca0a09e5e83517c6155e987abdf6c4f80ae210fe7942a0835a7bc2e4756",
 }
+#: The pitch tracker every voice runs on: newer than the pitch.pt inside the base zips (those stay as published, and
+#: BASE_FILES / PRETRAINED_BASES keep its checksum, so earlier versions still verify them). This one was also trained
+#: through poor mics, room echo and hum, so it calls hum and echo voice far less. It replaces a base's pitch.pt only while that is one of
+#: OLD_TRACKERS; any other tracker is left alone. An empty CAUSALVC_TRACKER_URL turns the update off.
+TRACKER_URL = os.environ.get("CAUSALVC_TRACKER_URL", "https://huggingface.co/buckets/Mojobigbones/cvc/resolve/causalvc-pitch-v2.pt?download=true")
+TRACKER_SHA = "ac6ee223f724068f9e271e55f9b9e07a748a9bad38fc9b41d406e8abbfa5a13f"
+OLD_TRACKERS = ("a4c3f1098cd8592233203129059c93857d8575407edc05faee5b47af0b999636",)
+
 #: Where an earlier version downloaded today's default as an opt-in base: taken over instead of downloading it again.
 EARLIER_DEFAULT_FOLDERS = ("causalvc-base-v4.5",)
 
@@ -153,8 +162,64 @@ def _take_earlier_download(folder: Path) -> bool:
     return False
 
 
+def refresh_tracker() -> None:
+    """Put the current pitch tracker (TRACKER_URL) into every official base folder here that still holds an old one.
+    Downloaded once (16 MB) and copied; offline, or with a folder's file in use, the old tracker is kept there and
+    this is tried again next time. Never stops setup."""
+    if not TRACKER_URL:
+        return
+    stale = []
+    for folder in [base_folder(), *(base_folder(name) for name in PRETRAINED_BASES)]:
+        try:
+            if sha256(folder / "pitch.pt") in OLD_TRACKERS:
+                stale.append(folder)
+        except OSError:  # no such base here
+            pass
+    if not stale:
+        return
+    tag = f"{os.getpid()}"  # both apps' setups may run at once: each its own temporary files
+    new = FOLDER / f"pitch-update-{tag}.pt"
+    try:
+        try:
+            download(TRACKER_URL, new, "the updated pitch tracker")
+            ok = sha256(new) == TRACKER_SHA
+        except (OSError, http.client.HTTPException) as error:  # no connection, cut off, disk full
+            print(f"could not download the updated pitch tracker ({error}); the current one is kept", flush=True)
+            return
+        if not ok:
+            print("the updated pitch tracker does not match its expected checksum; the current one is kept", flush=True)
+            return
+        for folder in stale:
+            part = folder / f"pitch.pt.update-{tag}"
+            try:
+                shutil.copyfile(new, part)
+                os.replace(part, folder / "pitch.pt")
+                print(f"updated the pitch tracker in {folder}", flush=True)
+            except OSError as error:  # the file in use (Windows): this folder keeps the old one for now
+                print(f"could not update the pitch tracker in {folder} ({error}); it is tried again next time", flush=True)
+            finally:
+                _remove(part)
+    finally:
+        _remove(new)
+        _remove(new.with_suffix(new.suffix + ".part"))
+
+
+def _remove(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:  # briefly held by a scanner (Windows): a stray temporary file, nothing worse
+        pass
+
+
 def ensure_base(name: str = "default") -> Path:
-    """Folder holding a pretrained base (last.pt, args.json, encoder.pt, pitch.pt), downloaded on first use."""
+    """Folder holding a pretrained base (last.pt, args.json, encoder.pt, pitch.pt), downloaded on first use, with the
+    current pitch tracker."""
+    folder = _ensure_base(name)
+    refresh_tracker()
+    return folder
+
+
+def _ensure_base(name: str = "default") -> Path:
     if name == "default":
         folder, url, files, archive_name = base_folder(), BASE_URL, BASE_FILES, f"{BASE_NAME}.zip"
     elif name in PRETRAINED_BASES:
