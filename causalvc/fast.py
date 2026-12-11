@@ -817,7 +817,9 @@ class FastStreamingVC:
         use_v = self.dec.expressive
         use_ap = bool(self.dec.source.aper)
         ap = None
-        if use_ap:
+        if use_ap and self.dec.source.steady_breath:  # the source ignores the input's breathiness: nothing to measure
+            ap = buf.new_ones(m, self.dec.source.aper)
+        elif use_ap:
             ap = aperiodicity(
                 buf[None, buf.shape[0] - (D + m) * FRAME - AP_LOOKBACK : buf.shape[0] - D * FRAME],
                 raw_f0[None],
