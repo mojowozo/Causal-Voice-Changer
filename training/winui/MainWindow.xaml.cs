@@ -201,7 +201,7 @@ public sealed partial class MainWindow : Window, IHost
             case TrainerEvent.Gpus gpus:
                 _voicePage.SetGpus(gpus.List);
                 break;
-            case TrainerEvent.Runs runs:
+            case TrainerEvent.RunsChanged runs:
                 _voicePage.SetRuns(runs.List);
                 break;
             case TrainerEvent.StateChanged changed:
