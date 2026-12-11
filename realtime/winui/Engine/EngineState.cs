@@ -224,7 +224,7 @@ public sealed class Settings
     /// Replay each block's recorded GPU work (a CUDA graph) instead of launching it piece by piece.
     public bool CudaGraphs = true;
     /// Stretch sudden mid-word treble in the converted voice (5 ms of look-ahead).
-    public bool SoftenTreble = true;
+    public bool SoftenTreble;
     public string LoudnessTarget = "voice_chat";
     public string RecordingFolder = "";
     public string RecordingMode = "separate";
@@ -287,7 +287,7 @@ public sealed class Settings
         InputDenoiseMethod = json.Str("input_denoise_method", "hushwire"),
         HushwireModel = json.Str("hushwire_model", "c20"),
         CudaGraphs = json.BoolOr("cuda_graphs", true),
-        SoftenTreble = json.BoolOr("soften_treble", true),
+        SoftenTreble = json.Bool("soften_treble"),
         LoudnessTarget = json.Str("loudness_target", "voice_chat"),
         RecordingFolder = json.Str("recording_folder"),
         RecordingMode = json.Str("recording_mode", "separate"),
