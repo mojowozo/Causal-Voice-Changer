@@ -16,8 +16,10 @@ import torch.nn.functional as F
 
 
 @torch.no_grad()
-def degrade(wav: torch.Tensor, sr: int = 16000, strength: float = 1.0) -> torch.Tensor:
-    """[B, N] -> [B, N]."""
+def degrade(wav: torch.Tensor, sr: int = 16000, strength: float = 1.0, noise_db: tuple[float, float] = (8, 40),
+            room_db: tuple[float, float] = (-22, -4), room_s: tuple[float, float] = (0.15, 0.7)) -> torch.Tensor:
+    """[B, N] -> [B, N]. noise_db: how far under the speech the background noise sits; room_db: the echo's level
+    against the direct sound; room_s: its RT60 (how long it rings)."""
     b, n = wav.shape
     dev = wav.device
     rand = lambda lo, hi: torch.empty(b, 1, device=dev).uniform_(lo, hi)  # noqa: E731
@@ -35,17 +37,17 @@ def degrade(wav: torch.Tensor, sr: int = 16000, strength: float = 1.0) -> torch.
     lp = coin(0.25) * (1 / (1 + (freq / corner) ** 2) - 1) + 1
     # Room: decaying noise after a unit direct path.
     t = torch.arange(tail, device=dev)[None] / sr
-    rir = torch.randn(b, tail, device=dev) * torch.exp(-6.9 * t / rand(0.15, 0.7))
-    rir = rir / rir.pow(2).sum(1, keepdim=True).sqrt() * 10 ** (rand(-22, -4) / 20) * coin(0.5 * strength)
+    rir = torch.randn(b, tail, device=dev) * torch.exp(-6.9 * t / rand(*room_s))
+    rir = rir / rir.pow(2).sum(1, keepdim=True).sqrt() * 10 ** (rand(*room_db) / 20) * coin(0.5 * strength)
     rir[:, 0] = 1.0
     spec = torch.fft.rfft(wav, m) * eq * lp * torch.fft.rfft(rir, m)
     out = torch.fft.irfft(spec, m)[:, :n]
 
-    # Background noise with a random spectral tilt, 8-40 dB below the speech.
+    # Background noise with a random spectral tilt, noise_db below the speech (8-40 dB unless told otherwise).
     tilt = (freq[:, : n // 2 + 1].clamp_min(20) / 1000) ** (-rand(0.0, 1.5))
     noise = torch.fft.irfft(torch.fft.rfft(torch.randn(b, n, device=dev)) * tilt, n)
     rms = lambda x: x.pow(2).mean(1, keepdim=True).sqrt().clamp_min(1e-5)  # noqa: E731
-    out = out + noise / rms(noise) * rms(out) * 10 ** (-rand(8, 40) / 20) * coin(0.7 * strength)
+    out = out + noise / rms(noise) * rms(out) * 10 ** (-rand(*noise_db) / 20) * coin(0.7 * strength)
 
     # Clipping.
     peak = out.abs().amax(1, keepdim=True).clamp_min(1e-5)
