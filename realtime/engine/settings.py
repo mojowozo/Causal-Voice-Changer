@@ -160,8 +160,9 @@ class EngineSettings:
     #: and far steadier. Falls back on its own where recording fails; off runs block by block.
     cuda_graphs: bool = True
     #: Stretch sudden treble in the middle of a word (a voice's 4-12 kHz band switching on within
-    #: 2 ms, heard as a click) over a few milliseconds; adds 5 ms of delay. See tools/treble_softener.py.
-    soften_treble: bool = True
+    #: 2 ms, heard as a click) over a few milliseconds; adds 5 ms of delay. See tools/treble_softener.py. Off by
+    #: default: worth its delay only on a voice that audibly clicks.
+    soften_treble: bool = False
     #: What the output-level indicator aims for: voice chat (-21 LUFS) or
     #: streaming (-16 LUFS).
     loudness_target: str = "voice_chat"
@@ -251,6 +252,9 @@ CLEANUP_DEFAULT_KEYS = (
 #: Settings that used to be saved per voice and are now global (engine.json): until engine.json has one, the voice
 #: in use at the first start after the change passes its saved value on.
 FORMERLY_PER_VOICE_KEYS = ("input_gain_db", "vowel_smoothing")
+#: engine.json's version, saved beside the settings. 2: the treble softener is off by default; a file without a version
+#: (or an older one) holds the old default, not a choice, so its value is dropped once. What is picked after that stays.
+SETTINGS_VERSION = 2
 
 
 def db_to_linear(db):
@@ -342,6 +346,9 @@ def load_settings(path=ENGINE_CONFIG_PATH):
         return settings
     if not isinstance(saved, dict):
         return settings
+    version = saved.get("settings_version")
+    if isinstance(version, bool) or not isinstance(version, int) or version < 2:
+        saved.pop("soften_treble", None)
     for key, value in saved.items():
         if key in MODEL_SETTING_KEYS:
             continue
@@ -363,7 +370,7 @@ def saved_setting_keys(path=ENGINE_CONFIG_PATH):
 
 
 def save_settings(settings, path=ENGINE_CONFIG_PATH):
-    write_json_atomic(path, settings.global_dict())
+    write_json_atomic(path, {"settings_version": SETTINGS_VERSION, **settings.global_dict()})
 
 
 def model_settings_from(saved):

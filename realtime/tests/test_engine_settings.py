@@ -112,6 +112,24 @@ class PersistenceTest(unittest.TestCase):
         with self.assertRaises(SettingError):
             coerce_setting("crossfade_time", 0.04)
 
+    def test_the_treble_softener_goes_off_once_for_settings_saved_before_it_was_off_by_default(self):
+        self.assertFalse(EngineSettings().soften_treble)
+        old = {"soften_treble": True, "cuda_graphs": False, "block_time": 0.04}
+        for version in ({}, {"settings_version": 1}, {"settings_version": "2"}, {"settings_version": True}, {"settings_version": None}):
+            with open(self.path, "w", encoding="utf-8") as config_file:
+                json.dump({**old, **version}, config_file)
+            loaded = load_settings(self.path)
+            self.assertFalse(loaded.soften_treble, version)
+            self.assertFalse(loaded.cuda_graphs)  # everything else is kept
+            self.assertEqual(loaded.block_time, 0.04)
+
+        loaded.soften_treble = True  # turned back on: that choice stays
+        save_settings(loaded, self.path)
+        self.assertTrue(load_settings(self.path).soften_treble)
+        loaded.soften_treble = False
+        save_settings(loaded, self.path)
+        self.assertFalse(load_settings(self.path).soften_treble)
+
     def test_missing_or_corrupt_file_gives_defaults(self):
         self.assertEqual(load_settings(self.path), EngineSettings())
         with open(self.path, "w", encoding="utf-8") as config_file:

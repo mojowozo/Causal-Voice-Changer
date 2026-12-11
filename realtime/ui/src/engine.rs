@@ -70,7 +70,7 @@ pub struct Settings {
     #[serde(default = "default_true")]
     pub cuda_graphs: bool,
     /// Stretch sudden mid-word treble in the converted voice (5 ms of look-ahead).
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub soften_treble: bool,
     /// `"hushwire"` (Amazon Voice Focus) or `"rnnoise"`.
     #[serde(default = "default_denoise_method")]
