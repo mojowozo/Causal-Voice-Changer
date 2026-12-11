@@ -1299,6 +1299,7 @@ def main(on_save=None) -> None:
             if ema is not None:
                 ck["ema"] = ema
             torch.save(ck, last)
+            (out / "step.txt").write_text(str(step), encoding="utf-8")
             slim = {a: b for a, b in ck.items() if a not in ("discriminator", "opt_g", "opt_d", "ema")}
             if ema is not None:
                 slim["generator"] = {**ck["generator"], **ema}

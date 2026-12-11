@@ -74,6 +74,100 @@ fn field<'a>(app: &'a App, field: Field, value: &'a str, width: f32) -> Element<
 
 fn voice_page(app: &App) -> Element<'_, Message> {
     let space = cosmic::theme::spacing();
+    let mut sections: Vec<Element<'_, Message>> = Vec::with_capacity(5);
+    if !app.runs.is_empty() {
+        let multi = app.runs.len() > 1;
+        let mut runs = settings::section().title(fl!("section-runs"));
+        let mut deletable_count = 0usize;
+        let mut checked_count = 0usize;
+        for run in &app.runs {
+            let progress = if !run.has_checkpoint {
+                fl!("run-no-checkpoint")
+            } else if run.step >= run.config.steps {
+                fl!("run-complete", step = run.step, total = run.config.steps)
+            } else {
+                fl!("progress", step = run.step, total = run.config.steps)
+            };
+            let mut detail = format!(
+                "{progress} · {}",
+                fl!(
+                    "run-summary",
+                    batch = run.config.batch,
+                    save_every = run.config.save_every
+                )
+            );
+            if !run.audio_exists {
+                detail.push_str(" · ");
+                detail.push_str(&fl!("run-missing-audio"));
+            }
+            let selected = app.selected_run.as_deref() == Some(run.name.as_str())
+                && app.name.trim() == run.name;
+            let select_button: Element<'_, Message> = if selected {
+                widget::button::suggested(fl!("run-selected"))
+                    .leading_icon(widget::icon::from_name("object-select-symbolic"))
+                    .on_press(Message::SelectRun(run.name.clone()))
+                    .into()
+            } else {
+                widget::button::standard(fl!("run-select"))
+                    .on_press(Message::SelectRun(run.name.clone()))
+                    .into()
+            };
+            let busy = app.is_run_busy(&run.name);
+            if !busy {
+                deletable_count += 1;
+                if app.checked_runs.contains(&run.name) {
+                    checked_count += 1;
+                }
+            }
+            let delete_button = widget::button::destructive(fl!("delete"))
+                .leading_icon(widget::icon::from_name("edit-delete-symbolic"))
+                .on_press_maybe((!busy).then(|| Message::AskDeleteRun(run.name.clone())));
+            let controls = widget::row::with_capacity(2)
+                .spacing(space.space_xs)
+                .push(select_button)
+                .push(delete_button);
+            let mut item = settings::item::builder(run.name.clone()).description(detail);
+            if multi {
+                let checked = !busy && app.checked_runs.contains(&run.name);
+                let mut checkbox = widget::checkbox(checked);
+                if !busy {
+                    let name = run.name.clone();
+                    checkbox = checkbox.on_toggle(move |on| Message::ToggleRunCheck(name.clone(), on));
+                }
+                item = item.icon(checkbox);
+            }
+            runs = runs.add(item.control(controls));
+        }
+        if multi {
+            let all_checked = deletable_count > 0 && checked_count == deletable_count;
+            let toggle_all = widget::button::standard(if all_checked {
+                fl!("runs-clear-selection")
+            } else {
+                fl!("runs-select-all")
+            })
+            .on_press_maybe((deletable_count > 0).then_some(Message::ToggleAllRuns));
+            let delete_selected = widget::button::destructive(fl!(
+                "runs-delete-selected",
+                count = checked_count
+            ))
+            .leading_icon(widget::icon::from_name("edit-delete-symbolic"))
+            .on_press_maybe((checked_count > 0).then_some(Message::AskDeleteChecked));
+            runs = runs.add(
+                settings::item::builder(fl!("runs-detail")).control(
+                    widget::row::with_capacity(2)
+                        .spacing(space.space_xs)
+                        .push(toggle_all)
+                        .push(delete_selected),
+                ),
+            );
+        } else {
+            runs = runs.add(settings::item_row(vec![
+                widget::text::caption(fl!("runs-detail")).into(),
+            ]));
+        }
+        sections.push(runs.into());
+    }
+
     // Typed or pasted, or filled in by the pickers; the trainer's complaint shows under it.
     let audio = settings::item::builder(fl!("audio")).description(fl!("audio-detail")).control(
         widget::row::with_capacity(3)
@@ -163,7 +257,8 @@ fn voice_page(app: &App) -> Element<'_, Message> {
         );
     }
 
-    settings::view_column(vec![dataset.into(), training.into(), hardware.into(), install.into()]).into()
+    sections.extend([dataset.into(), training.into(), hardware.into(), install.into()]);
+    settings::view_column(sections).into()
 }
 
 fn builds_page(app: &App) -> Element<'_, Message> {

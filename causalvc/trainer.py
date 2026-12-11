@@ -19,29 +19,36 @@ Commands ({"cmd": ..., "args": {...}}):
     resume_queue      move the builds saved when the window last closed into the queue (those whose
                       dataset is missing stay saved, with a missing_saved error naming them)
     discard_queue     forget the saved builds
+    list_runs         send the current list of resumable trainings
+    delete_run {"name"}  remove a training folder under runs/models (refused while running or queued)
+    delete_runs {"names": [...]}  remove multiple training folders at once (skips any that are busy)
 
 A config is {"name", "audio", "batch", "steps", "save_every", "base", "device",
-"restart", "fixes", "noise", "app_models"}; it is checked, and the form is remembered
-for next time (runs/gui.json, shared with the Tk window).
+"restart", "fixes", "noise", "colour", "app_models"}; it is checked, and the form is remembered
+for next time (runs/gui.json, shared with the Tk window). Each started build also saves its
+config in runs/models/voice-NAME/build.json so it can be selected and continued later.
 
 The queue is kept in runs/queue.json whenever it changes: the build in progress (to resume
 from its checkpoint) and the builds waiting after it. A new trainer offers those as "saved"
 and starts none of them until resume_queue.
 
 Events ({"event": ..., "data": {...}}):
-    hello  {"form", "bases", "gpus"}       once, at start
-    gpus   {"gpus": [{"id", "label"}]}     when the GPU list is known (PyTorch loads slowly)
+    hello  {"form", "bases", "gpus", "runs"}  once, at start
+    gpus   {"gpus": [{"id", "label"}]}        when the GPU list is known (PyTorch loads slowly)
+    runs   {"runs": [{"name", "step", "has_checkpoint", "audio_exists", "config"}]}
+                                              existing trainings that can be continued or deleted
     state  {"phase", "current", "queue", "progress", "exit_code", "next", "saved"}
-                                           next: the build that starts once the current one has saved
-                                           and stopped (build_now), else null; saved: builds kept from
-                                           the last time the window closed, waiting for resume_queue
-    log    {"text"}                        a line from the build worth showing
-    error  {"code", "message", "field"}    a refused command (missing_saved also has "names": the saved
-                                           builds resume_queue left saved because their dataset is missing)
-    queued {"name", "position"}            a queued build is waiting (position 1 is next)
+                                              next: the build that starts once the current one has saved
+                                              and stopped (build_now), else null; saved: builds kept from
+                                              the last time the window closed, waiting for resume_queue
+    log    {"text"}                           a line from the build worth showing
+    error  {"code", "message", "field"}       a refused command (missing_saved also has "names": the saved
+                                              builds resume_queue left saved because their dataset is missing)
+    queued {"name", "position"}               a queued build is waiting (position 1 is next)
 
 phase: idle, starting, training, stopping, finished, stopped or failed.
-Error codes: invalid_name, missing_audio, invalid_numbers, busy, bad_request, missing_saved.
+Error codes: invalid_name, missing_audio, invalid_numbers, busy, bad_request, missing_saved,
+run_busy, missing_run, delete_failed.
 """
 
 from __future__ import annotations
@@ -50,6 +57,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -58,8 +66,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SETTINGS = ROOT / "runs" / "gui.json"
 QUEUE = ROOT / "runs" / "queue.json"
+MODELS_DIR = ROOT / "runs" / "models"
+RUN_CONFIG = "build.json"
 RUNNING = ("starting", "training", "stopping")
 PROGRESS = re.compile(r"^step (\d+)/(\d+) \((\d+)%\)\s+elapsed (\S+)\s+remaining (\S+)\s+([\d.]+) it/s")
+VOICE_STEP = re.compile(r"-(\d+)s\.cvc$")
 #: Library warnings that say nothing about the build.
 NOISE = ("Warning", "warnings.warn", "WeightNorm.apply", "_canonical_mask")
 NAME = re.compile(r"[\w.-]+")
@@ -140,7 +151,7 @@ class Job:
     def start(self, name: str, audio: str, batch: int, steps: int, save_every: int, base: str, device: str,
               restart: bool = False, app_models: str = "", fixes: bool = True, noise: bool = False,
               colour: bool = True) -> None:
-        self.run_dir, self.stopping = ROOT / "runs" / "models" / f"voice-{name}", False
+        self.run_dir, self.stopping = MODELS_DIR / f"voice-{name}", False
         cmd = [sys.executable, "-u", "-m", "causalvc.build", "--name", name, "--audio", audio, "--batch", str(batch),
                "--steps", str(steps), "--save-every", str(save_every), "--base", base, "--device", device]
         cmd += ["--restart"] if restart else []
@@ -187,13 +198,7 @@ class ConfigError(ValueError):
         self.code, self.field = code, field
 
 
-def load_form() -> dict:
-    """The form as last used, with defaults for anything missing or unreadable."""
-    form = dict(DEFAULT_FORM)
-    try:
-        saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        saved = {}
+def _overlay_form(form: dict, saved: object) -> None:
     if isinstance(saved, dict):
         for key, default in DEFAULT_FORM.items():
             value = saved.get(key)
@@ -205,6 +210,16 @@ def load_form() -> dict:
                 usable = isinstance(value, str)
             if usable:
                 form[key] = value
+
+
+def load_form() -> dict:
+    """The form as last used, with defaults for anything missing or unreadable."""
+    form = dict(DEFAULT_FORM)
+    try:
+        saved = json.loads(SETTINGS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    _overlay_form(form, saved)
     from causalvc.build import BASE_ALIASES
 
     form["base"] = BASE_ALIASES.get(form["base"], form["base"])  # a base saved under its old name (v4.5 is the default now)
@@ -215,6 +230,138 @@ def save_form(config: dict) -> None:
     keep = {key: config[key] for key in DEFAULT_FORM if key in config}
     SETTINGS.parent.mkdir(parents=True, exist_ok=True)
     SETTINGS.write_text(json.dumps(keep, indent=1), encoding="utf-8")
+
+
+def save_run_config(config: dict) -> None:
+    """Remember a build's form config inside its run folder so it can be selected and continued later."""
+    name = config.get("name")
+    if not isinstance(name, str) or not NAME.fullmatch(name):
+        return
+    run_dir = MODELS_DIR / f"voice-{name}"
+    keep = {key: config[key] for key in DEFAULT_FORM if key in config}
+    try:
+        run_dir.mkdir(parents=True, exist_ok=True)
+        if config.get("restart"):
+            (run_dir / "step.txt").unlink(missing_ok=True)
+        target = run_dir / RUN_CONFIG
+        temp = target.with_suffix(".tmp")
+        temp.write_text(json.dumps(keep, indent=1), encoding="utf-8")
+        temp.replace(target)
+    except OSError as error:
+        print(f"could not save build config for {name}: {error}", file=sys.stderr)
+
+
+def _read_run_step(run_dir: Path, name: str) -> int:
+    """The step of last.pt, read without importing PyTorch."""
+    step_file = run_dir / "step.txt"
+    try:
+        text = step_file.read_text(encoding="utf-8").strip()
+        if text.isdigit():
+            return int(text)
+    except OSError:
+        pass
+    voices = run_dir / "voices"
+    best = 0
+    if voices.is_dir():
+        prefix = f"{name}-"
+        for entry in voices.iterdir():
+            if entry.is_file() and entry.name.startswith(prefix):
+                match = VOICE_STEP.search(entry.name)
+                if match:
+                    best = max(best, int(match.group(1)))
+    return best
+
+
+def _read_run_config(run_dir: Path, name: str) -> dict:
+    """Recover a training's form config from build.json and/or decoder args.json."""
+    form = dict(DEFAULT_FORM, name=name)
+    try:
+        args = json.loads((run_dir / "args.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        args = {}
+    if isinstance(args, dict):
+        voices = args.get("voice")
+        if isinstance(voices, list):
+            chosen = next((v for v in voices if isinstance(v, str) and v.startswith(f"{name}=")), None)
+            if chosen is None:
+                chosen = next((v for v in voices if isinstance(v, str) and "=" in v), None)
+            if chosen is not None:
+                form["audio"] = chosen.split("=", 1)[1]
+        for key in ("batch", "steps", "save_every"):
+            value = args.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+                form[key] = value
+        device = args.get("device")
+        if isinstance(device, str) and device:
+            form["device"] = device
+        if "noise_aug" in args:
+            form["noise"] = bool(args["noise_aug"])
+        if "colour_aug" in args:
+            form["colour"] = bool(args["colour_aug"])
+        if "perturb" in args:
+            form["fixes"] = bool(args["perturb"])
+    try:
+        saved = json.loads((run_dir / RUN_CONFIG).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    _overlay_form(form, saved)
+    from causalvc.build import BASE_ALIASES
+
+    form["base"] = BASE_ALIASES.get(form["base"], form["base"])
+    form["name"] = name
+    return form
+
+
+def list_runs() -> list[dict]:
+    """Existing voice trainings under runs/models, newest first."""
+    if not MODELS_DIR.is_dir():
+        return []
+    found: list[tuple[float, dict]] = []
+    for entry in MODELS_DIR.iterdir():
+        if not entry.is_dir() or not entry.name.startswith("voice-"):
+            continue
+        name = entry.name[len("voice-"):]
+        if not NAME.fullmatch(name):
+            continue
+        has_checkpoint = (entry / "last.pt").is_file()
+        if not (has_checkpoint or (entry / RUN_CONFIG).is_file() or (entry / "args.json").is_file()):
+            continue
+        config = _read_run_config(entry, name)
+        step = _read_run_step(entry, name) if has_checkpoint else 0
+        audio = config.get("audio", "")
+        audio_exists = bool(audio) and Path(audio).exists()
+        updated = 0.0
+        for probe in (entry / "last.pt", entry / "step.txt", entry / RUN_CONFIG, entry / "args.json", entry):
+            try:
+                updated = max(updated, probe.stat().st_mtime)
+            except OSError:
+                pass
+        found.append((updated, {
+            "name": name,
+            "step": step,
+            "has_checkpoint": has_checkpoint,
+            "audio_exists": audio_exists,
+            "config": config,
+        }))
+    found.sort(key=lambda item: (-item[0], item[1]["name"].lower()))
+    return [item for _, item in found]
+
+
+def delete_run_dir(name: str) -> None:
+    """Delete runs/models/voice-NAME. Caller verifies the name is valid and not busy."""
+    if not isinstance(name, str) or not NAME.fullmatch(name):
+        raise ConfigError("invalid_name", "Give the voice a name using letters, digits, '-', '_' or '.'", "name")
+    run_dir = MODELS_DIR / f"voice-{name}"
+    if not run_dir.is_dir():
+        raise ConfigError("missing_run", f"No training found for {name}")
+    try:
+        if run_dir.resolve().parent != MODELS_DIR.resolve():
+            raise ConfigError("bad_request", "invalid training path")
+        shutil.rmtree(run_dir)
+    except ConfigError:
+        raise
+    except OSError as error:
+        raise ConfigError("delete_failed", f"Could not delete {name}: {error}") from error
 
 
 def load_queue(path: Path) -> list[dict]:
@@ -285,8 +432,12 @@ class Service:
 
     def hello(self) -> None:
         self.emit("hello", {"form": load_form(), "bases": ["default", *self.bases], "gpus": [],
+                            "runs": list_runs(),
                             "update": self.updater.snapshot() if self.updater else None})
         self.emit_state()
+
+    def emit_runs(self) -> None:
+        self.emit("runs", {"runs": list_runs()})
 
     def emit_state(self) -> None:
         brief = lambda config: {"name": config["name"], "steps": config["steps"]}
@@ -421,6 +572,48 @@ class Service:
                                         "message": f"Not resumed, the dataset is missing: {', '.join(missing)}"})
             elif cmd == "discard_queue":
                 self.saved = []
+            elif cmd == "list_runs":
+                self.emit_runs()
+                return
+            elif cmd == "delete_run":
+                name = args.get("name") if isinstance(args, dict) else None
+                if not isinstance(name, str) or not NAME.fullmatch(name):
+                    raise ConfigError("invalid_name", "Give the voice a name using letters, digits, '-', '_' or '.'", "name")
+                if self._is_run_busy(name):
+                    raise ConfigError("run_busy", f"{name} is currently training or in the queue")
+                delete_run_dir(name)
+                self.emit_runs()
+                return
+            elif cmd == "delete_runs":
+                raw = args.get("names") if isinstance(args, dict) else None
+                if not isinstance(raw, list) or not raw:
+                    raise ConfigError("bad_request", "'names' must be a non-empty list")
+                names: list[str] = []
+                for item in raw:
+                    if not isinstance(item, str) or not NAME.fullmatch(item):
+                        raise ConfigError("invalid_name", "Give the voice a name using letters, digits, '-', '_' or '.'", "name")
+                    if item not in names:
+                        names.append(item)
+                deleted = 0
+                busy_names: list[str] = []
+                failed_error: ConfigError | None = None
+                for name in names:
+                    if self._is_run_busy(name):
+                        busy_names.append(name)
+                        continue
+                    try:
+                        delete_run_dir(name)
+                        deleted += 1
+                    except ConfigError as error:
+                        if error.code == "missing_run":
+                            continue
+                        failed_error = error
+                self.emit_runs()
+                if busy_names:
+                    raise ConfigError("run_busy", f"Still training or in the queue: {', '.join(busy_names)}")
+                if deleted == 0 and failed_error is not None:
+                    raise failed_error
+                return
             elif cmd == "stop":
                 if self.next is not None:
                     # Stop during a switch cancels the switch (the build is already saving and stopping;
@@ -437,9 +630,18 @@ class Service:
             return
         self.emit_state()
 
+    def _is_run_busy(self, name: str) -> bool:
+        return (
+            (self.job.running() and self.current is not None and self.current["name"] == name)
+            or (self.next is not None and self.next["name"] == name)
+            or any(config["name"] == name for config in self.pending)
+        )
+
     def launch(self, config: dict) -> None:
+        save_run_config(config)
         self.job.start(**config)
         self.current, self.phase, self.progress, self.exit_code = config, "starting", None, None
+        self.emit_runs()
 
     def start_next(self) -> None:
         if self.pending and not self.job.running() and not self.job.stopping:
@@ -463,6 +665,7 @@ class Service:
                     self.launch(chosen)
                 elif self.phase == "finished" and self.pending:
                     self.start_next()
+                self.emit_runs()
                 self.emit_state()
                 continue
             match = PROGRESS.match(line)

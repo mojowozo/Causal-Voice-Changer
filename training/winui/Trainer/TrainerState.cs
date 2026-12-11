@@ -11,10 +11,11 @@ public abstract record TrainerEvent
 {
     public sealed record Started : TrainerEvent;
     public sealed record Ended(string Reason) : TrainerEvent;
-    public sealed record Hello(Form Form, List<string> Bases, UpdateInfo? Update) : TrainerEvent;
+    public sealed record Hello(Form Form, List<string> Bases, List<Run> Runs, UpdateInfo? Update) : TrainerEvent;
     /// The updater's state changed (causalvc/update.py).
     public sealed record UpdateChanged(UpdateInfo Info) : TrainerEvent;
     public sealed record Gpus(List<Gpu> List) : TrainerEvent;
+    public sealed record Runs(List<Run> List) : TrainerEvent;
     public sealed record StateChanged(TrainerState State) : TrainerEvent;
     public sealed record Log(string Text) : TrainerEvent;
     /// Names: missing_saved's saved builds left waiting because their dataset is missing.
@@ -31,10 +32,12 @@ public abstract record TrainerEvent
         return name switch
         {
             "hello" => new Hello(Form.From(data["form"] as JsonObject ?? new JsonObject()), Strings(data["bases"]),
+                RunList(data["runs"]),
                 data["update"] is JsonObject update ? UpdateInfo.From(update) : null),
             "update" => new UpdateChanged(UpdateInfo.From(data)),
             "gpus" => new Gpus((data["gpus"] as JsonArray ?? []).OfType<JsonObject>()
                 .Select(gpu => new Gpu(gpu.Str("id"), gpu.StrOrNull("label"))).ToList()),
+            "runs" => new Runs(RunList(data["runs"])),
             "state" => new StateChanged(TrainerState.From(data)),
             "log" => new Log(data.Str("text")),
             "error" => new Error(data.Str("code"), data.Str("message"), data.StrOrNull("field"), Strings(data["names"])),
@@ -42,6 +45,17 @@ public abstract record TrainerEvent
             _ => null,
         };
     }
+
+    static List<Run> RunList(JsonNode? list) =>
+        (list as JsonArray ?? []).OfType<JsonObject>()
+            .Select(run => new Run(
+                run.Str("name"),
+                run.LongOrNull("step") ?? 0,
+                run.Bool("has_checkpoint"),
+                run.BoolOrDefault("audio_exists", true),
+                Form.From(run["config"] as JsonObject ?? new JsonObject())))
+            .Where(run => run.Name.Length > 0)
+            .ToList();
 
     static List<string> Strings(JsonNode? list) =>
         (list as JsonArray ?? []).Select(item => item is JsonValue value && value.TryGetValue(out string? text) ? text : null)
@@ -51,6 +65,8 @@ public abstract record TrainerEvent
 public sealed record Gpu(string Id, string? Label);
 
 public sealed record Build(string Name, long Steps);
+
+public sealed record Run(string Name, long Step, bool HasCheckpoint, bool AudioExists, Form Config);
 
 public sealed record Progress(long Step, long Total, string Elapsed, string Remaining, double Rate);
 
@@ -124,6 +140,9 @@ static class JsonAccess
 
     public static bool Bool(this JsonObject json, string key) =>
         json[key] is JsonValue value && value.TryGetValue(out bool flag) && flag;
+
+    public static bool BoolOrDefault(this JsonObject json, string key, bool fallback) =>
+        json[key] is JsonValue value && value.TryGetValue(out bool flag) ? flag : fallback;
 
     public static double? DoubleOrNull(this JsonObject json, string key) =>
         json[key] is JsonValue value && value.TryGetValue(out double number) ? number : null;

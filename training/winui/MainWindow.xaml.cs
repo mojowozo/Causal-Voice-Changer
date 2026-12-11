@@ -193,6 +193,7 @@ public sealed partial class MainWindow : Window, IHost
                 break;
             case TrainerEvent.Hello hello:
                 _voicePage.ApplyForm(hello.Form, hello.Bases);
+                _voicePage.SetRuns(hello.Runs);
                 if (hello.Update is { } update) _updates.Apply(update);
                 _ready = true;
                 ShowConnection();
@@ -200,10 +201,14 @@ public sealed partial class MainWindow : Window, IHost
             case TrainerEvent.Gpus gpus:
                 _voicePage.SetGpus(gpus.List);
                 break;
+            case TrainerEvent.Runs runs:
+                _voicePage.SetRuns(runs.List);
+                break;
             case TrainerEvent.StateChanged changed:
                 bool finished = State.Running && !changed.State.Running;
                 State = changed.State;
                 _controlBar.Update(State);
+                _voicePage.Update(State);
                 if (_page == PageKind.Builds) _buildsPage.Update(State);
                 if (finished) Toast(S.Phase(State));
                 break;

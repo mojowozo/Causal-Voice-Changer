@@ -104,6 +104,19 @@ impl State {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct Run {
+    pub name: String,
+    #[serde(default)]
+    pub step: u64,
+    #[serde(default)]
+    pub has_checkpoint: bool,
+    #[serde(default = "default_true")]
+    pub audio_exists: bool,
+    #[serde(default)]
+    pub config: Form,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct ErrorInfo {
     pub code: String,
     #[serde(default)]
@@ -123,12 +136,14 @@ pub enum Event {
     Hello {
         form: Form,
         bases: Vec<String>,
+        runs: Vec<Run>,
         /// The updater's state (None from an older trainer).
         update: Option<crate::update::UpdateInfo>,
     },
     /// The updater's state changed.
     Update(crate::update::UpdateInfo),
     Gpus(Vec<Gpu>),
+    Runs(Vec<Run>),
     State(State),
     Log(String),
     Error(ErrorInfo),
@@ -195,10 +210,16 @@ pub fn parse_line(line: &str) -> Option<Event> {
         "hello" => Event::Hello {
             form: serde_json::from_value(data.get("form")?.clone()).ok()?,
             bases: serde_json::from_value(data.get("bases")?.clone()).ok()?,
+            runs: data
+                .get("runs")
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok())
+                .unwrap_or_default(),
             update: data.get("update").cloned().and_then(|value| serde_json::from_value(value).ok()),
         },
         "update" => Event::Update(serde_json::from_value(data).ok()?),
         "gpus" => Event::Gpus(serde_json::from_value(data.get("gpus")?.clone()).ok()?),
+        "runs" => Event::Runs(serde_json::from_value(data.get("runs")?.clone()).ok()?),
         "state" => Event::State(serde_json::from_value(data).ok()?),
         "log" => Event::Log(data.get("text")?.as_str()?.to_string()),
         "error" => Event::Error(serde_json::from_value(data).ok()?),
@@ -308,6 +329,20 @@ mod tests {
             parse_line(r#"{"event":"gpus","data":{"gpus":[{"id":"cuda:0","label":"RTX"},{"id":"cpu","label":null}]}}"#),
             Some(Event::Gpus(gpus)) if gpus.len() == 2 && gpus[1].label.is_none()
         ));
+        match parse_line(
+            r#"{"event":"runs","data":{"runs":[{"name":"Kira","step":2500,"has_checkpoint":true,"audio_exists":true,"config":{"audio":"/a","name":"Kira","batch":4,"steps":5000,"save_every":1000,"base":"default","device":"cuda:0","noise":true,"colour":false,"app_models":""}}]}}"#,
+        ) {
+            Some(Event::Runs(runs)) => {
+                assert_eq!(runs.len(), 1);
+                assert_eq!(runs[0].name, "Kira");
+                assert_eq!(runs[0].step, 2500);
+                assert!(runs[0].has_checkpoint);
+                assert_eq!(runs[0].config.batch, 4);
+                assert!(runs[0].config.noise);
+                assert!(!runs[0].config.colour);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
         assert!(parse_line(r#"{"event":"later","data":{}}"#).is_none());
         assert!(parse_line("nope").is_none());
     }
