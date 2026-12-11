@@ -67,13 +67,19 @@ from causalvc.stream import (
 TAIL = 4800  # 48 kHz samples of input kept between blocks (100 ms): covers every front end's history
 
 # Rough-moment repair (ADR 0005). Where the input's waveform turns irregular for a moment (vocal fry, creak, a rough
-# word edge), the decoder is given the voicing, tone and content of the last clean frame instead, so the voice does
-# not render the roughness. Uses only audio the stream already holds (it runs base_delay frames behind the input):
-# no added delay. CAUSALVC_ROUGH_REPAIR=0 turns it off.
+# word edge), the decoder is given the voicing and tone of the last clean frame instead, so the voice does not render
+# the roughness. The content stays the frame's own: holding that too blurred ordinary quick consonants into the sound
+# before them (phone errors 6.3 -> 8.0 %, UTMOS 3.22 -> 2.85 on one voice; ADR 0010). Uses only audio the stream
+# already holds (it runs base_delay frames behind the input): no added delay. CAUSALVC_ROUGH_REPAIR=0 turns it off.
 ROUGH_BELOW = 0.6  # periodicity under this is rough (best self-correlation one period on, over 3 periods)
 CLEAN_FROM = 0.7  # a voiced frame at or above this, and not next to a rough one, is a clean anchor
 REPAIR_BACK = 10  # frames a clean anchor stays usable
 REPAIR_GATE_DB = float(os.environ.get("CAUSALVC_ROUGH_REPAIR_GATE_DB", "0"))  # >0: no repair this far under the anchor's loudness
+#: A voiced frame whose 3-8 kHz level comes within this many dB of its 100-1000 Hz level is a voiced fricative (z, v,
+#: zh, th): its hiss breaks the periodicity, but that is the consonant, not roughness. Such a frame is never rough.
+#: CAUSALVC_ROUGH_TREBLE_DB overrides it ("off": repaired like any rough frame).
+_env_treble = os.environ.get("CAUSALVC_ROUGH_TREBLE_DB", "-12")
+ROUGH_TREBLE_DB = float("inf") if _env_treble.lower() in ("off", "inf") else float(_env_treble)
 _P_LAGS = 21  # lags 0.95..1.05 periods
 _P_SPAN = 4000  # samples compared per lag: 3 periods + 5 % at 50 Hz
 
@@ -111,6 +117,28 @@ def periodicity_frames(buf: torch.Tensor, centres: torch.Tensor, f0: torch.Tenso
         r = (u * w).sum(1) / ((u * u).sum(1) * (w * w).sum(1) + 1e-12).sqrt()
         best = torch.where(nlen >= P, torch.maximum(best, r), best)
     return torch.where(f0 > 0, best, torch.full_like(best, -1.0))
+
+
+_TR_N = 1440  # 30 ms at 48 kHz: 33.3 Hz bins
+_TR_LO, _TR_HI = slice(3, 31), slice(90, 241)  # 100-1000 Hz, 3-8 kHz
+_tr_cache: dict = {}
+
+
+def _tr_buffers(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """treble_ratio_frames' window and sample offsets on this device (made before a graph records, like _ps_idx)."""
+    key = str(device)
+    if key not in _tr_cache:
+        _tr_cache[key] = (torch.hann_window(_TR_N, periodic=True, device=device), torch.arange(_TR_N, device=device) - _TR_N // 2)
+    return _tr_cache[key]
+
+
+def treble_ratio_frames(buf: torch.Tensor, centres: torch.Tensor) -> torch.Tensor:
+    """dB of 3-8 kHz over 100-1000 Hz energy in a 30 ms Hann window around each centre (samples in buf, 48 kHz):
+    voiced fricatives sit near or above 0 dB, vowels and fry some 20-40 dB below. Fixed shapes (recorded graphs)."""
+    win, off = _tr_buffers(buf.device)
+    idx = (centres.long()[:, None] + off[None]).clamp(0, buf.shape[0] - 1)
+    p = torch.fft.rfft(buf[idx].float() * win, dim=1).abs().pow(2)
+    return 10.0 * (torch.log10(p[:, _TR_HI].sum(1) + 1e-12) - torch.log10(p[:, _TR_LO].sum(1) + 1e-12))
 
 
 def check_tail_capacity(base_delay: int) -> None:
@@ -193,6 +221,7 @@ class FastStreamingVC:
         # keeps long held notes from drifting (the encoder learned from speech, whose vowels are short).
         self.look_back = torch.full((), float(self.enc.window), device=device)
         _ps_idx(torch.device(device))
+        _tr_buffers(self.look_back.device)
         if self.dec.source.aper:
             _ap_buffers(torch.device(device))
         self.tone_ref = torch.tensor(ckpt.get("tone_ref") or REF_TONE, dtype=torch.float32, device=device)  # what the tone lift aims for
@@ -305,7 +334,7 @@ class FastStreamingVC:
             self.breath_white = torch.zeros(1, self.dec.source.aper, BREATH_TAPS - 1, device=d)
         else:
             self.prev_ap = self.pending_ap = self.breath_white = None
-        self.rp = None  # rough-moment repair: the last clean frame's content, tone, voicing, loudness; frames since; previous rough
+        self.rp = None  # rough-moment repair: the last clean frame's tone, voicing, loudness; frames since; previous rough
         self.og = None  # octave guard: the last frame's pitch and salience bin (0 unvoiced); guarded frames in a row
         self.frames = 0  # 100 Hz frames of input received so far
 
@@ -524,17 +553,16 @@ class FastStreamingVC:
 
     # ---- rough-moment repair (ADR 0005) -----------------------------------
 
-    def _rough_repair(self, buf, raw_f0, m: int, D: int, content, tn, v, loud):
+    def _rough_repair(self, buf, raw_f0, m: int, D: int, tn, v, loud):
         """This block's frames with rough moments repaired: a voiced frame that is rough, or next to a rough one,
-        takes the content, tone and voicing of the last clean frame (an anchor: voiced, periodicity >= CLEAN_FROM,
+        takes the tone and voicing of the last clean frame (an anchor: voiced, periodicity >= CLEAN_FROM,
         no rough neighbour) when that is at most REPAIR_BACK frames old. Rough is measured on the input audio around
         each frame and the next one, which the stream already holds. State is kept in place (recorded graphs)."""
         if self.rp is None:
             z = raw_f0.new_zeros(1)
-            c = content.new_zeros(content.shape[1:])
             t = raw_f0.new_zeros(2)
-            self.rp = (c, t, z.clone(), z.clone(), z + 1e3, z.clone())  # content, tone, voicing, loudness, age, rough
-        c_a, t_a, v_a, l_a, age, rough_prev = self.rp
+            self.rp = (t, z.clone(), z.clone(), z + 1e3, z.clone())  # tone, voicing, loudness, age, rough
+        t_a, v_a, l_a, age, rough_prev = self.rp
         n = buf.shape[0]
         k = torch.arange(m + 1, device=buf.device, dtype=torch.float32)
         centres = n - (D + m - k) * FRAME + FRAME // 2  # frames first .. first + m (the one after: a neighbour)
@@ -548,27 +576,27 @@ class FastStreamingVC:
         ending = tail.pow(2).mean() < 0.25 * last.pow(2).mean()
         voiced = torch.cat([voiced[:m], voiced[m:] & ~ending])
         rough = voiced & (per < ROUGH_BELOW)
+        if ROUGH_TREBLE_DB < float("inf"):  # z, v, zh, th: hiss, not roughness
+            rough = rough & (treble_ratio_frames(buf, centres) < ROUGH_TREBLE_DB)
         prev = torch.cat([rough_prev > 0, rough[: m - 1]])
         target = voiced[:m] & (prev | rough[:m] | rough[1:])
         anchor = voiced[:m] & ~target & (per[:m] >= CLEAN_FROM)
-        c_out, t_out, v_out = [], [], []
+        t_out, v_out = [], []
         for j in range(m):
             ok = target[j] & (age[0] < REPAIR_BACK)
             if REPAIR_GATE_DB > 0:
                 ok = ok & (loud[j] >= l_a[0] - REPAIR_GATE_DB)
-            c_out.append(torch.where(ok, c_a, content[j]))
             v_out.append(torch.where(ok, v_a[0], v[j]))
             if tn is not None:
                 t_out.append(torch.where(ok, t_a.to(tn.dtype), tn[j]))
             a = anchor[j]
-            c_a = torch.where(a, content[j], c_a)
             v_a = torch.where(a, v[j].reshape(1).to(v_a.dtype), v_a)
             l_a = torch.where(a, loud[j].reshape(1).to(l_a.dtype), l_a)
             if tn is not None:
                 t_a = torch.where(a, tn[j].to(t_a.dtype), t_a)
             age = torch.where(a, torch.zeros_like(age), age + 1)
-        self.rp = (c_a, t_a, v_a, l_a, age, rough[m - 1 : m].to(rough_prev.dtype))
-        return torch.stack(c_out), (torch.stack(t_out) if tn is not None else None), torch.stack(v_out)
+        self.rp = (t_a, v_a, l_a, age, rough[m - 1 : m].to(rough_prev.dtype))
+        return (torch.stack(t_out) if tn is not None else None), torch.stack(v_out)
 
     # ---- recorded graph --------------------------------------------------
 
@@ -715,8 +743,8 @@ class FastStreamingVC:
                 if src is not None and src.shape == dst.shape:
                     dst.copy_(src)
         if self.rp is not None:  # this voice's last clean frame is stale now: no repair until a fresh one (in place)
-            self.rp[4].fill_(1e3)
-            self.rp[5].zero_()
+            self.rp[3].fill_(1e3)
+            self.rp[4].zero_()
         if self.og is not None:  # pitch-tracker state, like the tracker's history above
             for dst, src in zip(self.og, other.og or (None,) * 3):
                 dst.copy_(src) if src is not None else dst.zero_()
@@ -828,7 +856,7 @@ class FastStreamingVC:
                 prepadded=True,
             )[0]
         if self.rough_repair:
-            content, tn, v = self._rough_repair(buf, raw_f0, m, D, content, tn, v, loud)
+            tn, v = self._rough_repair(buf, raw_f0, m, D, tn, v, loud)
         h = self._features(content, f0, loud, g, tn, v if use_v else None)
         if self.late:  # the excitation of a frame needs the next frame's pitch, so the waveform runs one frame behind
             f0_e = torch.cat([self.pending_f0, f0[:-1]])
