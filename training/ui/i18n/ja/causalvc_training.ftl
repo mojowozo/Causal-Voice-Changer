@@ -89,7 +89,30 @@ error-missing_audio = 録音のフォルダーまたはファイルが見つか�
 error-invalid_numbers = ステップ数、保存間隔、バッチサイズは 1 以上の整数にしてください。
 error-busy = すでに別の声を学習中です。こちらはキューに追加してください。
 error-missing_saved = { $names } の録音が見つからないため、保存したままにしました。ドライブやフォルダーが使えることを確認してから、もう一度再開してください。
+error-run_busy = その声は現在学習中またはキューに入っています。先に停止または削除してください。
+error-missing_run = その学習が見つかりませんでした。
 error-other = { $message }
+
+section-runs = 学習を続ける
+runs-detail = 学習を読み込むと下のフォームに設定が反映されます。複数にチェックを入れてまとめて削除もできます。
+run-select = 読み込み
+run-selected = 読み込み済み
+run-no-checkpoint = チェックポイントなし
+run-complete = { $total } ステップ中 { $step }（完了）
+run-summary = バッチ { $batch } · { $save_every } ステップごとに保存
+run-missing-audio = 録音が見つかりません
+run-loaded = { $name } の設定を読み込みました。
+run-deleted = { $name } の学習を削除しました。
+runs-deleted = { $count } 件の学習を削除しました。
+runs-select-all = すべて選択
+runs-clear-selection = 選択を解除
+runs-delete-selected = 選択を削除（{ $count }）
+delete = 削除
+cancel = キャンセル
+delete-run-title = { $name } の学習を削除しますか？
+delete-run-body = チェックポイントと学習データが削除され、続きから再開できなくなります。ボイスチェンジャーに追加済みの声は残ります。
+delete-runs-title = { $count } 件の学習を削除しますか？
+delete-runs-body = { $names } のチェックポイントと学習データが削除され、続きから再開できなくなります。ボイスチェンジャーに追加済みの声は残ります。
 
 # アップデート（リアルタイムアプリとトレーニングアプリで同じキー）
 page-about = 情報

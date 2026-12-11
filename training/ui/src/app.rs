@@ -1,5 +1,7 @@
 //! Application state and message handling.
 
+use std::collections::HashSet;
+
 use cosmic::app::{Core, Task};
 use cosmic::dialog::file_chooser;
 use cosmic::iced::Subscription;
@@ -9,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::fl;
 use crate::pages;
-use crate::trainer::{self, ErrorInfo, Event, Form, Gpu, Handle, State};
+use crate::trainer::{self, ErrorInfo, Event, Form, Gpu, Handle, Run, State};
 
 pub const APP_ID: &str = "io.github.causalvc.Training";
 const MAX_LOG_CHARS: usize = 60_000;
@@ -75,6 +77,14 @@ pub enum Message {
     SelectGpu(usize),
     Pick(PickTarget),
     Picked(PickTarget, Option<String>),
+    /// Existing trainings under runs/models: populate the form, or delete one/many with confirmation.
+    SelectRun(String),
+    ToggleRunCheck(String, bool),
+    ToggleAllRuns,
+    AskDeleteRun(String),
+    AskDeleteChecked,
+    ConfirmDeleteRun,
+    CancelDeleteRun,
     Start,
     Queue,
     Stop,
@@ -97,6 +107,11 @@ pub struct App {
     handle: Option<Handle>,
     pub connection: Connection,
     pub state: State,
+    /// Existing trainings that can be selected to continue or deleted.
+    pub runs: Vec<Run>,
+    pub selected_run: Option<String>,
+    pub checked_runs: HashSet<String>,
+    pub confirm_delete: Option<Vec<String>>,
     pub log: String,
     toasts: toaster::Toasts<Message>,
     // The form.
@@ -165,6 +180,10 @@ impl cosmic::Application for App {
                 phase: "idle".into(),
                 ..State::default()
             },
+            runs: Vec::new(),
+            selected_run: None,
+            checked_runs: HashSet::new(),
+            confirm_delete: None,
             log: String::new(),
             toasts: toaster::Toasts::new(Message::CloseToast),
             name: String::new(),
@@ -227,6 +246,9 @@ impl cosmic::Application for App {
                 if self.field_error.as_ref().is_some_and(|(f, _)| f == field.key()) {
                     self.field_error = None;
                 }
+                if field == Field::Name && self.selected_run.as_deref() != Some(text.trim()) {
+                    self.selected_run = None;
+                }
                 *self.text_mut(field) = text;
             }
             Message::Restart(on) => self.restart = on,
@@ -255,6 +277,73 @@ impl cosmic::Application for App {
                     PickTarget::AppModels => Field::AppModels,
                 };
                 return self.update(Message::Text(field, path));
+            }
+            Message::SelectRun(name) => {
+                if let Some(run) = self.runs.iter().find(|run| run.name == name).cloned() {
+                    self.load_form_fields(run.config);
+                    self.restart = false;
+                    self.field_error = None;
+                    self.selected_run = Some(run.name.clone());
+                    return self.toast(fl!("run-loaded", name = run.name));
+                }
+            }
+            Message::ToggleRunCheck(name, on) => {
+                if on && !self.is_run_busy(&name) {
+                    self.checked_runs.insert(name);
+                } else {
+                    self.checked_runs.remove(&name);
+                }
+            }
+            Message::ToggleAllRuns => {
+                let deletable: Vec<String> = self
+                    .runs
+                    .iter()
+                    .filter(|run| !self.is_run_busy(&run.name))
+                    .map(|run| run.name.clone())
+                    .collect();
+                let all_checked = !deletable.is_empty()
+                    && deletable.iter().all(|name| self.checked_runs.contains(name));
+                if all_checked {
+                    self.checked_runs.clear();
+                } else {
+                    self.checked_runs = deletable.into_iter().collect();
+                }
+            }
+            Message::AskDeleteRun(name) => {
+                self.confirm_delete = Some(vec![name]);
+            }
+            Message::AskDeleteChecked => {
+                let names: Vec<String> = self
+                    .runs
+                    .iter()
+                    .filter(|run| self.checked_runs.contains(&run.name) && !self.is_run_busy(&run.name))
+                    .map(|run| run.name.clone())
+                    .collect();
+                if !names.is_empty() {
+                    self.confirm_delete = Some(names);
+                }
+            }
+            Message::ConfirmDeleteRun => {
+                if let Some(names) = self.confirm_delete.take() {
+                    for name in &names {
+                        self.checked_runs.remove(name);
+                        if self.selected_run.as_deref() == Some(name.as_str()) {
+                            self.selected_run = None;
+                        }
+                    }
+                    if names.len() == 1 {
+                        let name = names[0].clone();
+                        self.send("delete_run", json!({"name": name}));
+                        return self.toast(fl!("run-deleted", name = name));
+                    } else if !names.is_empty() {
+                        let count = names.len();
+                        self.send("delete_runs", json!({"names": names}));
+                        return self.toast(fl!("runs-deleted", count = count));
+                    }
+                }
+            }
+            Message::CancelDeleteRun => {
+                self.confirm_delete = None;
             }
             Message::Start => self.send_build("start"),
             Message::Queue => self.send_build("queue"),
@@ -291,6 +380,40 @@ impl cosmic::Application for App {
     }
 
     fn dialog(&self) -> Option<Element<'_, Message>> {
+        if let Some(names) = &self.confirm_delete {
+            let (title, body) = if names.len() == 1 {
+                (
+                    fl!("delete-run-title", name = names[0].clone()),
+                    fl!("delete-run-body"),
+                )
+            } else {
+                let preview = if names.len() <= 6 {
+                    names.join(", ")
+                } else {
+                    format!(
+                        "{}, … (+{})",
+                        names[..6].join(", "),
+                        names.len() - 6
+                    )
+                };
+                (
+                    fl!("delete-runs-title", count = names.len()),
+                    fl!("delete-runs-body", names = preview),
+                )
+            };
+            return Some(
+                widget::dialog()
+                    .title(title)
+                    .body(body)
+                    .primary_action(
+                        widget::button::destructive(fl!("delete")).on_press(Message::ConfirmDeleteRun),
+                    )
+                    .secondary_action(
+                        widget::button::standard(fl!("cancel")).on_press(Message::CancelDeleteRun),
+                    )
+                    .into(),
+            );
+        }
         self.updates.dialog().map(|dialog| dialog.map(Message::Update))
     }
 
@@ -300,6 +423,13 @@ impl cosmic::Application for App {
 }
 
 impl App {
+    pub fn is_run_busy(&self, name: &str) -> bool {
+        (self.state.running()
+            && self.state.current.as_ref().is_some_and(|b| b.name == name))
+            || self.state.next.as_ref().is_some_and(|b| b.name == name)
+            || self.state.queue.iter().any(|b| b.name == name)
+    }
+
     fn update_title(&mut self) -> Task<Message> {
         let page = self.nav.text(self.nav.active()).unwrap_or_default().to_string();
         self.set_header_title(page.clone());
@@ -366,7 +496,8 @@ impl App {
                 self.handle = None;
                 self.connection = Connection::Failed(reason);
             }
-            Event::Hello { form, bases, update } => {
+            Event::Hello { form, bases, runs, update } => {
+                self.runs = runs;
                 self.apply_form(form, bases);
                 if let Some(info) = update {
                     let effect = self.updates.on_info(info);
@@ -389,6 +520,16 @@ impl App {
                 self.gpu = gpus.iter().position(|gpu| gpu.id == self.wanted_gpu).unwrap_or(0);
                 self.gpus = gpus;
             }
+            Event::Runs(runs) => {
+                if let Some(selected) = &self.selected_run
+                    && !runs.iter().any(|run| &run.name == selected)
+                {
+                    self.selected_run = None;
+                }
+                self.checked_runs
+                    .retain(|name| runs.iter().any(|run| &run.name == name));
+                self.runs = runs;
+            }
             Event::State(state) => {
                 if state.queue.len() != self.state.queue.len() {
                     // The rows changed under the pointer: drop the drag rather than move the wrong build.
@@ -397,6 +538,15 @@ impl App {
                 }
                 let ended = self.state.running() && !state.running();
                 self.state = state;
+                let busy: Vec<String> = self
+                    .checked_runs
+                    .iter()
+                    .filter(|name| self.is_run_busy(name))
+                    .cloned()
+                    .collect();
+                for name in busy {
+                    self.checked_runs.remove(&name);
+                }
                 if ended {
                     return self.toast(pages::phase_text(&self.state));
                 }
@@ -421,12 +571,17 @@ impl App {
             .iter()
             .map(|base| if base == "default" { fl!("base-default") } else { base.clone() })
             .collect();
-        self.base = bases.iter().position(|base| *base == form.base).unwrap_or(0);
         self.bases = bases;
         // The trainer restarts after a crash: keep what was typed since.
         if !self.name.is_empty() || !self.audio.is_empty() {
+            self.base = self.bases.iter().position(|base| *base == form.base).unwrap_or(self.base.min(self.bases.len().saturating_sub(1)));
             return;
         }
+        self.load_form_fields(form);
+    }
+
+    fn load_form_fields(&mut self, form: Form) {
+        self.base = self.bases.iter().position(|base| *base == form.base).unwrap_or(0);
         self.name = form.name;
         self.audio = form.audio;
         self.steps = form.steps.to_string();
@@ -442,6 +597,9 @@ impl App {
         }
         if !form.device.is_empty() {
             self.wanted_gpu = form.device;
+            if let Some(index) = self.gpus.iter().position(|gpu| gpu.id == self.wanted_gpu) {
+                self.gpu = index;
+            }
         }
     }
 
@@ -493,6 +651,8 @@ pub fn error_text(error: &ErrorInfo) -> String {
         "invalid_numbers" => fl!("error-invalid_numbers"),
         "busy" => fl!("error-busy"),
         "missing_saved" => fl!("error-missing_saved", names = error.names.join(", ")),
+        "run_busy" => fl!("error-run_busy"),
+        "missing_run" => fl!("error-missing_run"),
         _ => fl!("error-other", message = error.message.clone()),
     }
 }
