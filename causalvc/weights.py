@@ -45,6 +45,13 @@ BASE_FILES = {
 TRACKER_URL = os.environ.get("CAUSALVC_TRACKER_URL", "https://huggingface.co/buckets/Mojobigbones/cvc/resolve/causalvc-pitch-v2.pt?download=true")
 TRACKER_SHA = "ac6ee223f724068f9e271e55f9b9e07a748a9bad38fc9b41d406e8abbfa5a13f"
 OLD_TRACKERS = ("a4c3f1098cd8592233203129059c93857d8575407edc05faee5b47af0b999636",)
+#: The content encoder every voice runs on, the same way: the shipped one fine-tuned to hear words through other
+#: people talking, mic noise and room echo, while what it says about clean speech stays the same (so voices built on
+#: the old one keep working). It replaces a base's encoder.pt only while that is one of OLD_ENCODERS. An empty
+#: CAUSALVC_ENCODER_URL turns the update off.
+ENCODER_URL = os.environ.get("CAUSALVC_ENCODER_URL", "https://huggingface.co/buckets/Mojobigbones/cvc/resolve/causalvc-encoder-v2.pt?download=true")
+ENCODER_SHA = "3491fb83cf543ee0c581d9dc2106bd655c11fec84d7aeb3ba15ec757bdf0a3ee"
+OLD_ENCODERS = ("4b7d7fe78fe01a94648eaf3216e2a14004da8bd09caf7ae0c6661a3251c26693",)
 
 #: Where an earlier version downloaded today's default as an opt-in base: taken over instead of downloading it again.
 EARLIER_DEFAULT_FOLDERS = ("causalvc-base-v4.5",)
@@ -163,40 +170,50 @@ def _take_earlier_download(folder: Path) -> bool:
 
 
 def refresh_tracker() -> None:
-    """Put the current pitch tracker (TRACKER_URL) into every official base folder here that still holds an old one.
-    Downloaded once (16 MB) and copied; offline, or with a folder's file in use, the old tracker is kept there and
+    """Put the current pitch tracker (TRACKER_URL) into every official base folder here that still holds an old one."""
+    _refresh_shared("pitch.pt", TRACKER_URL, TRACKER_SHA, OLD_TRACKERS, "pitch tracker")
+
+
+def refresh_encoder() -> None:
+    """Put the current content encoder (ENCODER_URL) into every official base folder here that still holds an old one."""
+    _refresh_shared("encoder.pt", ENCODER_URL, ENCODER_SHA, OLD_ENCODERS, "content encoder")
+
+
+def _refresh_shared(member: str, url: str, digest: str, old: tuple[str, ...], what: str) -> None:
+    """Replace `member` in every official base folder here where it is one of `old` with the file at `url` (checked
+    against `digest`). Downloaded once and copied; offline, or with a folder's file in use, the old one is kept there and
     this is tried again next time. Never stops setup."""
-    if not TRACKER_URL:
+    if not url:
         return
     stale = []
     for folder in [base_folder(), *(base_folder(name) for name in PRETRAINED_BASES)]:
         try:
-            if sha256(folder / "pitch.pt") in OLD_TRACKERS:
+            if sha256(folder / member) in old:
                 stale.append(folder)
         except OSError:  # no such base here
             pass
     if not stale:
         return
     tag = f"{os.getpid()}"  # both apps' setups may run at once: each its own temporary files
-    new = FOLDER / f"pitch-update-{tag}.pt"
+    new = FOLDER / f"{Path(member).stem}-update-{tag}.pt"
     try:
         try:
-            download(TRACKER_URL, new, "the updated pitch tracker")
-            ok = sha256(new) == TRACKER_SHA
+            download(url, new, f"the updated {what}")
+            ok = sha256(new) == digest
         except (OSError, http.client.HTTPException) as error:  # no connection, cut off, disk full
-            print(f"could not download the updated pitch tracker ({error}); the current one is kept", flush=True)
+            print(f"could not download the updated {what} ({error}); the current one is kept", flush=True)
             return
         if not ok:
-            print("the updated pitch tracker does not match its expected checksum; the current one is kept", flush=True)
+            print(f"the updated {what} does not match its expected checksum; the current one is kept", flush=True)
             return
         for folder in stale:
-            part = folder / f"pitch.pt.update-{tag}"
+            part = folder / f"{member}.update-{tag}"
             try:
                 shutil.copyfile(new, part)
-                os.replace(part, folder / "pitch.pt")
-                print(f"updated the pitch tracker in {folder}", flush=True)
+                os.replace(part, folder / member)
+                print(f"updated the {what} in {folder}", flush=True)
             except OSError as error:  # the file in use (Windows): this folder keeps the old one for now
-                print(f"could not update the pitch tracker in {folder} ({error}); it is tried again next time", flush=True)
+                print(f"could not update the {what} in {folder} ({error}); it is tried again next time", flush=True)
             finally:
                 _remove(part)
     finally:
@@ -213,9 +230,10 @@ def _remove(path: Path) -> None:
 
 def ensure_base(name: str = "default") -> Path:
     """Folder holding a pretrained base (last.pt, args.json, encoder.pt, pitch.pt), downloaded on first use, with the
-    current pitch tracker."""
+    current pitch tracker and content encoder."""
     folder = _ensure_base(name)
     refresh_tracker()
+    refresh_encoder()
     return folder
 
 

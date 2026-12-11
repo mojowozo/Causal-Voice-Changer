@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 import torchaudio
 
-from causalvc.augment import degrade
+from causalvc.augment import add_noise, degrade, low_background
 from causalvc.encoder.model import HOP, SR, StreamingEncoder
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -113,21 +113,47 @@ def distill_loss(pred: torch.Tensor, target: torch.Tensor, k: int) -> tuple[torc
 
 
 @torch.no_grad()
-def evaluate(model, teacher, files: list[str], device: str, degraded: bool = False) -> float:
+def severe(wav16: torch.Tensor) -> torch.Tensor:
+    """[B, N] at 16 kHz -> heavily damaged: other people talking behind a quarter of the crops (from the same batch),
+    short knocks and clicks on 40%, degrade() with loud noise and a strong echo, and hum, rumble or a fan 10-25 dB under
+    half. The kind of mic input that costs the most words."""
+    if wav16.shape[0] >= 4:
+        rms = lambda x: x.pow(2).mean(1, keepdim=True).sqrt().clamp_min(1e-5)  # noqa: E731
+        talk = sum(wav16.roll(k, 0) / rms(wav16.roll(k, 0)) for k in (1, 2, 3))
+        u = torch.rand(wav16.shape[0], 2, 1, device=wav16.device)
+        wav16 = wav16 + talk / rms(talk) * rms(wav16) * 10 ** (-(8 + 17 * u[:, 0]) / 20) * (u[:, 1] < 0.25)
+    wav16 = add_noise(wav16, share=0.4, silent=0.0, sr=SR)[0]
+    out = degrade(wav16, noise_db=(3, 20), room_db=(-10, 0), room_s=(0.2, 0.9))
+    b, n = out.shape
+    rms = out.pow(2).mean(1, keepdim=True).sqrt().clamp_min(1e-5)
+    hum = torch.stack([low_background(n, sr=SR, device=out.device) for _ in range(b)])
+    level = 10 ** (-torch.empty(b, 1, device=out.device).uniform_(10, 25) / 20) * (torch.rand(b, 1, device=out.device) < 0.5)
+    return out + hum * rms * level
+
+
+@torch.no_grad()
+def evaluate(model, teacher, files: list[str], device: str, degraded=False, frozen=None) -> float:
+    """Mean cosine to the target features: the teacher's, or `frozen`'s, on the clean file. degraded: False, True
+    (degrade()) or "severe"."""
     model.eval()
     cos = []
     hop = getattr(model, "hop", 320)
+    state, py_state = (torch.get_rng_state(), torch.cuda.get_rng_state_all()), random.getstate()
     torch.manual_seed(1)  # the same degradations at every evaluation
+    random.seed(1)
     for path in files:
         wav, sr = sf.read(path, dtype="float32", always_2d=True)
         x = torchaudio.functional.resample(torch.from_numpy(wav[:, 0]).to(device)[None], sr, SR)
         if x.shape[-1] < 1600:
             continue
-        y = teacher_features(teacher, x, hop=hop)
-        p = model.encode(degrade(x) if degraded else x)
+        y = frozen.encode(x) if frozen is not None else teacher_features(teacher, x, hop=hop)
+        p = model.encode((severe(x) if degraded == "severe" else degrade(x)) if degraded else x)
         n = min(p.shape[1], y.shape[1])
         cos.append(F.cosine_similarity(p[:, :n], y[:, :n], dim=-1).mean().item())
     model.train()
+    torch.set_rng_state(state[0])  # training goes on with fresh damage, not a replay from the seed
+    torch.cuda.set_rng_state_all(state[1])
+    random.setstate(py_state)
     return float(np.mean(cos))
 
 
@@ -153,6 +179,11 @@ def main() -> None:
     ap.add_argument("--pitch-aug", action="store_true", help="pitch-shift 25% of crops (-7 to +12 semitones) from native rate")
     ap.add_argument("--teacher", help="path to ContentVec teacher folder")
     ap.add_argument("--init", help="encoder.pt to start from (weights only)")
+    ap.add_argument("--self-teacher", action="store_true", help="with --init: the target is a frozen copy of that encoder "
+                    "on the clean crop instead of ContentVec, so what it says about clean audio (which existing voices "
+                    "were trained on) stays the same and only how it hears poor audio changes")
+    ap.add_argument("--severe", type=float, default=0.0, help="with --augment: this share of the degraded crops gets heavier "
+                    "damage (other voices, knocks, noise 3-20 dB under, echo -10..0 dB, hum)")
     ap.add_argument("--resume", action="store_true", help="continue from the last saved weights (optimizer state is rebuilt)")
     args = ap.parse_args()
 
@@ -176,7 +207,7 @@ def main() -> None:
         num_workers=args.workers, persistent_workers=True, worker_init_fn=_worker_init,
     )
     dev = args.device
-    teacher = load_teacher(dev, args.teacher)
+    teacher = None if args.self_teacher else load_teacher(dev, args.teacher)
     cfg = {
         "dim": args.dim,
         "layers": args.layers,
@@ -202,21 +233,32 @@ def main() -> None:
     elif args.init:
         model.load_state_dict(torch.load(args.init, map_location=dev)["model"])
         print(f"initialised from {args.init}", flush=True)
+    frozen = None
+    if args.self_teacher:
+        assert args.init, "--self-teacher needs --init: the frozen copy of it is the teacher"
+        frozen = StreamingEncoder(**cfg).to(dev).eval().requires_grad_(False)
+        frozen.load_state_dict(torch.load(args.init, map_location=dev)["model"])
     start = step
     while step < args.steps:
         for wav in loader:
             wav16 = wav.to(dev, non_blocking=True)
             wav16 = wav16[:, : HOP * (wav16.shape[1] // HOP)]
-            target = teacher_features(teacher, wav16, hop=args.hop)
+            if frozen is not None:
+                with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                    target = frozen(wav16).float()  # the frozen copy's own steps: no shift against the student's
+            else:
+                target = teacher_features(teacher, wav16, hop=args.hop)
             gain = torch.empty(wav16.shape[0], 1, device=dev).uniform_(-12, 3)
             inp16 = wav16
             if args.augment:
                 deg = degrade(wav16)
+                if args.severe > 0:
+                    deg = torch.where(torch.rand(wav16.shape[0], 1, device=dev) < args.severe, severe(wav16), deg)
                 keep_clean = (torch.rand(wav16.shape[0], 1, device=dev) < 0.35).float()
                 inp16 = keep_clean * wav16 + (1.0 - keep_clean) * deg
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 pred = model(inp16 * 10 ** (gain / 20))
-            loss, cos = distill_loss(pred, target, args.lookahead)
+            loss, cos = distill_loss(pred, target, 0 if frozen is not None else args.lookahead)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -227,10 +269,11 @@ def main() -> None:
                 print(f"step {step} loss {loss.item():.4f} cos {cos.item():.4f} "
                       f"{(step - start) / (time.time() - t0):.1f} it/s", flush=True)
             if step % args.eval_every == 0 or step == args.steps:
-                v = evaluate(model, teacher, valid, dev)
-                vd = evaluate(model, teacher, valid, dev, degraded=True)
-                log.append({"step": step, "valid_cos": v, "valid_cos_degraded": vd})
-                print(f"== step {step} valid cos {v:.4f} degraded {vd:.4f}", flush=True)
+                v = evaluate(model, teacher, valid, dev, frozen=frozen)
+                vd = evaluate(model, teacher, valid, dev, degraded=True, frozen=frozen)
+                vs = evaluate(model, teacher, valid, dev, degraded="severe", frozen=frozen) if args.severe > 0 else 0.0
+                log.append({"step": step, "valid_cos": v, "valid_cos_degraded": vd, "valid_cos_severe": vs})
+                print(f"== step {step} valid cos {v:.4f} degraded {vd:.4f} severe {vs:.4f}", flush=True)
                 torch.save({"model": model.state_dict(), "cfg": cfg, "step": step}, out / "encoder.pt")
                 (out / "log.json").write_text(json.dumps(log, indent=1))
             if step >= args.steps:
