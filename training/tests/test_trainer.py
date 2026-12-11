@@ -52,7 +52,8 @@ class ServiceTest(unittest.TestCase):
         self.root = Path(folder.name)
         self.audio = self.root / "speech"
         self.audio.mkdir()
-        for name, path in (("SETTINGS", self.root / "gui.json"), ("QUEUE", self.root / "queue.json")):
+        for name, path in (("SETTINGS", self.root / "gui.json"), ("QUEUE", self.root / "queue.json"),
+                           ("MODELS_DIR", self.root / "models")):
             patcher = mock.patch.object(trainer, name, path)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -327,6 +328,114 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual((self.state()["phase"], self.state()["exit_code"]), ("failed", 1))
         self.assertEqual(len(self.job.started), 1)
 
+    def test_started_builds_are_saved_and_listed_for_resuming(self):
+        self.service.command("start", self.config(name="Kira", batch=4, steps=5000, save_every=1000,
+                                                  base="Mine", noise=True, colour=False))
+        run_dir = self.root / "models" / "voice-Kira"
+        self.assertTrue((run_dir / "build.json").is_file())
+        (run_dir / "last.pt").write_bytes(b"ck")
+        (run_dir / "step.txt").write_text("2500", encoding="utf-8")
+        self.job.finish(0)
+        self.service.pump()
+
+        runs = [data["runs"] for event, data in self.events if event == "runs"][-1]
+        self.assertEqual(len(runs), 1)
+        self.assertEqual(runs[0]["name"], "Kira")
+        self.assertEqual(runs[0]["step"], 2500)
+        self.assertTrue(runs[0]["has_checkpoint"])
+        self.assertTrue(runs[0]["audio_exists"])
+        self.assertEqual(runs[0]["config"]["batch"], 4)
+        self.assertEqual(runs[0]["config"]["steps"], 5000)
+        self.assertEqual(runs[0]["config"]["save_every"], 1000)
+        self.assertEqual(runs[0]["config"]["base"], "Mine")
+        self.assertTrue(runs[0]["config"]["noise"])
+        self.assertFalse(runs[0]["config"]["colour"])
+
+        self.events.clear()
+        self.service.hello()
+        self.assertEqual(self.events[0][0], "hello")
+        self.assertEqual(self.events[0][1]["runs"][0]["name"], "Kira")
+
+    def test_legacy_runs_recover_config_from_args_and_step_from_voices(self):
+        run_dir = self.root / "models" / "voice-Legacy"
+        (run_dir / "voices").mkdir(parents=True)
+        (run_dir / "last.pt").write_bytes(b"ck")
+        (run_dir / "voices" / "Legacy-1000s.cvc").write_bytes(b"v1")
+        (run_dir / "voices" / "Legacy-3500s.cvc").write_bytes(b"v2")
+        (run_dir / "args.json").write_text(json.dumps({
+            "voice": [f"Legacy={self.audio}"],
+            "batch": 12,
+            "steps": 8000,
+            "save_every": 2000,
+            "device": "cuda:1",
+            "noise_aug": 0.6,
+            "colour_aug": 0.0,
+        }), encoding="utf-8")
+        # Non-voice folders (like a base) are ignored.
+        (self.root / "models" / "v4ft-wide").mkdir(parents=True)
+        (self.root / "models" / "v4ft-wide" / "last.pt").write_bytes(b"base")
+
+        self.service.command("list_runs", {})
+        runs = [data["runs"] for event, data in self.events if event == "runs"][-1]
+        self.assertEqual([r["name"] for r in runs], ["Legacy"])
+        self.assertEqual(runs[0]["step"], 3500)
+        self.assertEqual(runs[0]["config"]["audio"], str(self.audio))
+        self.assertEqual(runs[0]["config"]["batch"], 12)
+        self.assertEqual(runs[0]["config"]["steps"], 8000)
+        self.assertEqual(runs[0]["config"]["save_every"], 2000)
+        self.assertEqual(runs[0]["config"]["device"], "cuda:1")
+        self.assertTrue(runs[0]["config"]["noise"])
+        self.assertFalse(runs[0]["config"]["colour"])
+
+    def test_delete_run_removes_idle_training_and_refuses_active_or_invalid(self):
+        self.service.command("queue", self.config(name="Active"))
+        self.service.command("queue", self.config(name="Queued"))
+        queued_dir = self.root / "models" / "voice-Queued"
+        queued_dir.mkdir(parents=True, exist_ok=True)
+        (queued_dir / "last.pt").write_bytes(b"ck")
+
+        self.service.command("delete_run", {"name": "Active"})
+        self.assertEqual(self.errors()[-1]["code"], "run_busy")
+        self.service.command("delete_run", {"name": "Queued"})
+        self.assertEqual(self.errors()[-1]["code"], "run_busy")
+        self.service.command("delete_run", {"name": "../escape"})
+        self.assertEqual(self.errors()[-1]["code"], "invalid_name")
+        self.service.command("delete_run", {"name": "Missing"})
+        self.assertEqual(self.errors()[-1]["code"], "missing_run")
+
+        # Stop Active and remove Queued, then delete both.
+        self.service.command("remove", {"index": 0})
+        self.service.command("delete_run", {"name": "Queued"})
+        self.assertFalse(queued_dir.exists())
+        self.job.finish(0)
+        self.service.pump()
+        self.service.command("delete_run", {"name": "Active"})
+        self.assertFalse((self.root / "models" / "voice-Active").exists())
+        runs = [data["runs"] for event, data in self.events if event == "runs"][-1]
+        self.assertEqual(runs, [])
+
+    def test_delete_runs_clears_multiple_and_skips_busy(self):
+        for name in ("One", "Two", "Three"):
+            d = self.root / "models" / f"voice-{name}"
+            d.mkdir(parents=True)
+            (d / "last.pt").write_bytes(b"ck")
+        self.service.command("start", self.config(name="One"))
+
+        self.service.command("delete_runs", {"names": []})
+        self.assertEqual(self.errors()[-1]["code"], "bad_request")
+        self.service.command("delete_runs", {"names": ["Two", "../bad"]})
+        self.assertEqual(self.errors()[-1]["code"], "invalid_name")
+        self.assertTrue((self.root / "models" / "voice-Two").exists())
+
+        # Deleting a mix of idle and busy runs removes the idle ones and reports the busy one.
+        self.service.command("delete_runs", {"names": ["One", "Two", "Three", "Two"]})
+        self.assertEqual(self.errors()[-1]["code"], "run_busy")
+        self.assertTrue((self.root / "models" / "voice-One").exists())
+        self.assertFalse((self.root / "models" / "voice-Two").exists())
+        self.assertFalse((self.root / "models" / "voice-Three").exists())
+        runs = [data["runs"] for event, data in self.events if event == "runs"][-1]
+        self.assertEqual([r["name"] for r in runs], ["One"])
+
 
 class CloseTest(unittest.TestCase):
     def test_closing_the_window_saves_a_checkpoint_instead_of_killing(self):
@@ -345,9 +454,10 @@ class ProcessTest(unittest.TestCase):
     def test_the_service_speaks_json_lines_and_exits_when_its_window_closes(self):
         folder = tempfile.mkdtemp()
         code = (
-            "import sys; from pathlib import Path; from unittest import mock; from causalvc import trainer\n"
-            f"trainer.SETTINGS = Path({folder!r}) / 'gui.json'; trainer.QUEUE = Path({folder!r}) / 'queue.json'\n"
+            "import sys; from pathlib import Path; from causalvc import trainer, update\n"
+            f"trainer.SETTINGS = Path({folder!r}) / 'gui.json'; trainer.QUEUE = Path({folder!r}) / 'queue.json'; trainer.MODELS_DIR = Path({folder!r}) / 'models'\n"
             "trainer.torch_gpus = lambda: [{'id': 'cuda:0', 'label': 'Test GPU'}]\n"
+            "update.Updater.launch = lambda self: None\n"
             "sys.stdout.reconfigure(encoding='utf-8'); trainer.main()\n"
         )
         commands = json.dumps({"cmd": "start", "args": {"name": "bad name"}}) + "\nnot json\n"

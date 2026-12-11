@@ -17,7 +17,19 @@ import queue
 import re
 from pathlib import Path
 
-from causalvc.trainer import NOISE, PROGRESS, ROOT, SETTINGS, Job, custom_bases, gpus
+from causalvc.trainer import (
+    NOISE,
+    PROGRESS,
+    ROOT,
+    SETTINGS,
+    ConfigError,
+    Job,
+    custom_bases,
+    delete_run_dir,
+    gpus,
+    list_runs,
+    save_run_config,
+)
 
 SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 COLOURS = ("#ff5f5f", "#ff875f", "#ffaf5f", "#ffd75f", "#d7ff5f", "#87ff5f", "#5fffaf", "#5fffff", "#5fafff", "#875fff", "#d75fff", "#ff5fd7")
@@ -25,7 +37,7 @@ COLOURS = ("#ff5f5f", "#ff875f", "#ffaf5f", "#ffd75f", "#d7ff5f", "#87ff5f", "#5
 
 def main() -> None:
     import tkinter as tk
-    from tkinter import filedialog, ttk
+    from tkinter import filedialog, messagebox, ttk
 
     saved = json.loads(SETTINGS.read_text()) if SETTINGS.is_file() else {}
     job = Job()
@@ -118,6 +130,99 @@ def main() -> None:
     stop_btn.pack(side="left", padx=(8, 0))
     row += 1
 
+    runs_data: list[dict] = []
+    current_name = {"value": ""}
+
+    runs_frame = ttk.LabelFrame(frame, text="Continue a training", padding=6)
+    runs_frame.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(0, 8))
+    runs_frame.columnconfigure(0, weight=1)
+    runs_list = tk.Listbox(runs_frame, height=4, selectmode="extended", exportselection=False)
+    runs_list.grid(row=0, column=0, sticky="ew")
+
+    def refresh_runs() -> None:
+        runs_data[:] = list_runs()
+        runs_list.delete(0, "end")
+        for run in runs_data:
+            cfg = run["config"]
+            if not run["has_checkpoint"]:
+                prog = "no checkpoint yet"
+            elif run["step"] >= cfg["steps"]:
+                prog = f"step {run['step']}/{cfg['steps']} (finished)"
+            else:
+                prog = f"step {run['step']}/{cfg['steps']}"
+            extra = " · recordings missing" if not run["audio_exists"] else ""
+            runs_list.insert("end", f"{run['name']} — {prog} · batch {cfg['batch']}{extra}")
+
+    def load_selected_run(_event=None) -> None:
+        selection = runs_list.curselection()
+        if not selection:
+            return
+        run = runs_data[selection[0]]
+        cfg = run["config"]
+        v["audio"].set(cfg.get("audio", ""))
+        v["name"].set(cfg.get("name", run["name"]))
+        v["batch"].set(str(cfg.get("batch", 8)))
+        v["steps"].set(str(cfg.get("steps", 10000)))
+        v["save_every"].set(str(cfg.get("save_every", 10000)))
+        v["app_models"].set(cfg.get("app_models", ""))
+        v["restart"].set(False)
+        base = cfg.get("base", "default")
+        if base != "default" and base in names:
+            v["custom"].set(True)
+            v["base"].set(base)
+        else:
+            v["custom"].set(False)
+        toggle_base()
+        wanted_dev = cfg.get("device", "cuda:0")
+        v["device"].set(next((d for d in devices if d.split()[0] == wanted_dev), devices[0]))
+        state.configure(text=f"Loaded settings for {run['name']}.")
+
+    def select_all_runs() -> None:
+        runs_list.select_set(0, "end")
+
+    def delete_selected_runs() -> None:
+        selection = runs_list.curselection()
+        if not selection:
+            return
+        chosen = [runs_data[i]["name"] for i in selection]
+        busy = [name for name in chosen
+                if (job.running() and current_name["value"] == name) or any(c["name"] == name for c in pending)]
+        deletable = [name for name in chosen if name not in busy]
+        if not deletable:
+            state.configure(text=f"Still training or in the queue: {', '.join(busy)}. Stop or remove first.")
+            return
+        if len(deletable) == 1:
+            title = f"Delete training for {deletable[0]}?"
+            body = ("This removes its checkpoints and training data so it can no longer be resumed. "
+                    "Voices already added to the voice changer are kept.")
+        else:
+            preview = ", ".join(deletable[:6]) + (f", … (+{len(deletable) - 6})" if len(deletable) > 6 else "")
+            title = f"Delete {len(deletable)} trainings?"
+            body = (f"This removes checkpoints and training data for {preview} so they can no longer be resumed. "
+                    "Voices already added to the voice changer are kept.")
+        if not messagebox.askyesno(title, body, parent=root):
+            return
+        deleted = 0
+        for name in deletable:
+            try:
+                delete_run_dir(name)
+                deleted += 1
+            except ConfigError as err:
+                state.configure(text=str(err))
+        refresh_runs()
+        if deleted == 1:
+            state.configure(text=f"Deleted training for {deletable[0]}.")
+        elif deleted > 1:
+            state.configure(text=f"Deleted {deleted} trainings.")
+
+    runs_list.bind("<Double-Button-1>", load_selected_run)
+    run_btns = ttk.Frame(runs_frame)
+    run_btns.grid(row=0, column=1, padx=(8, 0), sticky="n")
+    ttk.Button(run_btns, text="Load", command=load_selected_run).pack(fill="x")
+    ttk.Button(run_btns, text="Select all", command=select_all_runs).pack(fill="x", pady=(4, 0))
+    ttk.Button(run_btns, text="Delete…", command=delete_selected_runs).pack(fill="x", pady=(4, 0))
+    row += 1
+
     queue_frame = ttk.LabelFrame(frame, text="Build queue (runs in order)", padding=6)
     queue_frame.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(8, 0))
     queue_frame.columnconfigure(0, weight=1)
@@ -152,6 +257,8 @@ def main() -> None:
     log.grid(row=row, column=0, columnspan=3, sticky="nsew", pady=(10, 0))
     frame.rowconfigure(row, weight=1)
 
+    refresh_runs()
+
     def say(text: str) -> None:
         log.configure(state="normal")
         log.insert("end", text + "\n")
@@ -165,7 +272,10 @@ def main() -> None:
             spinner.configure(text=" ")
 
     def launch(config: dict) -> None:
+        save_run_config(config)
+        current_name["value"] = config["name"]
         job.start(**config)
+        refresh_runs()
         bar.configure(value=0)
         state.configure(text=f"Starting {config['name']} (loading the models takes a little while)…")
         set_running(True)
@@ -235,6 +345,7 @@ def main() -> None:
                     code = job.proc.returncode
                     state.configure(text="Finished" if code == 0 and not job.stopping else "Stopped" if job.stopping else f"Failed (exit code {code}); see the log below")
                     set_running(False)
+                    refresh_runs()
                     if not job.stopping and pending:
                         start_next()
                     continue
