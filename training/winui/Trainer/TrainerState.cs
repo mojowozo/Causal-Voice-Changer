@@ -15,7 +15,7 @@ public abstract record TrainerEvent
     /// The updater's state changed (causalvc/update.py).
     public sealed record UpdateChanged(UpdateInfo Info) : TrainerEvent;
     public sealed record Gpus(List<Gpu> List) : TrainerEvent;
-    public sealed record Runs(List<Run> List) : TrainerEvent;
+    public sealed record RunsChanged(List<Run> List) : TrainerEvent;
     public sealed record StateChanged(TrainerState State) : TrainerEvent;
     public sealed record Log(string Text) : TrainerEvent;
     /// Names: missing_saved's saved builds left waiting because their dataset is missing.
@@ -37,7 +37,7 @@ public abstract record TrainerEvent
             "update" => new UpdateChanged(UpdateInfo.From(data)),
             "gpus" => new Gpus((data["gpus"] as JsonArray ?? []).OfType<JsonObject>()
                 .Select(gpu => new Gpu(gpu.Str("id"), gpu.StrOrNull("label"))).ToList()),
-            "runs" => new Runs(RunList(data["runs"])),
+            "runs" => new RunsChanged(RunList(data["runs"])),
             "state" => new StateChanged(TrainerState.From(data)),
             "log" => new Log(data.Str("text")),
             "error" => new Error(data.Str("code"), data.Str("message"), data.StrOrNull("field"), Strings(data["names"])),
