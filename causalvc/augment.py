@@ -54,6 +54,31 @@ def degrade(wav: torch.Tensor, sr: int = 16000, strength: float = 1.0) -> torch.
 
 
 @torch.no_grad()
+def low_background(n: int, sr: int = 48000, device=None) -> torch.Tensor:
+    """[n] unit-RMS low background: rumble (30-200 Hz noise), mains hum (50 or 60 Hz and harmonics) or a fan/HVAC
+    tone (70-300 Hz, slowly wobbling), alone or mixed, over a little broadband room noise."""
+    u = lambda lo, hi: float(torch.empty(1).uniform_(lo, hi))  # noqa: E731
+    t = torch.arange(n, device=device) / sr
+    f = torch.fft.rfftfreq(n, 1 / sr, device=device)
+    unit = lambda x: x / x.pow(2).mean().sqrt().clamp_min(1e-8)  # noqa: E731
+    parts = []
+    kind = u(0, 1)
+    if kind < 0.5 or kind >= 0.8:  # rumble: traffic, building, handling
+        hi = u(80, 250)
+        X = torch.fft.rfft(torch.randn(n, device=device)) * f.clamp_min(20) ** (-u(0.0, 2.0))
+        X[(f < 25) | (f > hi)] = 0
+        parts.append(unit(torch.fft.irfft(X, n)) * u(0.5, 1.0))
+    if kind >= 0.5:  # tonal: mains hum, or a fan / HVAC tone that drifts a little
+        f0 = random.choice((50.0, 60.0)) if u(0, 1) < 0.5 else u(70, 300)
+        phase = 2 * math.pi * f0 * t + u(0, 2.5) * torch.sin(2 * math.pi * u(0.05, 0.5) * t + u(0, 6.3))
+        tone = sum(u(0, 1) ** k * torch.sin((k + 1) * phase + u(0, 6.3)) for k in range(int(u(1, 6))))
+        parts.append(unit(tone) * u(0.5, 1.0))
+    room = torch.fft.irfft(torch.fft.rfft(torch.randn(n, device=device)) * f.clamp_min(20) ** (-1.0), n)
+    parts.append(unit(room) * u(0.05, 0.4))
+    return unit(sum(parts))
+
+
+@torch.no_grad()
 def add_noise(wav: torch.Tensor, share: float = 0.6, silent: float = 0.12, sr: int = 48000) -> tuple[torch.Tensor, torch.Tensor]:
     """Non-voice sounds a microphone picks up, for teaching a decoder to stay quiet through them.
 

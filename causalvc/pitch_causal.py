@@ -143,6 +143,25 @@ class Crops(torch.utils.data.Dataset):
         return F.pad(wav, (0, max(0, n - len(wav))))[:n]
 
 
+@torch.no_grad()
+def noisy(wav: torch.Tensor, degrade_share: float, hum_share: float) -> torch.Tensor:
+    """[B, N] at 16 kHz -> what the student hears: `degrade_share` of the crops through degrade(), and `hum_share`
+    with a low background 10-30 dB under the crop's level (after any pitch shift, so hum stays at 50-60 Hz)."""
+    from causalvc.augment import degrade, low_background
+
+    b, n = wav.shape
+    out = wav
+    if degrade_share > 0:
+        pick = torch.rand(b, 1, device=wav.device) < degrade_share
+        out = torch.where(pick, degrade(wav), wav)
+    if hum_share > 0:
+        level = out.pow(2).mean(1, keepdim=True).sqrt() * 10 ** (-torch.empty(b, 1, device=wav.device).uniform_(10, 30) / 20)
+        bg = torch.stack([low_background(n, sr=16000, device=wav.device) if random.random() < hum_share
+                          else torch.zeros(n, device=wav.device) for _ in range(b)])
+        out = out + bg * level
+    return out
+
+
 def main() -> None:
     from causalvc.pitch import Rmvpe
 
@@ -166,6 +185,11 @@ def main() -> None:
     ap.add_argument("--eval-every", type=int, default=2500)
     ap.add_argument("--init", help="pitch.pt checkpoint to fine-tune from")
     ap.add_argument("--pitch-aug", action="store_true", help="augment crops up to +14 semitones so >500 Hz pitches track cleanly")
+    ap.add_argument("--degrade", type=float, default=0.0, help="share of crops heard through causalvc.augment.degrade (mic tone, "
+                    "low-pass, room echo, background noise, clipping) while the teacher hears them clean, so the tracker "
+                    "reports the clean voice's pitch and voicing through a poor mic or room")
+    ap.add_argument("--hum", type=float, default=0.0, help="share of crops with low background (rumble, mains hum, fan tone; "
+                    "causalvc.augment.low_background) 10-30 dB under the speech, teacher still clean (hum is not voice)")
     args = ap.parse_args()
 
     torch.manual_seed(0)
@@ -198,8 +222,8 @@ def main() -> None:
         for wav in loader:
             wav = wav.to(dev, non_blocking=True)
             wav = wav * 10 ** (torch.empty(wav.shape[0], 1, device=dev).uniform_(-20, 3) / 20)
-            target = teacher.salience(wav)
-            pred = model.forward(wav)
+            target = teacher.salience(wav)  # always the clean crop
+            pred = model.forward(noisy(wav, args.degrade, args.hum))
             n = pred.shape[1] - k
             # Skip the first frames (no left context yet) and the last ones (teacher sees padding).
             p, y = pred[:, k + 20 : k + n - 8].float(), target[:, 20 : n - 8]
