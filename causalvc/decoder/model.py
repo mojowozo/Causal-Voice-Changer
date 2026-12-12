@@ -1082,6 +1082,8 @@ class Decoder(nn.Module):
             if up.lpf is None or up.linear or keep <= 0.95 / up.stride:
                 continue
             w = up.lpf.weight
+            if getattr(up, "lpf_trained", None) is None:  # the filter it was trained with (causalvc.fast opens it on "s")
+                up.lpf_trained = up.lpf
             up.lpf = CausalLPF(up.lpf.channels, keep, taps=taps, beta=14.0).to(device=w.device, dtype=w.dtype)
             rebuilt += 1
         assert rebuilt, f"keep {keep_hz} Hz widens no upsampler"
