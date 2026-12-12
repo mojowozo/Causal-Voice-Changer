@@ -30,7 +30,11 @@ pub fn view(app: &App, page: Page) -> Element<'_, Message> {
     };
     let content = match page {
         Page::Model => model_page(app, state),
-        Page::Library => crate::library::page(app, state),
+        // Builds its rows as it is scrolled: a library of hundreds of checkpoints opens at once.
+        Page::Library => return padded_scrolling(crate::library::page(app, state), |viewport| {
+            let (content, shown) = (viewport.content_bounds().height, viewport.bounds().height);
+            Message::LibraryScrolled(content - shown - viewport.absolute_offset().y)
+        }),
         Page::Merge => merge_page(app),
         Page::Audio => audio_page(app, state),
         Page::Performance => performance_page(app, state),
@@ -42,6 +46,19 @@ pub fn view(app: &App, page: Page) -> Element<'_, Message> {
 }
 
 fn padded(content: Element<'_, Message>) -> Element<'_, Message> {
+    padded_scroll(content).into()
+}
+
+fn padded_scrolling<'a>(
+    content: Element<'a, Message>,
+    on_scroll: impl Fn(cosmic::iced::widget::scrollable::Viewport) -> Message + 'a,
+) -> Element<'a, Message> {
+    padded_scroll(content).on_scroll(on_scroll).into()
+}
+
+fn padded_scroll(
+    content: Element<'_, Message>,
+) -> cosmic::iced::widget::Scrollable<'_, Message, cosmic::Theme, cosmic::Renderer> {
     widget::scrollable(
         // Room at the end so the last section clears the control bar.
         widget::container(content).max_width(900).padding(
@@ -50,7 +67,6 @@ fn padded(content: Element<'_, Message>) -> Element<'_, Message> {
         ),
     )
     .width(Length::Fill)
-    .into()
 }
 
 fn about_page(app: &App) -> Element<'_, Message> {

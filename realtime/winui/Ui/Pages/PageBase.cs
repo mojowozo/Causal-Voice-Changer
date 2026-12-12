@@ -41,11 +41,13 @@ public abstract class PageBase : UserControl
 
     protected readonly IHost Host;
     protected readonly StackPanel Column = new() { Spacing = 4, MaxWidth = 900 };
+    /// The page's scroller (the Library builds more rows as it nears the end).
+    protected readonly ScrollViewer Scroller;
 
     protected PageBase(IHost host)
     {
         Host = host;
-        Content = new ScrollViewer
+        Content = Scroller = new ScrollViewer
         {
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             Content = new Border

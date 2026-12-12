@@ -128,6 +128,9 @@ static class S
     public const string LibrarySearch = "Search models";
     public const string LibrarySortName = "By name";
     public const string LibrarySortNewest = "Newest first";
+    public const string LibraryExpandAll = "Expand all";
+    public const string LibraryCollapseAll = "Collapse all";
+    public const string LibraryShowMore = "Show more";
     public static string LibraryCount(int shown, int total) => $"{shown} of {total} models";
     public const string LibraryNoMatch = "No models match your search.";
     public static string LibraryVoice(string voice, int count) => $"{voice} ({count})";

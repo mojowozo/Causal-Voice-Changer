@@ -17,24 +17,50 @@ public sealed class LibraryPage : PageBase
     readonly InfoBar _attention = new() { Severity = InfoBarSeverity.Warning, IsClosable = false };  // amber, like the badge
     string _rendered = "";
     bool _upgradeOpen;  // one ContentDialog at a time: a second ShowAsync throws
+    /// Rows (voice headers and checkpoints) built at first, and added each time the page nears its end, so a
+    /// library of hundreds of checkpoints opens at once.
+    const int RowsStep = 60;
+    const double LoadMoreWithin = 800;
+    /// Voices showing their checkpoints; null until the user opens or closes one: then only the voice in use.
+    HashSet<string>? _open;
+    /// The same while searching: null opens every voice the search finds; cleared by each new search.
+    HashSet<string>? _searchOpen;
+    int _limit = RowsStep;
+    bool _more;
+    /// Where the last build stopped, so more rows are appended (not rebuilt: that would lose focus and scroll).
+    List<(string Voice, List<Model> Models)> _shown = [];
+    int _nextGroup, _nextModel;
+    /// The open voice whose checkpoints are being built (its header is already there), or null.
+    SettingsSection? _openSection;
+    Button? _moreButton;
+    string _query = "";
+    string? _convertingWith;
 
     public LibraryPage(IHost host) : base(host)
     {
-        _search.TextChanged += (_, _) => Render();
-        _sort.SelectionChanged += (_, _) => Render();
+        _search.TextChanged += (_, _) => { _limit = RowsStep; _searchOpen = null; Render(keepScroll: false); };
+        _sort.SelectionChanged += (_, _) => { _limit = RowsStep; Render(keepScroll: false); };
+        Scroller.ViewChanged += (_, _) =>
+        {
+            if (_more && Scroller.ScrollableHeight - Scroller.VerticalOffset < LoadMoreWithin) ShowMore();
+        };
         var toolbar = new Grid { ColumnSpacing = 8, Margin = new Thickness(0, 8, 0, 0) };
         toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        for (int i = 0; i < 5; i++) toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         toolbar.Children.Add(_search);
         Grid.SetColumn(_sort, 1);
         toolbar.Children.Add(_sort);
+        var expand = Build.Button(S.LibraryExpandAll, (_, _) => SetAllOpen(true));
+        Grid.SetColumn(expand, 2);
+        toolbar.Children.Add(expand);
+        var collapse = Build.Button(S.LibraryCollapseAll, (_, _) => SetAllOpen(false));
+        Grid.SetColumn(collapse, 3);
+        toolbar.Children.Add(collapse);
         var reload = Build.Button(S.Reload, (_, _) => Host.Send("reload_models"), "\uE72C");
-        Grid.SetColumn(reload, 2);
+        Grid.SetColumn(reload, 4);
         toolbar.Children.Add(reload);
         var add = Build.Button(S.LibraryAdd, async (_, _) => await AddVoices(), "\uE710");
-        Grid.SetColumn(add, 3);
+        Grid.SetColumn(add, 5);
         toolbar.Children.Add(add);
 
         _attention.ActionButton = Build.Button(S.LibraryAttentionDismiss, (_, _) => Host.Send("acknowledge_upgrades"));
@@ -57,7 +83,8 @@ public sealed class LibraryPage : PageBase
         if (paths.Count > 0) Host.ImportModels(paths);
     }
 
-    void Render()
+    /// Rebuild the rows when something shown changed; `keepScroll` false starts the new list at its top.
+    void Render(bool keepScroll = true)
     {
         if (Host.State is not { } state) return;
         bool newest = _sort.SelectedIndex == 1;
@@ -67,7 +94,9 @@ public sealed class LibraryPage : PageBase
         string key = string.Join("\n", state.Models.Select(m =>
                 $"{m.Name}\t{m.Voice}\t{m.SizeBytes}\t{m.Modified}\t{m.Upgrade?.Level}\t{m.Upgrade?.Dismissed}\t{m.Upgrade?.CanUpdate}\t{m.Upgrade?.Seen}\t{m.Upgrade?.Recordings}"))
             + $"\n{query}\n{newest}\n{state.Settings.ModelName}\n{convertingWith}\n{state.VoiceUpdate}\n"
-            + string.Join("\t", state.Voices.Select(v => $"{v.Name}:{v.Checkpoint}"));
+            + string.Join("\t", state.Voices.Select(v => $"{v.Name}:{v.Checkpoint}"))
+            + "\n" + (_open is null ? "-" : string.Join("\t", _open.Order()))
+            + "\n" + (_searchOpen is null ? "-" : string.Join("\t", _searchOpen.Order()));
         if (key == _rendered) return;
         _rendered = key;
 
@@ -87,13 +116,124 @@ public sealed class LibraryPage : PageBase
         _groups.Children.Clear();
         if (state.Models.Count == 0) _groups.Children.Add(Build.Text(S.ModelsEmpty));
         else if (groups.Count == 0) _groups.Children.Add(Build.Text(S.LibraryNoMatch));
-        foreach (var (voice, models) in groups)
+        // Built up to _limit rows (also part of one voice's checkpoints); nearing the end of the page, or the
+        // button, appends more. A state change rebuilds as many rows as were shown.
+        _shown = groups;
+        _query = query;
+        _convertingWith = convertingWith;
+        _nextGroup = _nextModel = 0;
+        _openSection = null;
+        _moreButton = null;
+        double offset = keepScroll ? Scroller.VerticalOffset : 0;
+        _more = false;
+        Append(state, _limit, arm: false);
+        // Rebuilt rows lose focus, which can scroll the page: put it back (or at the top), then let scrolling
+        // near the end build more.
+        var low = Microsoft.UI.Dispatching.DispatcherQueuePriority.Low;
+        DispatcherQueue.TryEnqueue(low, () => Scroller.ChangeView(null, offset, null, true));
+        DispatcherQueue.TryEnqueue(low, () => _more = _nextGroup < _shown.Count);
+    }
+
+    /// Build up to `rows` more rows (voice headers and checkpoints) from where the last build stopped.
+    void Append(EngineState state, int rows, bool arm = true)
+    {
+        if (_moreButton is not null) { _groups.Children.Remove(_moreButton); _moreButton = null; }
+        string selectedVoice = SelectedVoice(state);
+        while (rows > 0 && _nextGroup < _shown.Count)
         {
-            var section = new SettingsSection(S.LibraryVoice(voice, models.Count),
-                Build.Row(UpgradeBadge(voice, state), VoiceDeleteButton(voice, state, convertingWith)));
-            foreach (var model in models) section.Add(ModelRow(model, state, convertingWith));
-            _groups.Children.Add(section);
+            var (voice, models) = _shown[_nextGroup];
+            if (_openSection is null)  // a new voice: its header first
+            {
+                bool open = IsOpen(voice, selectedVoice);
+                var group = new StackPanel { Spacing = 8 };
+                group.Children.Add(VoiceHeader(voice, models.Count, open, state, _convertingWith));
+                _groups.Children.Add(group);
+                rows--;
+                if (!open) { _nextGroup++; continue; }
+                _openSection = new SettingsSection(null);
+                group.Children.Add(_openSection);
+            }
+            while (rows > 0 && _nextModel < models.Count)
+            {
+                _openSection.Add(ModelRow(models[_nextModel++], state, _convertingWith));
+                rows--;
+            }
+            if (_nextModel >= models.Count) { _nextGroup++; _nextModel = 0; _openSection = null; }
         }
+        bool more = _nextGroup < _shown.Count;
+        if (more)
+        {
+            _moreButton = Build.Button(S.LibraryShowMore, (_, _) => ShowMore());
+            _groups.Children.Add(_moreButton);
+        }
+        // Only once the new rows are laid out: until then the page's height is stale and scrolling would add more.
+        if (arm) DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => _more = more);
+    }
+
+    void ShowMore()
+    {
+        if (Host.State is not { } state || _nextGroup >= _shown.Count) return;
+        _more = false;
+        _limit += RowsStep;
+        Append(state, RowsStep);
+    }
+
+    static string SelectedVoice(EngineState state) =>
+        state.Models.FirstOrDefault(model => model.Name == state.Settings.ModelName) is { } selected ? Library.VoiceOf(selected) : "";
+
+    bool Searching => !string.IsNullOrWhiteSpace(_query);
+
+    /// While searching, every voice it finds is open until the user closes one; otherwise those the user opened,
+    /// or only the voice in use until they open or close one.
+    bool IsOpen(string voice, string selectedVoice) => Searching
+        ? (_searchOpen?.Contains(voice) ?? true)
+        : (_open?.Contains(voice) ?? string.Equals(voice, selectedVoice, StringComparison.OrdinalIgnoreCase));
+
+    void Toggle(string voice)
+    {
+        if (Host.State is not { } state) return;
+        var open = Searching
+            ? (_searchOpen ??= new HashSet<string>(_shown.Select(group => group.Voice), StringComparer.OrdinalIgnoreCase))
+            : (_open ??= new HashSet<string>(StringComparer.OrdinalIgnoreCase) { SelectedVoice(state) });
+        if (!open.Remove(voice)) open.Add(voice);
+        Render();
+    }
+
+    void SetAllOpen(bool open)
+    {
+        if (Host.State is not { } state) return;
+        if (Searching)
+            _searchOpen = open ? null : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        else
+            _open = new HashSet<string>(open ? state.Models.Select(Library.VoiceOf) : Enumerable.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+        if (!open) _limit = RowsStep;
+        Render(keepScroll: open);
+    }
+
+    /// The voice's title, which opens or closes it, with its update badge and delete button at the right.
+    Grid VoiceHeader(string voice, int count, bool open, EngineState state, string? convertingWith)
+    {
+        var header = new Grid { ColumnSpacing = 8 };
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var title = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        title.Children.Add(new FontIcon { Glyph = open ? "\uE70D" : "\uE76C", FontSize = 12 });
+        title.Children.Add(Build.Text(S.LibraryVoice(voice, count), "SectionTitleStyle"));
+        var toggle = new Button
+        {
+            Content = title,
+            Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0)),
+            BorderThickness = new Thickness(0),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Left,
+        };
+        toggle.Click += (_, _) => Toggle(voice);
+        header.Children.Add(toggle);
+        var trailing = Build.Row(UpgradeBadge(voice, state), VoiceDeleteButton(voice, state, convertingWith));
+        trailing.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(trailing, 1);
+        header.Children.Add(trailing);
+        return header;
     }
 
     SettingRow ModelRow(Model model, EngineState state, string? convertingWith)
