@@ -84,7 +84,7 @@ from tools.formant import FormantShifter, DELAY_SECONDS as FORMANT_SHIFTER_DELAY
 from tools.lowpass import OutputLowPass
 from tools.noise_gate import NoiseGate
 from tools.treble_softener import TrebleSoftener, DELAY_SECONDS as TREBLE_SOFTENER_DELAY
-from tools.loudness import TARGETS_LUFS, LoudnessMeter
+from tools.loudness import CHANNEL_SUM_TARGETS, TARGETS_LUFS, LoudnessMeter, channel_offset_db
 from tools.model_registry import (
     TrashError,
     discover_models,
@@ -1159,7 +1159,15 @@ class RealtimeEngine:
         if self.file_source_active:
             volume = float(np.clip(self.settings.file_input_volume, 0.0, 1.0))
             gain_db += 20 * np.log10(max(volume, 1e-6))
-        return meter.summary(gain_db, TARGETS_LUFS[self.settings.loudness_target])
+        target = self.settings.loudness_target
+        # Streaming: what a stereo meter on the output reads (the voice is on both channels).
+        offset = channel_offset_db(self.voice_output_channels()) if target in CHANNEL_SUM_TARGETS else 0.0
+        return meter.summary(gain_db, TARGETS_LUFS[target], offset)
+
+    def voice_output_channels(self):
+        """Output channels the converted voice is written to (scatter_mono)."""
+        selectors = getattr(self, "output_selectors", None)
+        return len(selectors) if selectors else int(getattr(self, "output_channels", 2))
 
     def shutdown(self):
         self.flush_model_settings_save(force=True)

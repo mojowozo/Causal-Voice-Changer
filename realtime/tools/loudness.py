@@ -13,7 +13,11 @@ read off for any gain.
 
 Two targets: voice chat at -21 LUFS (where the user's by-ear gains landed,
 -19 to -24, through five models) and streaming at -16 LUFS, the usual level
-of streamed voice.  Speech peaks sit about 20 dB above its loudness, so at
+of streamed voice.  The voice goes out as the same signal on every output
+channel.  Voice chat hears it as one voice (mono), so that reading is the
+mono loudness.  A stereo meter (OBS, streaming platforms) adds the left and
+right channels' power as BS.1770 says, and reads it 3 LU louder, so the
+streaming reading is what such a meter shows (``channel_offset_db``).  Speech peaks sit about 20 dB above its loudness, so at
 -16 the soft clipper rounds the loudest peaks a little (about 0.05 % of
 samples reach full scale); at -21 peaks stay near -5 dBFS.  The voice only
 counts as too loud by that measure once more than 1 % of samples would
@@ -40,6 +44,8 @@ MIN_SPEECH_SECONDS = 5.0
 #: Target speech loudness per setting, and the band around it that counts as good.
 TARGETS_LUFS = {"voice_chat": -21.0, "streaming": -16.0}
 DEFAULT_TARGET = "voice_chat"
+#: Targets read the way a meter on the output's channels reads them (stereo: left and right summed).
+CHANNEL_SUM_TARGETS = ("streaming",)
 GOOD_BAND_LU = 3.0
 #: More than this share of speech samples over full scale (before the soft
 #: clipper) is squashed audibly: too loud whatever the loudness says.
@@ -72,6 +78,15 @@ def k_weighting(samplerate):
     high_b = np.array([1.0, -2.0, 1.0])
     high_a = np.array([1.0, 2 * (k * k - 1) / a0, (1 - k / q + k * k) / a0])
     return (shelf_b, shelf_a), (high_b, high_a)
+
+
+def channel_offset_db(channels):
+    """How much louder a stereo meter reads a mono voice sent identically to ``channels`` outputs (LU).
+
+    BS.1770 sums the channels' power: 0 on one channel, +3.01 on two.  Meters
+    on a stereo track count left and right only, so more channels add nothing.
+    """
+    return 10 * math.log10(min(max(int(channels), 1), 2))
 
 
 def gated_loudness(block_loudness):
@@ -157,18 +172,20 @@ class LoudnessMeter:
     def block_loudness(self, gain_db=0.0):
         return [loudness + gain_db for loudness, _ in self.blocks]
 
-    def summary(self, gain_db, target_lufs=TARGETS_LUFS[DEFAULT_TARGET]):
+    def summary(self, gain_db, target_lufs=TARGETS_LUFS[DEFAULT_TARGET], offset_lu=0.0):
         """The reading at ``gain_db`` of output gain, for the protocol.
 
         ``{"lufs", "target_lufs", "speech_seconds", "over_percent",
         "verdict", "adjust_db"}``; ``verdict`` is ``None`` (not enough speech yet),
         ``"quiet"``, ``"good"`` or ``"loud"``, and ``adjust_db`` the change to
-        the output gain that reaches the target (0 when good).
+        the output gain that reaches the target (0 when good).  ``offset_lu`` is
+        added to the loudness only (``channel_offset_db``), not to the level of
+        the samples, which decides clipping.
         """
         with self.lock:
             blocks = list(self.blocks)
         values = np.array([loudness + gain_db for loudness, _ in blocks])
-        lufs = gated_loudness(values)
+        lufs = gated_loudness(values + offset_lu)
         if lufs is None:
             return {"lufs": None, "target_lufs": target_lufs, "speech_seconds": 0.0,
                     "over_percent": 0.0, "verdict": None, "adjust_db": 0.0}

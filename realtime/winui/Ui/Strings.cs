@@ -96,7 +96,7 @@ static class S
     public const string IndexRateNone = "This voice has no index. Voices built from now on carry one; an older voice can be given one from its audio (python -m causalvc.index).";
     public const string PitchOffsetDetail = "Hz added to your shifted pitch. A positive offset raises low notes more than high ones, so it narrows your range; a negative one widens it. 0 is off.";
     public const string OutputLevel = "Output level";
-    public const string OutputLevelIdle = "While converting, shows how loud you sound to others. Voice chat aims for -21 LUFS; streaming for -16 LUFS, the usual level of streamed voice.";
+    public const string OutputLevelIdle = "While converting, shows how loud you sound to others. Voice chat aims for -21 LUFS; streaming for -16 LUFS, the usual level of streamed voice, as a stereo meter like OBS's reads it.";
     public const string OutputLevelListening = "Talk to measure your level.";
     public static string OutputLevelMeasuring(string lufs, string seconds) => $"{lufs} LUFS so far; measuring ({seconds} of 5 s of speech)";
     public static string OutputLevelReading(string lufs, string target, string verdict) => $"{lufs} LUFS (target {target}): {verdict}";
