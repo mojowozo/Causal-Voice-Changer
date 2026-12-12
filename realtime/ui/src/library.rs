@@ -159,6 +159,60 @@ pub fn format_date(unix_seconds: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// Rows (voice headers and checkpoints) the Library builds at first, and adds each time it is scrolled near its end.
+pub const ROWS_STEP: usize = 60;
+/// Pixels from the end of the Library at which it builds more rows.
+pub const LOAD_MORE_WITHIN: f32 = 800.0;
+
+/// The voice of the selected model, lowercase ("" when none is selected).
+pub fn selected_voice(state: &State) -> String {
+    state
+        .models
+        .iter()
+        .find(|model| model.name == state.settings.model_name)
+        .map(|model| voice_of(model).to_lowercase())
+        .unwrap_or_default()
+}
+
+/// Whether a voice shows its checkpoints: all do while searching; otherwise the ones the user opened, or only
+/// the voice in use until they open or close one.
+pub fn is_open(app: &App, state: &State, voice: &str) -> bool {
+    voice_open(&app.library_query, app.library_open.as_ref(), app.library_search_open.as_ref(), &selected_voice(state), voice)
+}
+
+/// While searching, every matching voice is open until the user closes one (`search_open`, cleared with each new
+/// search); otherwise `open` holds the open voices, or only the selected one is open before the user picks.
+fn voice_open(
+    query: &str,
+    open: Option<&std::collections::HashSet<String>>,
+    search_open: Option<&std::collections::HashSet<String>>,
+    selected: &str,
+    voice: &str,
+) -> bool {
+    let key = voice.to_lowercase();
+    if !query.trim().is_empty() {
+        return search_open.is_none_or(|open| open.contains(&key));
+    }
+    match open {
+        Some(open) => open.contains(&key),
+        None => key == selected,
+    }
+}
+
+/// The voices a search shows (lowercase).
+pub fn matching_voices(app: &App, state: &State) -> std::collections::HashSet<String> {
+    grouped(&state.models, &app.library_query, false).into_iter().map(|(voice, _)| voice.to_lowercase()).collect()
+}
+
+/// How many rows the Library would build with no limit: a header per voice shown, plus the checkpoints of
+/// the open ones.
+pub fn row_count(app: &App, state: &State) -> usize {
+    grouped(&state.models, &app.library_query, app.library_sort == 1)
+        .iter()
+        .map(|(voice, members)| 1 + if is_open(app, state, voice) { members.len() } else { 0 })
+        .sum()
+}
+
 pub fn page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     let space = cosmic::theme::spacing();
     let newest = app.library_sort == 1;
@@ -167,7 +221,7 @@ pub fn page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     let converting_with =
         (state.running && state.function == "vc").then_some(state.settings.model_name.as_str());
 
-    let toolbar = widget::row::with_capacity(5)
+    let toolbar = widget::row::with_capacity(7)
         .push(
             widget::search_input(fl!("library-search"), app.library_query.as_str())
                 .on_input(Message::LibrarySearch)
@@ -179,6 +233,12 @@ pub fn page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
             Some(app.library_sort),
             Message::LibrarySort,
         ))
+        .push(
+            widget::button::standard(fl!("library-expand-all")).on_press(Message::LibraryExpandAll),
+        )
+        .push(
+            widget::button::standard(fl!("library-collapse-all")).on_press(Message::LibraryCollapseAll),
+        )
         .push(
             widget::button::standard(fl!("reload"))
                 .leading_icon(widget::icon::from_name("view-refresh-symbolic"))
@@ -207,12 +267,35 @@ pub fn page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     } else if groups.is_empty() {
         sections.push(widget::text::body(fl!("library-no-match")).into());
     }
+    // Built up to library_limit rows (also part of one voice's checkpoints); scrolling near the end, or the
+    // button, builds more.
+    let mut budget = app.library_limit;
+    let mut cut = false;
     for (voice, members) in groups {
-        let mut section = settings::section().header(voice_header(&voice, members.len(), state, converting_with));
-        for model in members {
-            section = section.add(model_row(model, state, converting_with));
+        if budget == 0 {
+            cut = true;
+            break;
         }
-        sections.push(section.into());
+        let open = is_open(app, state, &voice);
+        let header = voice_header(&voice, members.len(), open, state, converting_with);
+        budget -= 1;
+        if open {
+            let mut section = settings::section().header(header);
+            for model in members.iter().take(budget) {
+                section = section.add(model_row(model, state, converting_with));
+            }
+            cut = members.len() > budget;
+            budget = budget.saturating_sub(members.len());
+            sections.push(section.into());
+            if cut {
+                break;
+            }
+        } else {
+            sections.push(header);
+        }
+    }
+    if cut {
+        sections.push(widget::button::standard(fl!("library-show-more")).on_press(Message::LibraryShowMore).into());
     }
     settings::view_column(sections).into()
 }
@@ -222,6 +305,7 @@ pub fn page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
 fn voice_header<'a>(
     voice: &str,
     shown: usize,
+    open: bool,
     state: &'a State,
     converting_with: Option<&str>,
 ) -> Element<'a, Message> {
@@ -239,10 +323,18 @@ fn voice_header<'a>(
     } else {
         fl!("library-delete-voice")
     };
-    let mut row = widget::row::with_capacity(4).push(
-        widget::text::heading(fl!("library-voice", voice = voice.to_string(), count = shown))
-            .width(Length::Fill),
-    );
+    let chevron = if open { "go-down-symbolic" } else { "go-next-symbolic" };
+    let title = widget::button::custom(
+        widget::row::with_capacity(2)
+            .push(widget::icon::from_name(chevron).size(16))
+            .push(widget::text::heading(fl!("library-voice", voice = voice.to_string(), count = shown)))
+            .spacing(space.space_xs)
+            .align_y(Alignment::Center),
+    )
+    .class(cosmic::theme::Button::Text)
+    .on_press(Message::ToggleLibraryVoice(voice.to_string()))
+    .width(Length::Fill);
+    let mut row = widget::row::with_capacity(4).push(title);
     if state.voice_update.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(voice)) {
         row = row.push(widget::text::caption(fl!("library-updating")));
     } else if let Some(model) = upgrade_model(voice, &checkpoints, state).filter(|m| m.upgrade.shows()) {
@@ -455,6 +547,18 @@ mod tests {
             step,
             ..model(name, 0)
         }
+    }
+
+    #[test]
+    fn only_the_voice_in_use_starts_open_and_a_search_opens_all() {
+        use std::collections::HashSet;
+        assert!(voice_open("", None, None, "jett", "Jett"));
+        assert!(!voice_open("", None, None, "jett", "Kira"));
+        let open: HashSet<String> = HashSet::from(["kira".to_string()]);
+        assert!(voice_open("", Some(&open), None, "jett", "Kira"));
+        assert!(!voice_open("", Some(&open), None, "jett", "Jett")); // closed by the user
+        assert!(voice_open("ki", Some(&HashSet::new()), None, "jett", "Kira")); // a search opens what it finds
+        assert!(!voice_open("ki", None, Some(&HashSet::new()), "jett", "Kira")); // ...until closed in it
     }
 
     #[test]

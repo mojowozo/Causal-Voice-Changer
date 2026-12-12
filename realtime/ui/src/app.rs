@@ -1,6 +1,6 @@
 //! Application state and message handling.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use cosmic::app::{Core, Task};
 use cosmic::dialog::file_chooser;
@@ -372,6 +372,13 @@ pub enum Message {
     OpenLibrary,
     LibrarySearch(String),
     LibrarySort(usize),
+    /// Open or close one voice in the Library (by name).
+    ToggleLibraryVoice(String),
+    LibraryExpandAll,
+    LibraryCollapseAll,
+    /// The Library scrolled: pixels left below the visible part (more rows load near the end).
+    LibraryScrolled(f32),
+    LibraryShowMore,
     SelectModelByName(String),
     OpenModelFolder(String),
     /// Ask before moving a model to the Trash.
@@ -452,6 +459,13 @@ pub struct App {
     pub library_query: String,
     pub library_sort: usize,
     pub library_sort_labels: Vec<String>,
+    /// Voices open in the Library (lowercase names); None until the user opens or closes one: then only the
+    /// voice in use is open. Closed voices show their header only, so a large library opens at once.
+    pub library_open: Option<HashSet<String>>,
+    /// The same while searching: None opens every voice the search finds; cleared by each new search.
+    pub library_search_open: Option<HashSet<String>>,
+    /// Rows (voice headers and checkpoints) the Library builds; more as it is scrolled to the end.
+    pub library_limit: usize,
     pub confirm_delete: Option<String>,
     /// Voice (and its number of checkpoints) awaiting delete confirmation.
     pub confirm_delete_voice: Option<(String, usize)>,
@@ -574,6 +588,9 @@ impl cosmic::Application for App {
             library_query: String::new(),
             library_sort: 0,
             library_sort_labels: vec![fl!("library-sort-name"), fl!("library-sort-newest")],
+            library_open: None,
+            library_search_open: None,
+            library_limit: crate::library::ROWS_STEP,
             confirm_delete: None,
             confirm_delete_voice: None,
             upgrade_voice: None,
@@ -951,8 +968,50 @@ impl cosmic::Application for App {
                     return self.on_nav_select(id);
                 }
             }
-            Message::LibrarySearch(text) => self.library_query = text,
-            Message::LibrarySort(index) => self.library_sort = index.min(LIBRARY_SORTS.len() - 1),
+            Message::LibrarySearch(text) => {
+                self.library_query = text;
+                self.library_search_open = None;
+                self.library_limit = crate::library::ROWS_STEP;
+            }
+            Message::LibrarySort(index) => {
+                self.library_sort = index.min(LIBRARY_SORTS.len() - 1);
+                self.library_limit = crate::library::ROWS_STEP;
+            }
+            Message::ToggleLibraryVoice(voice) => {
+                let Some(state) = &self.state else { return Task::none() };
+                let open = if self.library_query.trim().is_empty() {
+                    let selected = crate::library::selected_voice(state);
+                    self.library_open.get_or_insert_with(|| HashSet::from([selected]))
+                } else {
+                    let found = crate::library::matching_voices(self, state);
+                    self.library_search_open.get_or_insert(found)
+                };
+                let key = voice.to_lowercase();
+                if !open.remove(&key) {
+                    open.insert(key);
+                }
+            }
+            Message::LibraryExpandAll => {
+                if !self.library_query.trim().is_empty() {
+                    self.library_search_open = None;
+                } else if let Some(state) = &self.state {
+                    self.library_open = Some(state.models.iter().map(|m| crate::library::voice_of(m).to_lowercase()).collect());
+                }
+            }
+            Message::LibraryCollapseAll => {
+                if self.library_query.trim().is_empty() {
+                    self.library_open = Some(HashSet::new());
+                } else {
+                    self.library_search_open = Some(HashSet::new());
+                }
+                self.library_limit = crate::library::ROWS_STEP;
+            }
+            Message::LibraryScrolled(left) => {
+                if left < crate::library::LOAD_MORE_WITHIN && self.library_more() {
+                    self.library_limit += crate::library::ROWS_STEP;
+                }
+            }
+            Message::LibraryShowMore => self.library_limit += crate::library::ROWS_STEP,
             Message::SelectModelByName(name) => self.send_setting("model_name", json!(name)),
             Message::OpenModelFolder(name) => {
                 // The folder the engine reports (a checkpoint lives in its voice's folder, not one
@@ -1220,6 +1279,11 @@ impl cosmic::Application for App {
 }
 
 impl App {
+    /// Whether the Library has rows it hasn't built yet (it builds `library_limit`).
+    fn library_more(&self) -> bool {
+        self.state.as_ref().is_some_and(|state| crate::library::row_count(self, state) > self.library_limit)
+    }
+
     fn update_title(&mut self) -> Task<Message> {
         let page = self
             .nav
