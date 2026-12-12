@@ -446,11 +446,31 @@ class AntiAliasedDecoderTest(unittest.TestCase):
         self.assertEqual((v45.aa_ups_keep_hz, v45.aa_ups_taps), (5000, 128))
         with self.assertRaises(AssertionError):
             v45.set_ups_filter(2000, 128)  # widens nothing: refused, not silently recorded
+        # The filter it was trained with stays beside the tighter one (causalvc.fast opens it on "s"), also after
+        # a second retune.
+        trained = Decoder(2, **cfg, aa_ups_keep_hz=5300).ups[2].lpf.weight
+        self.assertTrue(torch.equal(v45.ups[2].lpf_trained.weight, trained))
+        v45.set_ups_filter(4800, 128)
+        self.assertTrue(torch.equal(v45.ups[2].lpf_trained.weight, trained))
+        self.assertIsNone(getattr(v45.ups[3], "lpf_trained", None))
 
         # Voices built before and after the tighter filter count as the same family when merging.
         from causalvc.decoder.filters import effective_cfg
         self.assertEqual(effective_cfg({**cfg, "aa_ups_keep_hz": 5300}), effective_cfg({**cfg, "aa_ups_keep_hz": 5000, "aa_ups_taps": 128}))
         self.assertEqual(effective_cfg({**cfg, "aa_ups_keep_hz": 4800, "aa_ups_taps": 128})["aa_ups_keep_hz"], 4800)
+
+    def test_the_s_filter_aligns_the_two_filters_and_ramps_between_them(self):
+        from causalvc.decoder.model import CausalLPF
+        from causalvc.fast import FastStreamingVC, filter_alignment
+
+        tight, wide = CausalLPF(1, 5000 / 12000, taps=128, beta=14.0), CausalLPF(1, 5300 / 12000, taps=64, beta=14.0)
+        self.assertEqual(filter_alignment(tight.weight[0], wide.weight[0], 24000), 1)  # a 50/50 mix: within 0.1 dB to 4.5 kHz
+        self.assertEqual(filter_alignment(wide.weight[0], wide.weight[0], 24000), 0)
+        vc = FastStreamingVC.__new__(FastStreamingVC)
+        vc.st = {}
+        w = vc._s_ramp(torch.tensor([1.0, 0.0]), 4)  # opens over a frame, closes over half of one
+        self.assertEqual(w.tolist(), [0.25, 0.5, 0.75, 1.0, 0.5, 0.0, 0.0, 0.0])
+        self.assertEqual(vc._s_ramp(torch.tensor([0.0]), 2).tolist(), [0.0, 0.0])  # carries on from the last frame
 
     def test_flat_pitch_keeps_only_steady_voiced_frames(self):
         from causalvc.decoder.train import flat_pitch

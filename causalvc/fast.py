@@ -92,6 +92,33 @@ GUARD_BINS = 15  # +-3 semitones (20-cent bins) around the last pitch
 GUARD_SHARE = 0.35  # stay there when its salience is at least this share of the frame's strongest
 GUARD_MAX = int(os.environ.get("CAUSALVC_OCTAVE_GUARD_MAX", "30"))  # consecutive guarded frames before it lets go
 
+# "s" filter (ADR 0009). The tighter 6 -> 24 kHz filter the app gives v4.5 voices (decoder.filters) stops a high voice's
+# lowest harmonics mirroring into 5.2-6 kHz, but it also takes the "s" there, and no single filter keeps one and stops
+# the other. Mirrored lines come from voiced harmonics, so where the excitation is unvoiced and the input is hissy, the
+# voice's own (trained) filter is faded in instead. Opens over a frame, closes over half of one, and closes a frame
+# early when voicing comes next (the excitation glides into it). CAUSALVC_S_FILTER=0 turns it off.
+S_TREBLE_DB = (0.0, 10.0)  # treble_ratio_frames: closed at or below the first, fully open from the second
+S_VOICING = 0.3  # excitation voicing at or above this: closed (unvoiced: fully open)
+S_FLOOR_DB = (-60.0, -50.0)  # input level (dBFS, 30 ms): closed at or below the first, no limit from the second (room hiss)
+
+
+def filter_alignment(tight: torch.Tensor, wide: torch.Tensor, rate: float, top: float = 4500.0) -> int:
+    """Samples to delay the `wide` minimum-phase filter so a mix with `tight` neither notches nor combs below `top`
+    Hz: the delay whose 50/50 mix loses least, worst case over 500 Hz .. top. Filters in CausalLPF's weight order."""
+    n = 8192
+    ht = torch.fft.rfft(tight.flatten().flip(0).double(), n)
+    hw = torch.fft.rfft(wide.flatten().flip(0).double(), n)
+    f = torch.fft.rfftfreq(n, 1.0 / rate, dtype=torch.float64)
+    band = (f >= 500.0) & (f <= top)
+    best, best_loss = 0, float("inf")
+    for d in range(0, max(tight.shape[-1], wide.shape[-1])):
+        hd = hw * torch.exp(-2j * torch.pi * f * d / rate)
+        mix = (0.5 * (hd + ht)).abs() / (0.5 * (hd.abs() + ht.abs()) + 1e-12)
+        loss = float(-mix[band].min().log())  # the worst bin
+        if loss < best_loss:
+            best, best_loss = d, loss
+    return best
+
 
 def periodicity_frames(buf: torch.Tensor, centres: torch.Tensor, f0: torch.Tensor) -> torch.Tensor:
     """Best normalised correlation of a 3-period window around each centre (samples in buf, 48 kHz) with itself one
@@ -195,6 +222,7 @@ class FastStreamingVC:
         self.late = int(self.dec.source.glide == "next")
         self.rough_repair = os.environ.get("CAUSALVC_ROUGH_REPAIR", "1") not in ("0", "off", "false")
         self.octave_guard = os.environ.get("CAUSALVC_OCTAVE_GUARD", "1") not in ("0", "off", "false")
+        self.s_filter = os.environ.get("CAUSALVC_S_FILTER", "1") not in ("0", "off", "false")
         self.delay = self.base_delay + self.late
         if self.hop100:
             assert self.enc.lookahead <= self.base_delay
@@ -334,6 +362,7 @@ class FastStreamingVC:
             self.breath_white = torch.zeros(1, self.dec.source.aper, BREATH_TAPS - 1, device=d)
         else:
             self.prev_ap = self.pending_ap = self.breath_white = None
+        self.s_align: dict = {}  # "s" filter: delay of the trained filter against the tighter one, per pair
         self.rp = None  # rough-moment repair: the last clean frame's tone, voicing, loudness; frames since; previous rough
         self.og = None  # octave guard: the last frame's pitch and salience bin (0 unvoiced); guarded frames in a row
         self.frames = 0  # 100 Hz frames of input received so far
@@ -355,6 +384,45 @@ class FastStreamingVC:
 
     def _lpf(self, lpf: CausalLPF, x: torch.Tensor, key) -> torch.Tensor:
         return F.conv1d(self._hist(key, x, lpf.pad), lpf.weight, groups=lpf.channels)
+
+    def _s_delay(self, tight: CausalLPF, wide: CausalLPF, rate: int) -> int:
+        """filter_alignment for this pair, worked out once (the filters are fixed until set_ups_filter)."""
+        key = (id(tight), id(wide))
+        if key not in self.s_align:
+            self.s_align[key] = filter_alignment(tight.weight[0].float().cpu(), wide.weight[0].float().cpu(), rate)
+        return self.s_align[key]
+
+    def _s_ramp(self, s_open: torch.Tensor, n: int, key="s.last") -> torch.Tensor:
+        """Per-frame openness [m] -> per-sample weight [m * n]: from the last frame's value, opening over the
+        frame and closing over its first half."""
+        last = self.st.get(key)
+        if last is None:
+            last = s_open.new_zeros(1)
+        before = torch.cat([last, s_open[:-1]])
+        t = torch.arange(1, n + 1, device=s_open.device, dtype=s_open.dtype) / n
+        step = torch.where((s_open > before)[:, None], t[None], (2 * t).clamp(max=1.0)[None])
+        self.st[key] = s_open[-1:]
+        return (before[:, None] + (s_open - before)[:, None] * step).flatten()
+
+    def _s_open(self, buf: torch.Tensor, raw_f0: torch.Tensor, v: torch.Tensor, m: int, D: int, use_v: bool):
+        """Per frame of this block, how far the trained filter may open (see S_TREBLE_DB); with glide="next" for the
+        frames the excitation is rendering (one behind), closed early where the next frame is voiced."""
+        k = torch.arange(m, device=buf.device, dtype=torch.float32)
+        centres = buf.shape[0] - (D + m - k) * FRAME + FRAME // 2
+        tr = treble_ratio_frames(buf, centres)
+        lo, hi = S_TREBLE_DB
+        voicing = (v.clamp(0.0, 1.0) if use_v else torch.ones_like(raw_f0)) * (raw_f0 > 0).float()
+        o = ((tr - lo) / (hi - lo)).clamp(0.0, 1.0) * (1.0 - voicing / S_VOICING).clamp(0.0, 1.0)
+        _, off = _tr_buffers(buf.device)
+        level = 10.0 * torch.log10(buf[(centres.long()[:, None] + off[None]).clamp(0, buf.shape[0] - 1)].pow(2).mean(1) + 1e-12)
+        o = o * ((level - S_FLOOR_DB[0]) / (S_FLOOR_DB[1] - S_FLOOR_DB[0])).clamp(0.0, 1.0)
+        if not self.late:
+            return o
+        pending = self.st.get("s.pending")
+        if pending is None:
+            pending = o.new_zeros(1)
+        self.st["s.pending"] = o[-1:]
+        return torch.minimum(torch.cat([pending, o[:-1]]), o)
 
     def _aa_act(self, act: AntiAliasAct, x: torch.Tensor, key) -> torch.Tensor:
         b, c, t = x.shape
@@ -492,8 +560,10 @@ class FastStreamingVC:
         x = gate_hidden(x, f0[None], loud[None], prev=(hz[..., :1], fz[:, :1], lz[:, :1]), alpha=self.hidden_gate)
         return x
 
-    def _generate(self, h: torch.Tensor, g: torch.Tensor, exc: torch.Tensor, reg: torch.Tensor | None = None) -> torch.Tensor:
-        """hidden [1, D, m] and excitation [1, C, m * FRAME] for the same frames -> waveform [m * FRAME]."""
+    def _generate(self, h: torch.Tensor, g: torch.Tensor, exc: torch.Tensor, reg: torch.Tensor | None = None,
+                  s_open: torch.Tensor | None = None) -> torch.Tensor:
+        """hidden [1, D, m] and excitation [1, C, m * FRAME] for the same frames -> waveform [m * FRAME]. `s_open` [m]
+        (0..1 per frame): how far to open the trained upsampler filter where the app swapped in a tighter one."""
         d = self.dec
         x = self._cconv(d.pre, h, "g.pre") + d.pre_cond(g)[..., None]
         if d.reg_cond is not None and reg is not None:
@@ -510,7 +580,15 @@ class FastStreamingVC:
                 u = self._cconv(up.post_conv, up.upsample_linear(x, z), ("g.upconv", i))
             else:
                 u = up.conv(z)[..., up.stride : z.shape[-1] * up.stride]
-                if up.lpf is not None:
+                wide = getattr(up, "lpf_trained", None) if s_open is not None else None
+                if wide is not None:  # "s" filter: fade to the trained filter where s_open says (S_TREBLE_DB)
+                    tight = self._lpf(up.lpf, u, ("g.uplpf", i))
+                    w = self._lpf(wide, u, ("g.uplpfw", i))
+                    lag = self._s_delay(up.lpf, wide, d.stage_rates[i])
+                    if lag:
+                        w = self._hist(("g.uplpfd", i), w, lag)[..., : w.shape[-1]]
+                    u = torch.lerp(tight, w, self._s_ramp(s_open, u.shape[-1] // s_open.shape[0], ("s.last", i)).to(u.dtype))
+                elif up.lpf is not None:
                     u = self._lpf(up.lpf, u, ("g.uplpf", i))
             if d.exc == "multirate":
                 e_i = d.source.stage_excitation(exc, d.stage_rates[i], d.stage_rem[i]).to(x.dtype)
@@ -857,6 +935,9 @@ class FastStreamingVC:
             )[0]
         if self.rough_repair:
             tn, v = self._rough_repair(buf, raw_f0, m, D, tn, v, loud)
+        s_open = None
+        if self.s_filter and any(getattr(up, "lpf_trained", None) is not None for up in self.dec.ups):
+            s_open = self._s_open(buf, raw_f0, v, m, D, use_v)
         h = self._features(content, f0, loud, g, tn, v if use_v else None)
         if self.late:  # the excitation of a frame needs the next frame's pitch, so the waveform runs one frame behind
             f0_e = torch.cat([self.pending_f0, f0[:-1]])
@@ -893,7 +974,7 @@ class FastStreamingVC:
         if use_ap:
             self.prev_ap = ap[-1:]
             self.breath_white = self.dec.source.last_breath_white
-        return self._generate(h, g, exc, reg=reg)
+        return self._generate(h, g, exc, reg=reg, s_open=s_open)
 
 
 def streaming(decoder: str, pitch: str, device: str = "cuda:0", encoder: str | None = None, level: float | None = None,
