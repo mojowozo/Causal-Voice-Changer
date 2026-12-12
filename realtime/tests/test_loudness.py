@@ -104,6 +104,22 @@ class SummaryTest(unittest.TestCase):
         expected.process(speech_like(10, seed=1)[-RATE * 5 :])
         self.assertAlmostEqual(meter.summary(0.0)["lufs"], expected.summary(0.0)["lufs"], delta=1.0)
 
+    def test_a_stereo_reading_moves_the_loudness_but_not_the_clipping(self):
+        meter = self.meter()
+        for gain in (0.0, 30.0):
+            with self.subTest(gain=gain):
+                mono, stereo = meter.summary(gain, -16.0), meter.summary(gain, -16.0, 3.01)
+                self.assertAlmostEqual(stereo["lufs"] - mono["lufs"], 3.0, delta=0.11)
+                self.assertEqual(stereo["over_percent"], mono["over_percent"])
+                after = meter.summary(gain + stereo["adjust_db"], -16.0, 3.01)
+                self.assertEqual(after["verdict"], "good")
+                self.assertAlmostEqual(after["lufs"], -16.0, delta=1.0)
+
+    def test_channel_offset(self):
+        self.assertEqual(loudness.channel_offset_db(1), 0.0)
+        self.assertAlmostEqual(loudness.channel_offset_db(2), 3.0103, places=3)
+        self.assertAlmostEqual(loudness.channel_offset_db(6), 3.0103, places=3)  # a stereo meter counts two
+
     def test_reset_forgets_everything(self):
         meter = self.meter()
         meter.reset()
@@ -165,6 +181,18 @@ class EngineLoudnessTest(unittest.TestCase):
         engine.settings.loudness_target = "streaming"
         streaming = engine.output_loudness()
         self.assertEqual(streaming["target_lufs"], -16.0)
+
+    def test_streaming_reads_the_voice_as_a_stereo_meter_does(self):
+        engine = self.engine()
+        engine.loudness.process(speech_like(8))
+        engine.output_channels, engine.output_selectors = 2, []
+        chat = engine.output_loudness()["lufs"]
+        engine.settings.loudness_target = "streaming"
+        self.assertAlmostEqual(engine.output_loudness()["lufs"] - chat, 3.0, delta=0.11)
+        engine.output_selectors = [3]  # one selected channel: no stereo sum
+        self.assertAlmostEqual(engine.output_loudness()["lufs"], chat, delta=0.01)
+        engine.output_channels, engine.output_selectors = 1, []  # a mono device
+        self.assertAlmostEqual(engine.output_loudness()["lufs"], chat, delta=0.01)
 
     def test_changing_the_input_gain_starts_over(self):
         engine = self.engine()
