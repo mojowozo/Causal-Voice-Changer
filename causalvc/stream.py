@@ -29,7 +29,7 @@ from causalvc.decoder.model import (
     tone,
 )
 from causalvc.infer import load_encoder
-from causalvc.voice import encoder_path
+from causalvc.voice import encoder_path, open_part
 from causalvc.pitch_causal import load_pitch
 
 DELAY = 5  # 100 Hz frames between the newest input and the newest output
@@ -373,7 +373,7 @@ class StreamingVC:
     def __init__(self, decoder: str, pitch: str, device: str = "cuda:0", encoder: str | None = None, window: float = 4.0,
                  level: float | None = None):
         self.level_target = level  # None (default) leaves the input as is; a dB RMS value turns on a slow automatic gain toward it
-        ckpt = torch.load(decoder, map_location="cpu")
+        ckpt = torch.load(open_part(decoder), map_location="cpu")
         self.device, self.speakers = device, ckpt["speakers"]
         self.enc = load_encoder(encoder_path(encoder or ckpt.get("encoder")), device)
         self.pitch = load_pitch(pitch, device)

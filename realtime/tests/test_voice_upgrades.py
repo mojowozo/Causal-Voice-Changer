@@ -193,7 +193,7 @@ class EngineUpgradeTest(ModelFolders):
 
         with mock.patch.object(upgrades, "training_audio", return_value=None), \
              mock.patch.object(upgrades, "update_voice", side_effect=fake), \
-             mock.patch.object(voice_files, "cache_folder", return_value=self.root / "cache" / "voices"):
+             mock.patch.object(voice_files, "backup_folder", return_value=self.root / "cache" / "voice-backups"):
             engine.update_voice("Kira")  # no recordings here: estimated from the voice (audio None)
             self.assertTrue(given.wait(5))
         self.assertEqual(audios, [None])
@@ -224,7 +224,7 @@ class EngineUpgradeTest(ModelFolders):
             return ["tone_ref"]
 
         with mock.patch.object(upgrades, "update_voice", side_effect=fake), \
-             mock.patch.object(voice_files, "cache_folder", return_value=self.root / "cache" / "voices"):
+             mock.patch.object(voice_files, "backup_folder", return_value=self.root / "cache" / "voice-backups"):
             engine.update_voice("Kira", str(self.root))
             self.assertTrue(done.wait(5))
             for _ in range(100):

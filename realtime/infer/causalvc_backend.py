@@ -60,7 +60,7 @@ class CausalVC:
         if REPOSITORY not in sys.path:  # the causalvc package, when it is not installed in this environment
             sys.path.insert(0, REPOSITORY)
         from causalvc.stream import DELAY
-        from causalvc.voice import load
+        from causalvc.voice import load, open_part
 
         # Paths in the description are looked for beside it first, so a voice folder works wherever it is copied.
         spec = load(model_path)
@@ -81,7 +81,7 @@ class CausalVC:
         # The voice's index (content frames of its own audio), when its file carries one.
         self.has_index = bool(spec.get("index"))
         if self.has_index:
-            self.vc.set_index(torch.load(spec["index"], map_location="cpu")["frames"])
+            self.vc.set_index(torch.load(open_part(spec["index"]), map_location="cpu")["frames"])
         self.key = float(key)
         self.is_antialiased = bool(getattr(getattr(self.vc, "dec", None), "antialias", False))
         # v4.5 voices: a tighter filter on the 6 -> 24 kHz upsampler, so a high voice's lowest harmonics don't mirror

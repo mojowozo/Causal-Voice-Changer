@@ -102,37 +102,57 @@ class InstallTest(unittest.TestCase):
         self.assertEqual([p.name for p in self.models.iterdir()], ["Bass.cvc"])
 
 
-class CacheTest(unittest.TestCase):
-    """A .cvc is loaded through a cache outside the project, which cleans up after itself."""
+class LoadTest(unittest.TestCase):
+    """A .cvc is read where it is: nothing unpacked to disk, so no folder grows with every voice loaded."""
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.cache = self.root / "cache"
-        patcher = mock.patch.object(voice_files, "cache_folder", return_value=self.cache)
+        self.data = self.root / "data"
+        patcher = mock.patch.object(voice_files, "data_folder", return_value=self.data)
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_renamed_replaced_and_deleted_files_leave_no_cache_behind(self):
-        alto = make_cvc(self.root / "Alto.cvc")
-        first = voice_files.cached(alto).parent
-        self.assertTrue((first / "decoder.pt").is_file())
-        self.assertEqual(voice_files.cached(alto).parent, first)  # unpacked once
+    def test_a_voice_file_loads_from_itself(self):
+        alto = make_cvc(self.root / "Alto.cvc", decoder=b"weights")
+        spec = voice_files.load(alto)
+        self.assertEqual(spec["speaker"], "Alto")
+        self.assertEqual(spec["decoder"], f"{alto}!/decoder.pt")
+        self.assertEqual(voice_files.open_part(spec["decoder"]).read(), b"weights")
+        self.assertIsNone(spec["encoder"])
+        self.assertIsNone(spec["index"])
+        self.assertTrue(spec["pitch"].endswith("pitch.pt") and "!/" not in spec["pitch"])  # the shared one
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["Alto.cvc"])  # nothing written
+        self.assertFalse(self.data.exists())
+        self.assertEqual(voice_files.open_part("plain/decoder.pt"), "plain/decoder.pt")  # a path stays a path
 
-        make_cvc(self.root / "Alto.cvc", decoder=b"retrained")  # a rebuild of the same checkpoint
-        second = voice_files.cached(alto).parent
-        self.assertNotEqual(second, first)
-        self.assertFalse(first.exists())
+    def test_a_voice_with_its_own_encoder_uses_it_from_the_file(self):
+        path = self.root / "Own.cvc"
+        voice_files.write_cvc(path, "Own", "Own", b"weights")
+        meta = json.loads(zipfile.ZipFile(path).read("voice.json"))
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("voice.json", json.dumps({**meta, "encoder": "encoder.pt"}))
+            archive.writestr("decoder.pt", b"weights")
+            archive.writestr("encoder.pt", b"encoder")
+        spec = voice_files.load(path)
+        self.assertEqual(spec["encoder"], f"{path}!/encoder.pt")
+        self.assertEqual(voice_files.encoder_path(spec["encoder"]), spec["encoder"])
+        self.assertEqual(voice_files.open_part(spec["encoder"]).read(), b"encoder")
 
-        renamed = alto.rename(self.root / "Alto-final.cvc")
-        voice_files.cached(renamed)
-        self.assertFalse(second.exists())
-
-        bass = make_cvc(self.root / "Bass.cvc", speaker="Bass")
-        renamed.unlink()
-        voice_files.cached(bass)
-        self.assertEqual([p.name.split("-")[0] for p in self.cache.iterdir()], ["Bass"])
+    def test_launch_drops_old_unpacked_copies_and_keeps_the_newest_backups(self):
+        old = self.data / "voices" / "Alto-0123456789abcdef"
+        old.mkdir(parents=True)
+        (old / "decoder.pt").write_bytes(b"weights")
+        backups = self.data / "voice-backups"
+        stamps = ["20261201-090000", "20261202-090000", "20261203-090000", "20261204-090000"]
+        for stamp in stamps:
+            (backups / f"Alto-4.5-{stamp}").mkdir(parents=True)
+        (backups / "Bass-20261201-090000").mkdir()
+        voice_files.clean_data_folder()
+        self.assertFalse((self.data / "voices").exists())
+        self.assertEqual(sorted(p.name for p in backups.iterdir()),
+                         ["Alto-4.5-" + s for s in stamps[1:]] + ["Bass-20261201-090000"])
 
 
 class BuildInstallTest(unittest.TestCase):

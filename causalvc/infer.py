@@ -15,7 +15,9 @@ from causalvc.pitch import Rmvpe
 
 
 def load_encoder(path: str, device: str) -> StreamingEncoder:
-    ckpt = torch.load(path, map_location="cpu")
+    from causalvc.voice import open_part
+
+    ckpt = torch.load(open_part(path), map_location="cpu")
     enc = StreamingEncoder(**ckpt["cfg"])
     enc.load_state_dict(ckpt["model"])
     return enc.to(device).eval().requires_grad_(False)
@@ -62,7 +64,9 @@ class CausalVC:
                  index: float = 0.0, index_k: int = 8, manifest: str = "data/eval/manifest.json", hsmooth: int = 0):
         self.hsmooth = hsmooth  # diagnostic: moving average (2k+1 frames) over the decoder's 100 Hz features
         self.index, self.index_k, self.manifest, self.banks = index, index_k, manifest, {}
-        ckpt = torch.load(decoder, map_location="cpu")
+        from causalvc.voice import open_part
+
+        ckpt = torch.load(open_part(decoder), map_location="cpu")
         self.device, self.speakers = device, ckpt["speakers"]
         if encoder == "teacher":  # diagnostic: the non-causal teacher's features instead of the student's
             from causalvc.encoder.train import load_teacher
