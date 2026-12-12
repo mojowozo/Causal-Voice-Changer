@@ -95,7 +95,9 @@ class CausalPitch(nn.Module):
 
 
 def load_pitch(path: str, device: str) -> CausalPitch:
-    ck = torch.load(path, map_location="cpu")
+    from causalvc.voice import open_part
+
+    ck = torch.load(open_part(path), map_location="cpu")
     m = CausalPitch(**ck["cfg"])
     m.load_state_dict(ck["model"])
     return m.to(device).eval().requires_grad_(False)

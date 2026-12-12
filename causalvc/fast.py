@@ -46,7 +46,7 @@ from causalvc.decoder.model import (
 )
 from causalvc.index import lookup
 from causalvc.infer import load_encoder
-from causalvc.voice import encoder_path
+from causalvc.voice import encoder_path, open_part
 from causalvc.pitch_causal import load_pitch
 from causalvc.stream import (
     DELAY,
@@ -197,7 +197,7 @@ class FastStreamingVC:
     def __init__(self, decoder: str, pitch: str, device: str = "cuda:0", encoder: str | None = None, level: float | None = None,
                  graphs: bool = False):
         assert level is None, "the automatic input gain lives in StreamingVC only"
-        ckpt = torch.load(decoder, map_location="cpu")
+        ckpt = torch.load(open_part(decoder), map_location="cpu")
         self.device, self.speakers = device, ckpt["speakers"]
         self.enc = load_encoder(encoder_path(encoder or ckpt.get("encoder")), device)
         self.pitch = load_pitch(pitch, device)
@@ -980,7 +980,7 @@ class FastStreamingVC:
 def streaming(decoder: str, pitch: str, device: str = "cuda:0", encoder: str | None = None, level: float | None = None,
               graphs: bool = False):
     """The fastest runtime that handles this decoder."""
-    cfg = torch.load(decoder, map_location="cpu")["cfg"]
+    cfg = torch.load(open_part(decoder), map_location="cpu")["cfg"]
     plain = (
         not cfg.get("lookahead")
         and set(cfg.get("smooth_in", "")) <= {"c", "p", "h", "g"}

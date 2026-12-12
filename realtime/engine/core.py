@@ -463,7 +463,7 @@ class RealtimeEngine:
             audio = voice_upgrades.training_audio(speaker)  # None: estimated from the voice
         elif not os.path.exists(audio):
             raise EngineError("voice_needs_audio", f"{audio} does not exist.", voice=group.name)
-        backup = voice_files.cache_folder().parent / "voice-backups" / f"{group.name}-{time.strftime('%Y%m%d-%H%M%S')}"
+        backup = voice_files.backup_folder() / f"{group.name}-{time.strftime('%Y%m%d-%H%M%S')}"
         self.voice_update = group.name
         self.status("voice_updating", voice=group.name)
         self.emit_state()
@@ -478,6 +478,10 @@ class RealtimeEngine:
                 result = ("error", {"code": "voice_update_failed", "message": str(error), "voice": group.name})
             else:
                 printt("Updated %s (%s); the old files are in %s", group.name, ", ".join(done) or "nothing to do", backup)
+                try:
+                    voice_files.prune_backups()
+                except OSError as error:  # only housekeeping: the update itself is done
+                    printt("Could not remove old voice backups: %s", error)
                 result = ("status", {"code": "voice_updated", "voice": group.name, "backup": str(backup)})
             self.voice_update_result = result  # tick() reloads the models and reports it, on the command thread
 
@@ -1383,6 +1387,8 @@ class RealtimeEngine:
         ``voice_lock``, so the audio thread never waits for the recording (tens of ms, which used to
         leave that much audio queued for good). A 5 ms crossfade follows on the next block.
         """
+        if getattr(self, "voice_update", None) and model.voice.casefold() == self.voice_update.casefold():
+            raise EngineError("voice_updating", "This voice is being updated; it can be used in a moment.", model=model.name)
         self.status("loading_model" if checkpoint else "switching_model", model=model.name, name=model.name)
         voice = self.build_voice(model, voice_settings=voice_settings) if voice_settings is not None else self.build_voice(model)
         block_frame = self.block_frame

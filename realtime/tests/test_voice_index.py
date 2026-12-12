@@ -75,14 +75,14 @@ class IndexFileTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.addCleanup(self.tmp.cleanup)
 
-    def test_an_index_added_to_a_voice_is_unpacked_and_found(self):
+    def test_an_index_added_to_a_voice_is_found_in_the_file(self):
         cvc = voice_files.write_cvc(self.root / "Alto.cvc", "Alto", "Alto", decoder_bytes(1))
         self.assertIsNone(voice_files.load(cvc)["index"])
         voice_files.replace_member(cvc, voice_files.CVC_INDEX, index_bytes(torch.ones(3, 4)))
         self.assertEqual(voice_files.read_cvc(cvc)["speaker"], "Alto")
         found = voice_files.load(cvc)["index"]
         self.assertIsNotNone(found)
-        self.assertTrue(torch.equal(torch.load(found)["frames"], torch.ones(3, 4)))
+        self.assertTrue(torch.equal(torch.load(voice_files.open_part(found))["frames"], torch.ones(3, 4)))
         # Saving settings into the file keeps the index.
         copy = voice_files.copy_with_settings(cvc, self.root / "Copy.cvc", json.dumps({"pitch": 2}).encode())
         self.assertTrue(torch.equal(frames_in(copy), torch.ones(3, 4)))

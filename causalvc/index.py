@@ -115,7 +115,8 @@ def add_to_cvc(paths, audio, device: str = "cuda:0") -> None:
 
     made = {}
     for path in map(Path, paths):
-        encoder = str(Path(voice.load(path)["encoder"] or voice.encoder_path(None)).resolve())
+        own = voice.load(path)["encoder"]
+        encoder = own if voice.split_part(own) else str(Path(own or voice.encoder_path(None)).resolve())
         if encoder not in made:
             made[encoder] = build(load_encoder(encoder, device), audio, device)
         voice.replace_member(path, voice.CVC_INDEX, made[encoder])

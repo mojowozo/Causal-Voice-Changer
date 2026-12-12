@@ -159,13 +159,15 @@ def write_private_file(path, text):
 
 
 class EngineServer:
-    def __init__(self, address, engine_factory=None, exit_when_idle=None, updater_factory=None):
+    def __init__(self, address, engine_factory=None, exit_when_idle=None, updater_factory=None, clean_on_start=False):
         #: A Unix socket path, or ``tcp:<endpoint file>``.
         self.address = address
         #: The token TCP clients must send first; ``None`` on a Unix socket.
         self.token = None
         self.engine_factory = engine_factory or self.default_engine_factory
         self.exit_when_idle = exit_when_idle
+        #: Clean the per-user data folder once listening (clean_data_folder); off in tests, which must not touch it.
+        self.clean_on_start = clean_on_start
         self.engine = None
         self.init_error = None
         #: Builds the causalvc.update.Updater (given emit) at start; None in tests: no update commands.
@@ -569,6 +571,9 @@ class EngineServer:
         else:
             server = await self.listen_unix()
         self.install_signal_handlers()
+        # Only once listening: a second engine started while one runs exits above and must not touch its files.
+        if self.clean_on_start:
+            threading.Thread(target=clean_data_folder, name="clean-data-folder", daemon=True).start()
         if self.updater_factory is not None:
             try:
                 self.updater = self.updater_factory(self.emit)
@@ -610,6 +615,17 @@ def make_updater(emit):
     return Updater("realtime", emit)
 
 
+def clean_data_folder():
+    """Drop what older versions unpacked outside the project, and old voice backups (in the background: it can
+    be gigabytes)."""
+    try:
+        from tools.model_import import voice_files
+
+        voice_files.clean_data_folder()
+    except Exception as error:  # best effort: never stops the engine
+        print(f"Could not clean the voice data folder: {error}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="CausalVC realtime engine server")
     parser.add_argument(
@@ -624,7 +640,7 @@ def main(argv=None):
         help="Exit after no client has been connected for this long",
     )
     options = parser.parse_args(argv)
-    server = EngineServer(options.socket, exit_when_idle=options.exit_when_idle, updater_factory=make_updater)
+    server = EngineServer(options.socket, exit_when_idle=options.exit_when_idle, updater_factory=make_updater, clean_on_start=True)
     sys.stdout = LogWriter(server, sys.stdout)
     sys.stderr = LogWriter(server, sys.stderr)
     asyncio.run(server.serve())

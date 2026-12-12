@@ -13,7 +13,8 @@ A voice is shared as one file, NAME-10000s.cvc: a zip holding
                                 Index slider (see causalvc.index)
 
 The realtime app uses the file as it is: its voices folder holds one .cvc per
-voice, loaded through a cache outside the project (cached()). Older installs
+voice, read straight from the file (load() names its parts "FILE.cvc!/decoder.pt";
+open_part() reads one into memory). Nothing is unpacked to disk. Older installs
 unpacked each voice into a folder of the same files, the description renamed
 to NAME-10000s.causalvc.json; those still load. Nothing in either names a place
 on the machine that made it, so both work anywhere this project is installed. The two networks every voice shares (the content encoder and the
@@ -97,6 +98,8 @@ def existing(value, *bases: Path) -> Path | None:
 def encoder_path(recorded=None) -> str:
     """The encoder a decoder was trained with if that file is here, else the shared one.
     Checkpoints may record a path from the machine that trained them; that is only a hint."""
+    if split_part(recorded):  # a voice file's own encoder
+        return str(recorded)
     return str(existing(recorded, ROOT) or shared("encoder.pt"))
 
 
@@ -111,16 +114,57 @@ def is_cvc(path) -> bool:
     return str(path).lower().endswith(CVC_SUFFIX)
 
 
+#: Between a .cvc file and one of its members in the paths load() returns: "Alto.cvc!/decoder.pt".
+PART_SEP = "!/"
+
+
+def split_part(value) -> tuple[Path, str] | None:
+    """(the .cvc file, the member) for a path naming a member of a .cvc, else None."""
+    text = str(value) if value is not None else ""
+    if PART_SEP not in text:
+        return None
+    path, member = text.rsplit(PART_SEP, 1)
+    return (Path(path), member) if is_cvc(path) else None
+
+
+def open_part(value):
+    """What torch.load should read for a path load() returned: the path itself, or a .cvc member read into memory."""
+    found = split_part(value)
+    if found is None:
+        return value
+    path, member = found
+    with zipfile.ZipFile(path) as archive:
+        info = archive.getinfo(member)
+        if info.file_size > CVC_MAX_MEMBER_BYTES:
+            raise VoiceFileError(f"{path.name}: {member} is too large to be a voice")
+        return io.BytesIO(archive.read(info))
+
+
 def load(description) -> dict:
     """A voice (.cvc file or description file) -> {"decoder", "pitch", "encoder", "speaker", "runtime", "index"}
-    with real paths ("encoder" and "index" are None when the voice has none of its own).
+    with paths for open_part() ("encoder" and "index" are None when the voice has none of its own).
 
-    A .cvc is unpacked once into a cache folder. Relative paths are looked for
-    beside the description first, then under the project folder the file names
-    (older files), then under this one."""
+    A .cvc's own parts are named inside the file (split_part), not unpacked. A description's relative paths
+    are looked for beside it first, then under the project folder the file names (older files), then under
+    this one."""
     description = Path(description)
     if is_cvc(description):
-        description = cached(description)
+        meta = read_cvc(description)
+        with zipfile.ZipFile(description) as archive:
+            names = set(archive.namelist())
+
+        def own(key):
+            member = CVC_PARTS[key]
+            return f"{description}{PART_SEP}{member}" if meta.get(key) == member and member in names else None
+
+        return {
+            "decoder": f"{description}{PART_SEP}{CVC_DECODER}",
+            "pitch": own("pitch") or str(shared("pitch.pt")),
+            "encoder": own("encoder"),
+            "speaker": meta["speaker"],
+            "runtime": meta.get("runtime"),
+            "index": f"{description}{PART_SEP}{CVC_INDEX}" if CVC_INDEX in names else None,
+        }
     spec, bases, decoder = read_description(description)
     return {
         "decoder": str(decoder),
@@ -136,7 +180,7 @@ def slim_decoder(decoder, speaker: str) -> dict:
     """A decoder checkpoint cut down to `speaker`, so the voices of the base it was built on do not travel with it."""
     import torch
 
-    ck = torch.load(decoder, map_location="cpu")
+    ck = torch.load(open_part(decoder), map_location="cpu")
     index = ck["speakers"].index(speaker)
     generator = dict(ck["generator"])
     generator["speaker.weight"] = generator["speaker.weight"][index : index + 1].clone()
@@ -437,56 +481,43 @@ def _copy_replacing(path, target, member: str, data: bytes | None, compression: 
     return target
 
 
-def cache_folder() -> Path:
+def data_folder() -> Path:
+    """Per-user folder for what the apps keep outside the project (voice backups)."""
     base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
-    return Path(base) / "causalvc" / "voices"
+    return Path(base) / "causalvc"
 
 
-#: In each cache folder: the .cvc it was unpacked from, so it can be dropped when that is gone or changed.
-CACHE_SOURCE = "source.txt"
+def backup_folder() -> Path:
+    return data_folder() / "voice-backups"
 
 
-def cached(path) -> Path:
-    """A .cvc unpacked into the cache (once per version of the file); returns the description's path."""
-    path = Path(path).resolve()
-    stat = path.stat()
-    key = hashlib.sha1(f"{path}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()[:16]
-    name = voice_name(path)
-    folder = cache_folder() / f"{name}-{key}"
-    description = folder / f"{name}.causalvc.json"
-    if not description.is_file():
-        folder.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            unpack(path, folder, name)
-        except FileExistsError:  # unpacked by another process meanwhile
-            pass
-        try:
-            (folder / CACHE_SOURCE).write_text(str(path), encoding="utf-8")
-        except OSError:
-            pass
-        prune_cache(keep=folder)
-    return description
+#: Backups kept per voice (a voice update makes one: the files as they were before it).
+BACKUPS_KEPT = 3
 
 
-def prune_cache(keep: Path | None = None) -> None:
-    """Drop cached voices whose .cvc was deleted, renamed or replaced (a new version is
-    cached under a new key). Best effort: a folder in use elsewhere is left for next time."""
-    root = cache_folder()
-    if not root.is_dir():
+def prune_backups(keep: int = BACKUPS_KEPT) -> None:
+    """Keep only the newest `keep` backups of each voice (folders NAME-YYYYmmdd-HHMMSS). Best effort."""
+    root = backup_folder()
+    try:
+        folders = list(root.iterdir()) if root.is_dir() else []
+    except OSError:
         return
-    for folder in root.iterdir():
-        source = folder / CACHE_SOURCE
-        if folder == keep or not source.is_file():
-            continue
-        try:
-            origin = Path(source.read_text(encoding="utf-8"))
-            stat = origin.stat()
-        except OSError:
-            shutil.rmtree(folder, ignore_errors=True)  # its file is gone
-            continue
-        key = hashlib.sha1(f"{origin}|{stat.st_size}|{stat.st_mtime_ns}".encode()).hexdigest()[:16]
-        if not folder.name.endswith(f"-{key}"):
-            shutil.rmtree(folder, ignore_errors=True)  # an older version of the file
+    groups: dict[str, list[Path]] = {}
+    for folder in folders:
+        parts = folder.name.rsplit("-", 2)
+        if folder.is_dir() and len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+            groups.setdefault(parts[0], []).append(folder)
+    for folders in groups.values():
+        for old in sorted(folders, key=lambda f: f.name.rsplit("-", 2)[1:], reverse=True)[keep:]:
+            shutil.rmtree(old, ignore_errors=True)
+
+
+def clean_data_folder() -> None:
+    """At launch: drop the unpacked copies of voices older versions kept (a folder that only grew: one copy of
+    every version of every voice ever loaded) and all but the newest backups of each voice. Best effort: a file
+    another program still holds stays until next time."""
+    shutil.rmtree(data_folder() / "voices", ignore_errors=True)
+    prune_backups()
 
 
 def pack(path, out=None) -> Path:
