@@ -625,10 +625,6 @@ impl cosmic::Application for App {
         Some(&self.nav)
     }
 
-    fn nav_bar(&self) -> Option<Element<'_, cosmic::Action<Message>>> {
-        crate::vibrancy::nav_bar(&self.nav, &self.core, self.nav_context_menu())
-    }
-
     fn on_nav_select(&mut self, id: nav_bar::Id) -> Task<Message> {
         self.nav.activate(id);
         self.update_title()
