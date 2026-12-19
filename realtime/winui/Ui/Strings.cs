@@ -163,6 +163,7 @@ static class S
     public static string LibraryAttentionRebuilds(int count) => count == 1 ? "1 voice can be rebuilt for better quality." : $"{count} voices can be rebuilt for better quality.";
     public const string LibraryAttentionBody = "Click a voice's badge below for details.";
     public const string LibraryAttentionDismiss = "Dismiss";
+    public const string LibraryDismissAll = "Dismiss all recommendations";
     public const string LibraryUpdateBadge = "Update available";
     public const string LibraryRebuildBadge = "Rebuild recommended";
     public const string LibraryUpgradeTip = "See available improvements";

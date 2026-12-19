@@ -466,6 +466,16 @@ class RealtimeEngine:
         self.save_voice_settings()
         self.emit_state()
 
+    def dismiss_all_upgrades(self):
+        """The Library's "Dismiss all recommendations": every voice stops flagging what it lists now, as if each were
+        dismissed on its own (something new still shows)."""
+        for group in self.voice_groups_by_key.values():
+            ids = self.voice_upgrade_ids(group)
+            if ids:
+                self.voice_settings[group.name] = {**self.voice_settings.get(group.name, {}), "upgrade_dismissed": ids}
+        self.save_voice_settings()
+        self.emit_state()
+
     def update_voice(self, voice, audio=None):
         """Bring every checkpoint of a voice up to date in place (causalvc.upgrades.update_voice), in the
         background: measured from `audio` (a folder or file of the voice's own recordings), else from the

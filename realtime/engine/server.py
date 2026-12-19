@@ -334,6 +334,7 @@ class EngineServer:
             # Runs in the background: "voice_updating", then "voice_updated" (status) or an error event.
             "update_voice": lambda args: engine.update_voice(require(args, "voice", str), args.get("audio")),
             "dismiss_upgrade": lambda args: engine.dismiss_upgrade(require(args, "voice", str)),
+            "dismiss_all_upgrades": lambda args: engine.dismiss_all_upgrades(),
         "acknowledge_upgrades": lambda args: engine.acknowledge_upgrades(),
             "rename_model": lambda args: engine.rename_model(
                 require(args, "name", str), require(args, "new_name", str)

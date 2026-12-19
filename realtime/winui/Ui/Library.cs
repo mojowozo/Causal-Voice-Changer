@@ -145,6 +145,11 @@ public static class Library
         return (upgrades.Count(u => u!.Has("update")), upgrades.Count(u => u!.Has("rebuild")));
     }
 
+    /// Whether any voice shows an update or rebuild badge (the Library then offers to dismiss them all).
+    public static bool AnyBadge(EngineState state) => state.Models
+        .GroupBy(model => VoiceOf(model), StringComparer.OrdinalIgnoreCase)
+        .Any(group => UpgradeModel(group.Key, group.ToList(), state.Settings.ModelName, state.Voices)?.Upgrade?.Shows == true);
+
     /// The voices calling for attention (an update or rebuild not yet acknowledged or dismissed), by name.
     public static List<string> AttentionVoices(EngineState state) => state.Models
         .GroupBy(model => VoiceOf(model), StringComparer.OrdinalIgnoreCase)

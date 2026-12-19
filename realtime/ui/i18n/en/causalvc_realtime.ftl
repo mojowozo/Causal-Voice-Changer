@@ -456,6 +456,7 @@ library-attention-title = { $count ->
    *[other] { $count } voices could be improved
 }
 library-attention-dismiss = Dismiss
+library-dismiss-all = Dismiss all recommendations
 upgrade-estimate = Original recordings weren't found, so brightness will be estimated from the model. Select the recordings for a closer match if you have them.
 upgrade-use-recordings = Use recordings instead…
 upgrade-pick-audio = Choose the folder with this voice's recordings

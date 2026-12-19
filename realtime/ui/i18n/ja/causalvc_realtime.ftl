@@ -427,6 +427,7 @@ error-voice-updating = このボイスは更新中です。まもなく使えま
 page-library-attention = ライブラリ · 更新あり
 library-attention-title = 改善できるボイスが { $count } 件あります
 library-attention-dismiss = 閉じる
+library-dismiss-all = おすすめをすべて非表示
 upgrade-estimate = このボイスの録音がこのコンピューターにないため、明るさはボイス自体から推定します。十分近い値になりますが、録音があればそれを使うとさらに正確です。
 upgrade-use-recordings = 代わりに録音を使う…
 upgrade-pick-audio = このボイスの録音があるフォルダーを選択

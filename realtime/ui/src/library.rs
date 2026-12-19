@@ -229,7 +229,7 @@ pub fn page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     let pair = |first: Element<'a, Message>, second: Element<'a, Message>| -> Element<'a, Message> {
         widget::row::with_children(vec![first, second]).spacing(space.space_xs).align_y(Alignment::Center).into()
     };
-    let toolbar = widget::flex_row(vec![
+    let mut tools: Vec<Element<'a, Message>> = vec![
         widget::search_input(fl!("library-search"), app.library_query.as_str())
             .on_input(Message::LibrarySearch)
             .on_clear(Message::LibrarySearch(String::new()))
@@ -255,10 +255,18 @@ pub fn page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
                 .on_press(Message::AddVoices)
                 .into(),
         ),
-    ])
-    .spacing(space.space_xs)
-    .min_item_width(SEARCH_MIN_WIDTH)
-    .align_items(Alignment::Center);
+    ];
+    if any_badge(state) {
+        tools.push(
+            widget::button::standard(fl!("library-dismiss-all"))
+                .on_press(Message::DismissAllUpgrades)
+                .into(),
+        );
+    }
+    let toolbar = widget::flex_row(tools)
+        .spacing(space.space_xs)
+        .min_item_width(SEARCH_MIN_WIDTH)
+        .align_items(Alignment::Center);
 
     let mut sections: Vec<Element<'a, Message>> = attention_banner(state).into_iter().collect();
     sections.extend([
@@ -389,6 +397,13 @@ pub fn upgrade_model<'a>(voice: &str, checkpoints: &[&'a Model], state: &State) 
 /// entry in the navigation).
 pub fn attention_count(state: &State) -> usize {
     attention_voices(state).len()
+}
+
+/// Whether any voice shows an update or rebuild badge (the Library then offers to dismiss them all).
+pub fn any_badge(state: &State) -> bool {
+    grouped(&state.models, "", false)
+        .iter()
+        .any(|(voice, members)| upgrade_model(voice, members, state).is_some_and(|m| m.upgrade.shows()))
 }
 
 /// The voices calling for attention (an update or rebuild not yet acknowledged or dismissed), by name.

@@ -15,6 +15,8 @@ public sealed class LibraryPage : PageBase
     readonly StackPanel _groups = new() { Spacing = 4 };
     /// Why the Library is flagged in the navigation: which voices could be improved, and where to look.
     readonly InfoBar _attention = new() { Severity = InfoBarSeverity.Warning, IsClosable = false };  // amber, like the badge
+    /// Hides every voice's update and rebuild badge; shown while any voice has one.
+    readonly Button _dismissAll;
     string _rendered = "";
     bool _upgradeOpen;  // one ContentDialog at a time: a second ShowAsync throws
     /// Rows (voice headers and checkpoints) built at first, and added each time the page nears its end, so a
@@ -61,17 +63,23 @@ public sealed class LibraryPage : PageBase
         buttons.Children.Add(Build.Button(S.LibraryCollapseAll, (_, _) => SetAllOpen(false)));
         buttons.Children.Add(Build.Button(S.Reload, (_, _) => Host.Send("reload_models"), "\uE72C"));
         buttons.Children.Add(Build.Button(S.LibraryAdd, async (_, _) => await AddVoices(), "\uE710"));
+        _dismissAll = Build.Button(S.LibraryDismissAll, (_, _) => Host.Send("dismiss_all_upgrades"));
+        _dismissAll.Visibility = Visibility.Collapsed;
+        buttons.Children.Add(_dismissAll);
         Grid.SetColumn(buttons, 2);
         toolbar.Children.Add(buttons);
-        // The buttons go below the search box when they would leave it too little of the line.
-        toolbar.SizeChanged += (_, args) =>
+        // The buttons go below the search box when they would leave it too little of the line (checked again
+        // when they change width, as when "Dismiss all recommendations" comes or goes).
+        void Place()
         {
-            double left = args.NewSize.Width - _sort.ActualWidth - buttons.ActualWidth - 2 * toolbar.ColumnSpacing;
+            double left = toolbar.ActualWidth - _sort.ActualWidth - buttons.ActualWidth - 2 * toolbar.ColumnSpacing;
             bool narrow = left < SearchMinWidth;
             Grid.SetRow(buttons, narrow ? 1 : 0);
             Grid.SetColumn(buttons, narrow ? 0 : 2);
             Grid.SetColumnSpan(buttons, narrow ? 3 : 1);
-        };
+        }
+        toolbar.SizeChanged += (_, _) => Place();
+        buttons.SizeChanged += (_, _) => Place();
 
         _attention.ActionButton = Build.Button(S.LibraryAttentionDismiss, (_, _) => Host.Send("acknowledge_upgrades"));
         Column.Children.Add(_attention);
@@ -113,6 +121,7 @@ public sealed class LibraryPage : PageBase
         if (key == _rendered) return;
         _rendered = key;
 
+        _dismissAll.Visibility = Library.AnyBadge(state) ? Visibility.Visible : Visibility.Collapsed;
         int attention = Library.AttentionCount(state);
         var (updates, rebuilds) = Library.AttentionKinds(state);
         _attention.IsOpen = attention > 0;

@@ -405,6 +405,8 @@ pub enum Message {
     DismissUpgrade(String),
     /// The Library's banner was dismissed: the voices it names stop calling for attention (they keep their badges).
     AcknowledgeUpgrades,
+    /// "Dismiss all recommendations": every voice's badge goes, as if each were dismissed on its own.
+    DismissAllUpgrades,
     /// Periodic animation tick for ballistic meter decay and live control-bar glow.
     AnimTick,
 }
@@ -1100,6 +1102,9 @@ impl cosmic::Application for App {
             }
             Message::AcknowledgeUpgrades => {
                 self.send("acknowledge_upgrades", json!({}));
+            }
+            Message::DismissAllUpgrades => {
+                self.send("dismiss_all_upgrades", json!({}));
             }
             Message::AnimTick => {
                 let running = self.state.as_ref().is_some_and(|s| s.running);

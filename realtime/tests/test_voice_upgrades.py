@@ -206,6 +206,17 @@ class EngineUpgradeTest(ModelFolders):
         self.assertEqual(engine.voice_settings["Kira"]["upgrade_dismissed"], ["tone_ref"])
         self.assertTrue(engine.upgrade_status(engine.models_by_name["Kira-2000s"])["dismissed"])
 
+    def test_dismissing_all_hides_what_every_voice_lists_now(self):
+        engine = self.engine(selected="Bass")
+        engine.emit_state = lambda: None
+        engine.dismiss_all_upgrades()
+        self.assertEqual(engine.voice_settings["Kira"]["upgrade_dismissed"], ["tone_ref"])
+        for name in ("Kira-1000s", "Kira-2000s"):
+            self.assertTrue(engine.upgrade_status(engine.models_by_name[name])["dismissed"])
+        self.assertNotIn("Bass", engine.voice_settings)  # nothing listed: nothing stored
+        engine.voice_settings["Kira"]["upgrade_dismissed"] = ["older_base"]  # listed now: something new still shows
+        self.assertFalse(engine.upgrade_status(engine.models_by_name["Kira-1000s"])["dismissed"])
+
     def test_acknowledging_the_banner_quiets_every_voice_until_something_new_is_listed(self):
         engine = self.engine(selected="Bass")
         engine.emit_state = lambda: None
