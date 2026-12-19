@@ -31,14 +31,25 @@ from causalvc import voice as voice_files
 
 #: The build recipe new voices are made with. Raise it (and add an entry to REBUILDS) when a change to
 #: the base or the build is worth a rebuild of existing voices.
-RECIPE = 2
+RECIPE = 3
 
 #: The recipe from which v4.5 voices high enough to gain from it smooth the decoder's first upsampler
 #: (causalvc.build.up0_box_choice); shown as LESS_GRAIN on older v4.5 voices only, so it has no REBUILDS entry.
 LESS_GRAIN_RECIPE = 2
 
+#: The recipe from which builds match the vowels' breath to how alike the target's cycles are
+#: (causalvc.build --breath-target cycle); a breath-trained voice built without it records the one before.
+CLEANER_HIGHS_RECIPE = 3
+
 #: What a rebuild brings, by the recipe that brought it. Plain words, no numbers.
-REBUILDS: list[dict] = []
+REBUILDS: list[dict] = [
+    {
+        "id": "cleaner_highs",
+        "recipe": CLEANER_HIGHS_RECIPE,
+        "en": "Cleaner highs: a rebuild removes a faint hiss over the voice that can make it sound robotic",
+        "ja": "高音がよりクリアに。作り直すと、声に重なるかすかなノイズが抑えられ、機械的な響きが減ります",
+    },
+]
 
 UPDATES = [
     {

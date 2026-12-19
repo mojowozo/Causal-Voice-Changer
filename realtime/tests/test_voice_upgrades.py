@@ -18,6 +18,7 @@ from tests.test_model_library import ModelFolders
 from tools.model_import import voice_files
 
 CURRENT = {"content_hz": 100, "expressive": True, "tone": 2, "exc": "bandlimit"}
+REBUILDS = upgrades.REBUILDS  # this version's own rebuild entries (StatusTest sets them aside to test the other kinds)
 
 
 def decoder_bytes(cfg=None, tone_ref=None):
@@ -36,6 +37,9 @@ class StatusTest(unittest.TestCase):
         patcher = mock.patch.object(upgrades, "base_arch", return_value=dict(CURRENT))
         patcher.start()
         self.addCleanup(patcher.stop)
+        rebuilds = mock.patch.object(upgrades, "REBUILDS", [])  # see test_this_versions_rebuilds_show_on_older_voices
+        rebuilds.start()
+        self.addCleanup(rebuilds.stop)
 
     def voice(self, name="Kira", build=None, **kw):
         return voice_files.write_cvc(self.root / f"{name}.cvc", name, "Kira", decoder_bytes(**kw), build=build)
@@ -93,6 +97,16 @@ class StatusTest(unittest.TestCase):
             self.assertEqual(upgrades.status(new)["level"], "none")
         with mock.patch.object(upgrades, "REBUILDS", [entry]):  # an entry for a recipe this version doesn't build yet
             self.assertEqual(upgrades.status(old)["level"], "none")
+
+    def test_this_versions_rebuilds_show_on_older_voices(self):
+        with mock.patch.object(upgrades, "REBUILDS", REBUILDS):
+            for name, build in (("Before", {"recipe": upgrades.CLEANER_HIGHS_RECIPE - 1}), ("Untracked", None)):
+                old = upgrades.status(self.voice(name, build=build, tone_ref=[-20.0, -9.0]))
+                self.assertEqual((old["level"], [i["id"] for i in old["items"]]), ("rebuild", ["cleaner_highs"]), name)
+                self.assertTrue(old["items"][0]["en"] and old["items"][0]["ja"])
+            new = upgrades.status(self.voice("New", build=upgrades.build_record(), tone_ref=[-20.0, -9.0]))
+            self.assertEqual(new["level"], "none")
+        self.assertTrue(all(e["recipe"] <= upgrades.RECIPE and e["id"] and e["en"] and e["ja"] for e in REBUILDS))
 
     def test_a_file_that_is_not_a_voice_gains_nothing(self):
         bad = self.root / "Bad.cvc"
@@ -171,7 +185,8 @@ class EngineUpgradeTest(ModelFolders):
         self.addCleanup(patcher.stop)
         (self.root / "Kira").mkdir()
         for step in (1000, 2000):
-            voice_files.write_cvc(self.root / "Kira" / f"Kira-{step}s.cvc", f"Kira-{step}s", "Kira", decoder_bytes())
+            voice_files.write_cvc(self.root / "Kira" / f"Kira-{step}s.cvc", f"Kira-{step}s", "Kira", decoder_bytes(),
+                                  build=upgrades.build_record())  # built today: only the tone update is missing
         store = mock.patch.object(core, "save_voice_settings")
         store.start()
         self.addCleanup(store.stop)
