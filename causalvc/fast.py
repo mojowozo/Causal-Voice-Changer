@@ -26,6 +26,7 @@ import torch
 import torch.nn.functional as F
 import torchaudio
 
+from causalvc.cycle_marks import CycleMarks
 from causalvc.decoder.model import (
     AP_LOOKBACK,
     BREATH_TAPS,
@@ -391,6 +392,14 @@ class FastStreamingVC:
         self.octave_guard = os.environ.get("CAUSALVC_OCTAVE_GUARD", "1") not in ("0", "off", "false")
         self.s_filter = os.environ.get("CAUSALVC_S_FILTER", "1") not in ("0", "off", "false")
         self.delay = self.base_delay + self.late
+        # The input's own cycle-to-cycle timing in the excitation (causalvc.cycle_marks, ADR 0020): marked on the CPU
+        # from each block before it runs, within the stream's delay. CAUSALVC_CYCLE_TIMING=0 turns it off, for tests.
+        self.marks = (
+            CycleMarks(look=self.base_delay * FRAME, behind=self.delay * FRAME)
+            if os.environ.get("CAUSALVC_CYCLE_TIMING", "1") not in ("0", "off", "false")
+            else None
+        )
+        self.mark_f0 = None  # the newest block's input pitch per frame, for the marks' run starts
         if self.hop100:
             assert self.enc.lookahead <= self.base_delay
         else:
@@ -547,6 +556,9 @@ class FastStreamingVC:
 
     @torch.inference_mode()  # the recorded state tensors were made in inference mode
     def reset(self) -> None:
+        if self.marks is not None:
+            self.marks.reset()
+        self._mark_f0_start = None  # first frame of mark_f0 still to hand to the marks
         if self.graph is not None:  # back to the recorded starting state, in place
             for buf, start in zip(self.static, self.snapshot):
                 buf.copy_(start)
@@ -561,6 +573,7 @@ class FastStreamingVC:
         self.st: dict = {}  # per-layer history, created on first use
         self.steps: list[torch.Tensor] = []  # newest encoder outputs [768]; the last is the newest step
         self.phase = torch.zeros(1, dtype=torch.float64, device=d)
+        self.rate_held = torch.ones(1, dtype=torch.float64, device=d)  # the cycle rate the excitation's last sample held
         self.prev_f0 = torch.zeros(1, device=d)
         self.smooth_state = torch.zeros(1, device=d)
         self.curve_state = torch.full((1,), PITCH_CURVE_UNVOICED, device=d)
@@ -1101,7 +1114,8 @@ class FastStreamingVC:
         return [
             self.tail, self.clean_tail, self.gate_tail, self.gate_last,
             self.phase, self.prev_f0, self.smooth_state, self.curve_state, self.tone_state,
-            self.pending_raw_f0, self.pending_f0, self.pending_v, *late, *aper, *rp, *og, *cr, *self.steps,
+            self.pending_raw_f0, self.pending_f0, self.pending_v, *late, *aper, *rp, *og, *cr,
+            *([self.rate_held] if self.marks is not None else []), *self.steps,
             *(self.st[k] for k in self.keys),
         ]
 
@@ -1123,6 +1137,8 @@ class FastStreamingVC:
             self.og, i = tuple(slots[i : i + 3]), i + 3
         if self.cr is not None:
             self.cr, i = tuple(slots[i : i + len(self.cr)]), i + len(self.cr)
+        if self.marks is not None:
+            self.rate_held, i = slots[i], i + 1
         n = len(self.steps)
         self.steps = list(slots[i : i + n])
         for k, t in zip(self.keys, slots[i + n :]):
@@ -1130,7 +1146,7 @@ class FastStreamingVC:
 
     def _step_in_place(self) -> torch.Tensor:
         """One block from `self.inp` (+ optional parallel clean/gate inputs), updating state in place."""
-        out = self._process(self.inp, self.clean_inp, self.gate_inp)
+        out = self._process(self.inp, self.clean_inp, self.gate_inp, rate=self.rate_inp if self.marks is not None else None)
         for old, new in zip(self.static, self._slots()):
             if new is not old:  # in slot order: a slot that moved (the encoder steps) is read before it is overwritten
                 old.copy_(new)
@@ -1164,6 +1180,7 @@ class FastStreamingVC:
                 self.inp = torch.zeros(n, device=self.device)
                 self.clean_inp = torch.zeros(n, device=self.device)
                 self.gate_inp = torch.ones(n // FRAME, device=self.device)
+                self.rate_inp = torch.ones(n, device=self.device)
                 for _ in range(2):
                     self._step_in_place()
                 self._prewarmed_n = n
@@ -1265,6 +1282,12 @@ class FastStreamingVC:
         else:
             self.parallel_clean.zero_()
         self.phase.copy_(other.phase)
+        if self.marks is not None and other.marks is not None:  # the input's cycles, and where the output's stands
+            self.marks.copy_from(other.marks)
+            if other._mark_f0_start is not None and other.mark_f0 is not None:
+                self.marks.add_f0(other._mark_f0_start, other.mark_f0.detach().float().cpu().numpy())
+            self._mark_f0_start = None
+            self.rate_held.copy_(other.rate_held)
         self.tone_state.copy_(other.tone_state)
         if same_pitch:
             self.smooth_state.copy_(other.smooth_state)
@@ -1340,8 +1363,15 @@ class FastStreamingVC:
         """
         use_clean = clean is not None and self.clean_shift > 0
         self.parallel_clean.fill_(1.0 if use_clean else 0.0)
-        if self.graph is not None and block.shape[0] == self.graph_n:
+        if self.graph is not None and block.shape[0] != self.graph_n:  # a different block length: back to block by block
+            self.graph = None
+            self.graph_multistream = False
+            self.reset()
+        rate = self._cycle_rate(block) if self.marks is not None else None
+        if self.graph is not None:
             self.inp.copy_(block)
+            if rate is not None:
+                self.rate_inp.copy_(rate)
             if use_clean:
                 self.clean_inp.copy_(clean)
                 if gate is not None:
@@ -1354,11 +1384,22 @@ class FastStreamingVC:
                 self.graph.replay()
             self.frames += self.graph_n // FRAME
             return self.out.clone()
-        if self.graph is not None:  # a different block length: back to running block by block
-            self.graph = None
-            self.graph_multistream = False
-            self.reset()
-        return self._process(block, clean if use_clean else None, gate if use_clean else None)
+        return self._process(
+            block,
+            clean if use_clean else None,
+            gate if use_clean else None,
+            rate=None if rate is None else rate.to(self.device),
+        )
+
+    def _cycle_rate(self, block: torch.Tensor) -> torch.Tensor:
+        """The excitation's cycle rate for this block (CycleMarks.push), on the CPU. Hands the marks the input pitch the
+        last block measured first: the device has finished it, since the last block's output was read."""
+        if self._mark_f0_start is not None and self.mark_f0 is not None:
+            self.marks.add_f0(self._mark_f0_start, self.mark_f0.detach().float().cpu().numpy())
+        m = block.shape[0] // FRAME
+        rate = self.marks.push(block.detach().to("cpu", torch.float64).numpy())
+        self._mark_f0_start = self.marks.n // FRAME - self.base_delay - m + self.pitch_ahead
+        return torch.from_numpy(rate.astype("float32"))
 
     def _content_frames(self, wav16: torch.Tensor, m: int, D: int, first: int) -> torch.Tensor:
         """Encode new frames and assemble `[m, 768]` content vectors (disjoint from pitch/acoustic state)."""
@@ -1413,14 +1454,18 @@ class FastStreamingVC:
         end_limit: torch.Tensor | None,
         frame_gate: torch.Tensor | None,
         nxt_gate: torch.Tensor | None,
+        rate: torch.Tensor | None = None,
     ):
-        """Pitch, loudness, tone, aperiodicity, rough repair, s_open, and Source excitation (disjoint from encoder)."""
+        """Pitch, loudness, tone, aperiodicity, rough repair, s_open, and Source excitation (disjoint from encoder).
+        `rate` [m * FRAME]: the input's cycle timing for the excitation (CycleMarks), or None for none."""
         new_raw_f0, new_v = self._pitch_with_voicing(wav16[-(self._pitch_lead + 160 * m) :], m)
         p_first = first + self.pitch_ahead
         if p_first < 0:  # before any real frame is final the old runtime's history is silence too
             valid = torch.arange(p_first, p_first + m, device=new_raw_f0.device) >= 0
             new_raw_f0 = torch.where(valid, new_raw_f0, torch.zeros_like(new_raw_f0))
             new_v = torch.where(valid, new_v, torch.zeros_like(new_v))
+        if self.marks is not None:
+            self.mark_f0 = new_raw_f0  # read by the next block's marks (a recorded graph rewrites it in place)
         f0_s, self.smooth_state = smooth_f0(new_raw_f0, self.smooth_state)
         f0_c, self.curve_state = apply_pitch_curve(
             f0_s, self.pitch_lut, self.curve_pivot, self.curve_enabled, self.curve_state
@@ -1535,6 +1580,7 @@ class FastStreamingVC:
             s_open = self._s_open(
                 fbuf, raw_f0, v, m, D, use_v, next_f0=nxt_raw_f0, next_v=nxt_v, end_limit=end_limit
             )
+        rk = {} if rate is None else {"rate": rate[None], "rate_held": self.rate_held}
         if self.late:  # the excitation of a frame needs the next frame's pitch, so the waveform runs one frame behind
             f0_e = torch.cat([self.pending_f0, f0[:-1]])
             v_e = torch.cat([self.pending_v, v[:-1]]) if use_v else None
@@ -1548,6 +1594,7 @@ class FastStreamingVC:
                 ap=None if ap_e is None else ap_e[None],
                 nxt_ap=ap[-1:] if use_ap else None,
                 breath_state=self.breath_white if use_ap else None,
+                **rk,
             )
             self.pending_f0, self.pending_v = f0[-1:], v[-1:]
             if use_ap:
@@ -1563,6 +1610,7 @@ class FastStreamingVC:
                 ap=None if ap is None else ap[None],
                 nxt_ap=nxt_ap if use_ap else None,
                 breath_state=self.breath_white if use_ap else None,
+                **rk,
             )
             reg = self.dec.register_vec(f0[None], v[None] if use_v else None) if self.dec.reg_cond is not None else None
         else:
@@ -1574,9 +1622,12 @@ class FastStreamingVC:
                 ap=None if ap is None else ap[None],
                 prev_ap=self.prev_ap if use_ap else None,
                 breath_state=self.breath_white if use_ap else None,
+                **rk,
             )
             reg = self.dec.register_vec(f0[None], v[None] if use_v else None) if self.dec.reg_cond is not None else None
         self.phase, self.prev_f0 = self.dec.source.last_phase, f0[-1:]
+        if rate is not None:
+            self.rate_held = self.dec.source.last_rate
         if use_ap:
             self.prev_ap = ap[-1:]
             self.breath_white = self.dec.source.last_breath_white
@@ -1587,6 +1638,7 @@ class FastStreamingVC:
         block: torch.Tensor,
         clean: torch.Tensor | None = None,
         gate: torch.Tensor | None = None,
+        rate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         m = block.shape[0] // FRAME
         assert block.shape[0] == m * FRAME and m >= 1 and (self.hop100 or m % 2 == 0)
@@ -1637,7 +1689,7 @@ class FastStreamingVC:
             s1.wait_event(ev_fork)
             with torch.cuda.stream(s1):
                 f0, loud, loud_fast, tn, v, use_v, s_open, exc, reg = self._acoustic_and_excitation(
-                    wav16, fbuf, m, D, first, end_limit, frame_gate, nxt_gate
+                    wav16, fbuf, m, D, first, end_limit, frame_gate, nxt_gate, rate
                 )
                 ev_join.record(s1)
             content = self._content_frames(wav16, m, D, first)
@@ -1645,7 +1697,7 @@ class FastStreamingVC:
         else:
             content = self._content_frames(wav16, m, D, first)
             f0, loud, loud_fast, tn, v, use_v, s_open, exc, reg = self._acoustic_and_excitation(
-                wav16, fbuf, m, D, first, end_limit, frame_gate, nxt_gate
+                wav16, fbuf, m, D, first, end_limit, frame_gate, nxt_gate, rate
             )
         h = self._features(content, f0, loud, g, tn, v if use_v else None, loud_fast=loud_fast)
         if self.late:
