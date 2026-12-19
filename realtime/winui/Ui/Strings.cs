@@ -169,14 +169,14 @@ static class S
     public const string LibraryUpdating = "Updating…";
     public static string UpgradeTitle(string voice) => $"Improvements for {voice}";
     public const string UpgradeUpdateHeading = "Quick update (~1 min, no training)";
-    public const string UpgradeRebuildHeading = "Rebuild for";
+    public const string UpgradeRebuildHeading = "What a rebuild improves";
     public const string UpgradeRebuildHow = "Rebuild this voice in the trainer from its recordings. Your current voice stays intact until replaced.";
     public const string UpgradeUntracked = "This voice was built before the app kept track of builds.";
     public const string UpgradeEstimate = "Original recordings weren't found, so brightness will be estimated from the model. Select the recordings for a closer match if you have them.";
     public const string UpgradeInUse = "Stop converting with this voice to update it.";
     public const string UpgradeUpdateNow = "Update now";
     public const string UpgradeUseRecordings = "Use recordings instead…";
-    public const string UpgradeNotNow = "Not now";
+    public const string UpgradeNotNow = "Dismiss";
     public const string UpgradeDismiss = "Don't show again";
     public const string LibraryRename = "Rename";
     public const string LibraryRenameInUse = "Stop converting to rename this model";
