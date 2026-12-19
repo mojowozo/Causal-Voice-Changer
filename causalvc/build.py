@@ -161,6 +161,14 @@ def resolve_base(value: str) -> Path:
     return path
 
 
+def breath_target_began(run_dir: Path) -> str:
+    """The breath target a half-built voice began with: its run's args.json (ap for one from before the option)."""
+    try:
+        return json.loads((run_dir / "args.json").read_text(encoding="utf-8")).get("breath_target") or "ap"
+    except (OSError, ValueError):
+        return "ap"
+
+
 def checkpoint_info(run_dir: Path) -> tuple[int, dict] | None:
     """Step and decoder options of the run's last checkpoint, or None when there is none to resume."""
     import torch
@@ -289,6 +297,9 @@ def main() -> None:
     ap.add_argument("--base-reg", type=float, default=None, help="L2-SP anchor weight toward base shared layers (default: 25 on expressive bases, else 0)")
     ap.add_argument("--ema", type=float, default=0.0, help="save a moving average of the decoder's weights (the training window uses 0.999); see causalvc.decoder.train")
     ap.add_argument("--bf16", action="store_true", help="train in bfloat16, about 1.5x faster at the same quality (the training window always passes it); see causalvc.decoder.train")
+    ap.add_argument("--breath-target", choices=("ap", "cycle"), default=None, help="what the vowels' breath is matched to "
+                    "(see causalvc.decoder.train --breath-target); default: the base's, else cycle (a half-built voice keeps "
+                    "the one it began with)")
     ap.add_argument("--run", help="run folder name under runs/models (default voice-NAME)")
     ap.add_argument("--app-models", help="a realtime app's models folder to register the voice in (the bundled app's is realtime/models)")
     a = ap.parse_args()
@@ -393,6 +404,11 @@ def main() -> None:
     argv += ["--crossfade"] if base.get("aper") and base.get("crossfade") else []
     argv += ["--steady-breath"] if base.get("aper") and base.get("steady_breath") else []  # else the voice follows the input's breath
     argv += ["--breath-flat", str(base["breath_flat"])] if breathy and base.get("breath_flat") and a.decorr else []
+    # cycle: matched to how alike the target's cycles are, so its pitch wobble isn't read as breath (the old ap
+    # target made voices noisier up top than their own recordings); a half-built voice carries on as it began
+    began = None if resume is None else breath_target_began(run_dir)
+    breath_target = a.breath_target or began or base.get("breath_target") or "cycle"
+    argv += ["--breath-target", breath_target] if breathy and a.decorr and breath_target and breath_target != "ap" else []
     base_reg = (25.0 if base.get("expressive") else 0.0) if a.base_reg is None else a.base_reg
     argv += ["--base-reg", str(base_reg)] if base_reg > 0 else []
     argv += ["--bf16"] if a.bf16 else []

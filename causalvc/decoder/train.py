@@ -622,6 +622,174 @@ def flat_pitch(f0: torch.Tensor, share: float, span: int = 5) -> torch.Tensor:
     return ((lo > 0) & (hi - lo < share * f0.float().clamp_min(1.0))).float()
 
 
+def cycle_parts(wav: torch.Tensor, f0: torch.Tensor, edges: tuple[float, ...], search: float = 0.03, up: int = 4,
+                refine: int = 3, min_hz: float = 100.0, floor: bool = False) -> tuple[torch.Tensor, ...]:
+    """How alike each glottal cycle is to the next, per band, as sums: wav [B, N] at 48 kHz and its pitch
+    f0 [B, T] -> cross, energy of the cycle, energy of the next ([B, T, bands] each; `pooled` turns them into
+    a correlation), [B, T] 1.0 where measured, and with `floor` the correlation that band-limited white noise
+    gets from the same lag search ([B, T, bands]), else None.
+
+    Frame t's first cycle, centred on its pulse (the loudest moment of 1.5-4 kHz), is compared with the next
+    cycle at that cycle's own length: found near 1 / F0 (within `search`) in 0.5-1.5 kHz, then in 1.5-4 kHz,
+    then per band within `refine` samples (on a grid `up` times finer), since a pulse's timing moves the
+    highs most. So the cycle-to-cycle wobble of real pitch (jitter) is followed instead of being read as
+    noise, as `aperiodicity` reads it (jittered clean harmonics: about 1 here; 0.2-0.5 there at 8-16 kHz).
+    Two cycles with the same harmonics and fresh noise correlate by about 1 - the noise share; the lag
+    search lifts that a little (the floor: about 0.15 for noise at 110 Hz, more at high pitch, where a
+    cycle is short), alike for any audio, so compare like with like. The lags are chosen without gradient;
+    the sums carry it. Measured where F0 >= `min_hz`, the 0.5-1.5 kHz match is clear (> 0.5) and two cycles
+    fit in what is left."""
+    b, n = wav.shape
+    t = f0.shape[1]
+    x = wav.float()
+    num, ea, eb = (x.new_zeros(b, t, len(edges) - 1) for _ in range(3))
+    flo = x.new_zeros(b, t, len(edges) - 1) if floor else None
+    seen = x.new_zeros(b, t)
+    w = int(math.ceil(SR / min_hz))  # the longest cycle measured
+    s = w + int(math.ceil(SR / min_hz * (1.0 + search))) + 4  # it and the longest lag searched
+    need = s + w + w // 2 + refine  # a frame's first cycle may start up to 1.5 w in, then needs s more
+    frames = min(t, (n - need) // FRAME + 1) if n >= need else 0
+    if frames <= 0:
+        return num, ea, eb, seen, flo
+    spec = torch.fft.rfft(x, dim=-1)
+    fr = torch.fft.rfftfreq(n, 1.0 / SR, device=x.device)
+
+    def band(lo: float, hi: float, m: int = 1) -> torch.Tensor:
+        keep = ((fr >= lo) & (fr < hi)).to(x.dtype)
+        return torch.fft.irfft(spec * keep, n=n * m, dim=-1) * m  # m > 1: band-limited upsampling
+
+    f = f0[:, :frames].float()
+    p0 = SR / f.clamp_min(1.0)
+    at = torch.arange(frames, device=x.device) * FRAME
+    win = (torch.arange(w, device=x.device) < p0[..., None]).to(x.dtype)  # [B, frames, w]: one cycle
+    nfft = 1 << (s - 1).bit_length()
+    lags = torch.arange(s - w + 1, device=x.device, dtype=torch.float32)
+    k = torch.arange(w * up, device=x.device)
+    with torch.no_grad():
+        mid = band(1500.0, 4000.0).detach()
+        # a cycle centred on its pulse (the first found from half a cycle in, so the cycle fits after the
+        # frame's start), so a cycle that changes length moves only the next pulse, which the lag follows
+        loud = F.avg_pool1d(mid.pow(2)[:, None], 25, 1, 12)[:, 0, w // 2 :].unfold(-1, w, FRAME)[:, :frames]
+        pulse = torch.where(win > 0, loud, torch.full_like(loud, -1.0)).argmax(-1) + w // 2
+        first0 = at[None] + (pulse - (p0 / 2).round().long()).clamp_min(0)  # [B, frames]
+        span = first0[..., None] + torch.arange(s, device=x.device)  # [B, frames, s]
+
+        def lagged(sig: torch.Tensor) -> torch.Tensor:
+            """Normalised correlation of each frame's cycle with the stretch L samples later, for every lag L."""
+            seg = sig.gather(-1, span.flatten(1)).view(b, frames, s)
+            a = seg[..., :w] * win
+            r = torch.fft.irfft(torch.fft.rfft(a, nfft).conj() * torch.fft.rfft(seg, nfft), nfft)[..., : s - w + 1]
+            e = torch.fft.irfft(torch.fft.rfft(win, nfft).conj() * torch.fft.rfft(seg.pow(2), nfft), nfft)[..., : s - w + 1]
+            return r / (a.pow(2).sum(-1, keepdim=True) * e.clamp_min(0.0)).clamp_min(1e-20).sqrt()
+
+        coarse = lagged(band(500.0, 1500.0).detach())
+        near = (lags >= p0[..., None] * (1.0 - search) - 1.0) & (lags <= p0[..., None] * (1.0 + search) + 1.0)
+        first = torch.where(near, coarse, torch.full_like(coarse, -2.0)).max(-1)
+        fine = lagged(mid)
+        close = (lags - first.indices[..., None].float()).abs() <= 3.0
+        lag = torch.where(close, fine, torch.full_like(fine, -2.0)).argmax(-1)  # [B, frames], samples
+        ok = (f >= min_hz) & (first.values > 0.5) & near.any(-1)
+        start = (first0 * up)[..., None] + k  # [B, frames, w * up]
+        keep = (k[None, None].float() < p0[..., None] * up).to(x.dtype)
+        cnt = keep.sum(-1, keepdim=True).clamp_min(1.0)
+        ia = start.flatten(1)
+        steps = torch.arange(-refine * up, refine * up + 1, device=x.device)
+
+    def sums(y: torch.Tensor, shift: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Cross and energies of each frame's cycle in y (upsampled) and the stretch `shift` grid steps later."""
+        ib = (start + shift[..., None]).clamp(0, n * up - 1).flatten(1)
+        av = y.gather(-1, ia).view(b, frames, -1)
+        bv = y.gather(-1, ib).view(b, frames, -1)
+        av = (av - (av * keep).sum(-1, keepdim=True) / cnt) * keep
+        bv = (bv - (bv * keep).sum(-1, keepdim=True) / cnt) * keep
+        return (av * bv).sum(-1), av.pow(2).sum(-1), bv.pow(2).sum(-1)
+
+    def best(y: torch.Tensor) -> torch.Tensor:
+        """The lag (grid steps) within `refine` of the band-wide one where y's cycles match best."""
+        tries = []
+        for d in steps.tolist():
+            c, p, q = sums(y, base + d)
+            tries.append(c / (p * q).clamp_min(1e-24).sqrt())
+        return base + steps[torch.stack(tries, -1).argmax(-1)]
+
+    base = lag * up
+    for j, (lo, hi) in enumerate(zip(edges[:-1], edges[1:])):
+        y = band(lo, hi, up)
+        with torch.no_grad():
+            shift = best(y.detach())
+            if flo is not None:  # the same search on noise of this band: what it finds in nothing
+                white = torch.fft.rfft(torch.randn_like(x), dim=-1) * ((fr >= lo) & (fr < hi)).to(x.dtype)
+                yn = torch.fft.irfft(white, n=n * up, dim=-1)
+                c, p, q = sums(yn, best(yn))
+                flo[:, :frames, j] = c / (p * q).clamp_min(1e-24).sqrt()
+        num[:, :frames, j], ea[:, :frames, j], eb[:, :frames, j] = sums(y, shift)
+    seen[:, :frames] = ok.float()
+    return num, ea, eb, seen, flo
+
+
+def pooled(num: torch.Tensor, ea: torch.Tensor, eb: torch.Tensor, weight: torch.Tensor, span: int = 1) -> torch.Tensor:
+    """Correlation from `cycle_parts` sums, each pooled over `span` frames (weighted by weight [B, T]) before
+    dividing: steadier than averaging per-frame correlations, and louder cycles count for more."""
+    if span > 1:
+        num, ea, eb = (masked_smooth(z, weight, span) for z in (num, ea, eb))
+    return num / (ea * eb).clamp_min(1e-24).sqrt()
+
+
+def cycle_regularity(wav: torch.Tensor, f0: torch.Tensor, edges: tuple[float, ...], **kw) -> tuple[torch.Tensor, torch.Tensor]:
+    """How alike each glottal cycle is to the next, per band (`cycle_parts`): wav [B, N] at 48 kHz and its
+    pitch f0 [B, T] -> (correlation [B, T, bands], [B, T] 1.0 where it was measured)."""
+    num, ea, eb, seen, _ = cycle_parts(wav, f0, edges, **kw)
+    return pooled(num, ea, eb, seen), seen
+
+
+def cycle_edges(from_hz: float, top_hz: float | None = None) -> tuple[float, ...]:
+    """Bands for the cycle match: `breath_edges` with 4-8 kHz split at 6 and 8-16 kHz at 12. In a wide band
+    the louder lower half sets the correlation, so its top half went unmatched (12-16 kHz stayed noisy while
+    8-12 kHz reached the target). Edges above `top_hz` (a band-limited vocoder's Nyquist) are dropped."""
+    edges = set(breath_edges(from_hz))
+    edges |= {c for c in (6000.0, 12000.0) if min(edges) < c < max(edges)}
+    if top_hz is not None:
+        edges = {e for e in edges if e <= top_hz}
+    return tuple(sorted(edges))
+
+
+def cycle_match(fake: torch.Tensor, real: torch.Tensor, f0_fake: torch.Tensor, f0_real: torch.Tensor,
+                weight: torch.Tensor, edges: tuple[float, ...], margin: float, span: int = 5,
+                debias: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """How far the output's cycle-to-cycle regularity is from the target's, either way, per band: fake
+    [B, T * FRAME] with its pitch f0_fake [B, T]; real the same frames and pitch, optionally running on past
+    them (then its last frames, which need a cycle after them, are read too); weight [B, T] the frames that
+    count. Both are measured alike (`cycle_parts`, pooled over `span` frames, on the frames read in both) so
+    the measure's own lean cancels; only a gap beyond `margin` costs (squared). Summed over bands.
+    Also returns the target's own regularity [B, T, bands] (pooled over the frames it was read on; for
+    `breath_penalty`, 1 - it bounds the share of fresh noise asked for; with `debias` the measure's noise
+    floor is taken out first, which asks for more) and the weighted frames it was read on [B, T]."""
+    t = f0_fake.shape[1]
+    with torch.no_grad():
+        nt, at, bt, seen_t, flo = (z[:, :t] if z is not None else None
+                                   for z in cycle_parts(real, f0_real, edges, floor=debias))
+    no, ao, bo, seen_o, _ = cycle_parts(fake, f0_fake, edges)
+    read = weight[:, :t] * seen_t
+    w = read * seen_o
+    rho_t, rho_o = pooled(nt, at, bt, w, span), pooled(no, ao, bo, w, span)
+    gap = torch.relu((rho_o - rho_t).abs() - margin).pow(2)
+    with torch.no_grad():
+        own = pooled(nt, at, bt, read, span)
+        kept = own.clamp(0.0, 1.0)
+        if flo is not None:
+            flo = masked_smooth(flo, read, span).clamp(0.0, 0.9)
+            kept = ((own - flo) / (1.0 - flo)).clamp(0.0, 1.0)
+    return (gap.sum(-1) * w).sum() / w.sum().clamp_min(1.0), kept, read
+
+
+def masked_smooth(x: torch.Tensor, weight: torch.Tensor, span: int = 5) -> torch.Tensor:
+    """x [B, T, C] averaged over `span` frames, each frame weighted by weight [B, T] (frames with none don't count)."""
+    w = weight[..., None].float()
+    num = F.avg_pool1d((x * w).transpose(1, 2), span, 1, span // 2, count_include_pad=False)
+    den = F.avg_pool1d(w.transpose(1, 2), span, 1, span // 2, count_include_pad=False)
+    return (num / den.clamp_min(1e-6)).transpose(1, 2)
+
+
 def breath_penalty(fake: torch.Tensor, again: torch.Tensor, ap_t: torch.Tensor, weight: torch.Tensor,
                    edges: tuple[float, ...]) -> torch.Tensor:
     """How much more regular than the target the output is, per band: fake and again [B, T * FRAME] are the
@@ -840,6 +1008,14 @@ def main(on_save=None) -> None:
                     "two renders of the output glide together; 0 = every vowel")
     ap.add_argument("--breath-cap", type=float, default=0.0, help="with --aper and --decorr: weight of a loss that keeps the "
                     "output no noisier than the target in the --breath-from bands")
+    ap.add_argument("--breath-target", choices=("ap", "cycle"), default="ap", help="with --vowel-breath or --aper: what "
+                    "the vowels' breath is matched to. ap: the target's aperiodicity, which reads cycle-to-cycle pitch "
+                    "wobble as breath (clean harmonics with 1 %% jitter read 0.50 at 4-8 kHz and 0.71 at 8-16 kHz), so "
+                    "voices came out noisier up top than their own recordings; cycle: how alike the target's consecutive "
+                    "glottal cycles are in each band (cycle_regularity): the output, measured alike, is matched to it from both "
+                    "sides within --breath-margin, and asked for at least that share of fresh noise")
+    ap.add_argument("--breath-margin", type=float, default=0.05, help="with --breath-target cycle: how far the output's "
+                    "regularity may sit from the target's, either way, before it costs")
     ap.add_argument("--vowel-breath", action="store_true", help="with --decorr: ask vowels for fresh noise per band from "
                     "--breath-from up, as --aper does, but without breath channels (the spectrogram vocoder shapes its own "
                     "noise channel per bin)")
@@ -1233,11 +1409,28 @@ def main(on_save=None) -> None:
                 # target is there. With (1 - voicing)^2 above, vowels are never asked for fresh noise, and
                 # the spectral losses reward a fixed, clean answer (a buzzy, robotic voice).
                 edges = breath_edges(args.breath_from)
-                ap_t = aperiodicity(wav, f0, edges=edges)[:, lo:hi]  # the target's own, per band
                 vowel = (v_in[:, lo:hi] if v_in is not None else (f0[:, lo:hi] > 0).float()) * audible
                 if args.breath_flat > 0:
                     vowel = vowel * flat_pitch(f0[:, lo:hi], args.breath_flat)
-                loss_vb = breath_penalty(fake[:, 0], again[:, 0], ap_t, vowel, edges)
+                if args.breath_target == "cycle":  # how alike the target's cycles are (jitter isn't breath)
+                    band_limited = gen.spec is not None and gen.spec.sr < 48000
+                    cedges = cycle_edges(args.breath_from, gen.spec.sr / 2 if band_limited else None)
+                    # the target read a few frames past the crop, so its last frames (whose next cycle lies
+                    # beyond it) are measured too, not left to the old target
+                    ext = max(0, min(4, wav.shape[-1] // FRAME - hi, f0_raw.shape[1] - hi))
+                    tgt = wav[:, None, lo * FRAME : (hi + ext) * FRAME]
+                    if band_limited:
+                        tgt = gen.spec.up(gen.spec.down(tgt))[..., : tgt.shape[-1]]
+                    loss_cm, kept, read = cycle_match(fake[:, 0], tgt[:, 0], f0[:, lo:hi], f0_raw[:, lo : hi + ext],
+                                                      vowel, cedges, args.breath_margin)
+                    log["cmatch"] = log.get("cmatch", 0.0) + loss_cm.item() / 100
+                    # vowels it couldn't read in the target (under 100 Hz, creak) keep the old target
+                    ap_old = aperiodicity(wav, f0, edges=cedges)[:, lo:hi]
+                    ap_t = torch.where(read[..., None] > 0, 1.0 - kept, ap_old[:, : kept.shape[1]])
+                    loss_vb = breath_penalty(fake[:, 0], again[:, 0], ap_t, vowel, cedges) + loss_cm
+                else:
+                    ap_t = aperiodicity(wav, f0, edges=edges)[:, lo:hi]  # the target's own, per band
+                    loss_vb = breath_penalty(fake[:, 0], again[:, 0], ap_t, vowel, edges)
                 loss_dc = loss_dc + loss_vb
                 log["vbreath"] = log.get("vbreath", 0.0) + loss_vb.item() / 100
                 if args.breath_cap:
