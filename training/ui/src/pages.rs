@@ -7,6 +7,7 @@ use cosmic::widget::{self, settings};
 use crate::app::{App, Connection, Field, Message, Page, PickTarget};
 use crate::fl;
 use crate::trainer::{Run, State};
+use crate::vibrancy::{self, ControlBarTint};
 
 const NUMBER_WIDTH: f32 = 120.0;
 const PATH_WIDTH: f32 = 320.0;
@@ -43,14 +44,14 @@ fn connection_view(app: &App) -> Element<'_, Message> {
             .push(widget::text::body(fl!("service-retrying")))
             .push(
                 widget::container(widget::text::monotext(reason.as_str()))
-                    .class(cosmic::theme::Container::Card)
+                    .class(vibrancy::card_style())
                     .padding(space.space_s)
                     .max_width(720),
             ),
         _ => widget::column::with_capacity(3)
             .push(widget::progress_bar::circular::Circular::new().size(40.0))
             .push(widget::text::title3(fl!("service-starting")))
-            .push(widget::text::caption(fl!("service-starting-detail"))),
+            .push(vibrancy::caption(fl!("service-starting-detail"))),
     };
     widget::container(column.spacing(space.space_s).align_x(Alignment::Center))
         .center(Length::Fill)
@@ -165,7 +166,7 @@ fn runs_section(app: &App) -> Element<'_, Message> {
     )
     .on_press(Message::ToggleRunsOpen);
 
-    let mut runs = settings::section().add(header);
+    let mut runs = vibrancy::section().add(header);
     if !app.runs_open {
         return runs.into();
     }
@@ -261,12 +262,12 @@ fn runs_section(app: &App) -> Element<'_, Message> {
             );
         } else {
             runs = runs.add(settings::item_row(vec![
-                widget::text::caption(fl!("runs-detail")).into(),
+                vibrancy::caption(fl!("runs-detail")).into(),
             ]));
         }
     } else {
         runs = runs.add(settings::item_row(vec![
-            widget::text::caption(fl!("runs-detail")).into(),
+            vibrancy::caption(fl!("runs-detail")).into(),
         ]));
     }
     runs.into()
@@ -289,8 +290,7 @@ fn voice_page(app: &App) -> Element<'_, Message> {
             .align_y(Alignment::Center),
     );
 
-    let dataset = settings::section()
-        .title(fl!("section-dataset"))
+    let dataset = vibrancy::section_titled(fl!("section-dataset"))
         .add(audio)
         .add(
             settings::item::builder(fl!("voice-name"))
@@ -298,8 +298,7 @@ fn voice_page(app: &App) -> Element<'_, Message> {
                 .control(field(app, Field::Name, &app.name, 240.0)),
         );
 
-    let training = settings::section()
-        .title(fl!("section-training"))
+    let training = vibrancy::section_titled(fl!("section-training"))
         .add(
             settings::item::builder(fl!("steps"))
                 .description(fl!("steps-detail"))
@@ -331,8 +330,7 @@ fn voice_page(app: &App) -> Element<'_, Message> {
                 .toggler(app.restart, Message::Restart),
         );
 
-    let hardware = settings::section()
-        .title(fl!("section-hardware"))
+    let hardware = vibrancy::section_titled(fl!("section-hardware"))
         .add(
             settings::item::builder(fl!("base"))
                 .description(fl!("base-detail"))
@@ -348,7 +346,7 @@ fn voice_page(app: &App) -> Element<'_, Message> {
                 )),
         );
 
-    let mut install = settings::section().title(fl!("section-install")).add(
+    let mut install = vibrancy::section_titled(fl!("section-install")).add(
         settings::item::builder(fl!("install"))
             .description(fl!("install-detail"))
             .toggler(app.install, Message::Install),
@@ -374,13 +372,13 @@ fn voice_page(app: &App) -> Element<'_, Message> {
 
 fn builds_page(app: &App) -> Element<'_, Message> {
     let state = &app.state;
-    let current = settings::section().title(fl!("builds-current")).add(match &state.current {
+    let current = vibrancy::section_titled(fl!("builds-current")).add(match &state.current {
         Some(build) if state.running() => settings::item::builder(build.name.clone())
             .description(phase_text(state))
-            .control(widget::text::caption(fl!("builds-steps", steps = build.steps))),
+            .control(vibrancy::caption(fl!("builds-steps", steps = build.steps))),
         _ => settings::item::builder(fl!("builds-none")).control(widget::Space::new()),
     });
-    let mut queue = settings::section().title(fl!("builds-queue"));
+    let mut queue = vibrancy::section_titled(fl!("builds-queue"));
     if state.queue.is_empty() {
         queue = queue.add(settings::item_row(vec![
             widget::text::body(fl!("builds-queue-empty")).into(),
@@ -433,16 +431,16 @@ fn builds_page(app: &App) -> Element<'_, Message> {
     }
     if !state.queue.is_empty() {
         queue = queue.add(settings::item_row(vec![
-            widget::text::caption(fl!("builds-queue-drag")).into(),
+            vibrancy::caption(fl!("builds-queue-drag")).into(),
         ]));
     }
     let mut sections: Vec<Element<'_, Message>> = vec![current.into(), queue.into()];
     if !state.saved.is_empty() {
-        let mut saved = settings::section().title(fl!("builds-saved"));
+        let mut saved = vibrancy::section_titled(fl!("builds-saved"));
         for build in &state.saved {
             saved = saved.add(
                 settings::item::builder(build.name.clone())
-                    .control(widget::text::caption(fl!("builds-steps", steps = build.steps))),
+                    .control(vibrancy::caption(fl!("builds-steps", steps = build.steps))),
             );
         }
         saved = saved.add(
@@ -463,7 +461,7 @@ fn builds_page(app: &App) -> Element<'_, Message> {
         );
         sections.push(saved.into());
     }
-    sections.push(widget::text::caption(fl!("close-note")).into());
+    sections.push(vibrancy::caption(fl!("close-note")).into());
     settings::view_column(sections).into()
 }
 
@@ -482,7 +480,7 @@ fn log_page(app: &App) -> Element<'_, Message> {
         )
         .push(
             widget::container(widget::scrollable(text).anchor_bottom().height(Length::Fill))
-                .class(cosmic::theme::Container::Card)
+                .class(vibrancy::card_style())
                 .padding(space.space_s)
                 .height(Length::Fill),
         )
@@ -565,7 +563,7 @@ pub fn control_bar(app: &App) -> Element<'_, Message> {
                 state.phase == "training",
                 false,
             ))
-            .push(widget::text::caption(format!(
+            .push(vibrancy::caption(format!(
                 "{} · {}",
                 fl!("progress", step = progress.step, total = progress.total),
                 fl!(
@@ -587,6 +585,15 @@ pub fn control_bar(app: &App) -> Element<'_, Message> {
             .on_press(Message::ResumeQueue)
     });
 
+    let tint = if state.running() {
+        let pulse = 0.25 + 0.35 * (app.shimmer_phase * std::f32::consts::TAU).sin().abs();
+        ControlBarTint::Accent(pulse)
+    } else if finished {
+        ControlBarTint::Success
+    } else {
+        ControlBarTint::Idle
+    };
+
     widget::container(
         widget::row::with_capacity(4)
             .push(primary)
@@ -596,7 +603,7 @@ pub fn control_bar(app: &App) -> Element<'_, Message> {
             .spacing(space.space_s)
             .align_y(Alignment::Center),
     )
-    .class(cosmic::theme::Container::Card)
+    .class(vibrancy::control_bar_style(tint))
     .padding(space.space_s)
     .into()
 }

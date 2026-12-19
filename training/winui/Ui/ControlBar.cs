@@ -27,6 +27,9 @@ public sealed class ControlBar : Grid
     readonly ShimmerProgressBar _progress = new() { Visibility = Visibility.Collapsed };
     readonly ProgressBar _indeterminate = new() { IsIndeterminate = true, Height = 6, MinHeight = 6, Visibility = Visibility.Collapsed };
     readonly TextBlock _times = Build.Caption("");
+    readonly SolidColorBrush _hostBorderBrush = new(Color.FromArgb(140, 96, 165, 250));
+    Border? _hostBorder;
+    Brush? _idleBorderBrush;
 
     public ControlBar(Action start, Action queue, Action stop, Action resume)
     {
@@ -67,6 +70,13 @@ public sealed class ControlBar : Grid
         Children.Add(status);
     }
 
+    /// Attach the outer floating Border so its stroke tints softly while training or finished.
+    public void AttachHost(Border host)
+    {
+        _hostBorder = host;
+        _idleBorderBrush = host.BorderBrush;
+    }
+
     public void Update(TrainerState state)
     {
         _start.Visibility = state.Running ? Visibility.Collapsed : Visibility.Visible;
@@ -80,6 +90,28 @@ public sealed class ControlBar : Grid
         bool starting = state.Phase == "starting" && progress is null;
         bool finished = state.Phase == "finished";
         _doneIcon.Visibility = finished ? Visibility.Visible : Visibility.Collapsed;
+
+        if (_hostBorder is not null)
+        {
+            if (state.Running)
+            {
+                Color accent = ResolveAccentColor();
+                _hostBorderBrush.Color = Color.FromArgb(135, accent.R, accent.G, accent.B);
+                _hostBorder.BorderBrush = _hostBorderBrush;
+                _hostBorder.BorderThickness = new Thickness(1.25);
+            }
+            else if (finished)
+            {
+                _hostBorderBrush.Color = Color.FromArgb(130, 51, 212, 140);
+                _hostBorder.BorderBrush = _hostBorderBrush;
+                _hostBorder.BorderThickness = new Thickness(1.25);
+            }
+            else
+            {
+                _hostBorder.BorderBrush = _idleBorderBrush;
+                _hostBorder.BorderThickness = new Thickness(1);
+            }
+        }
 
         _indeterminate.Visibility = starting ? Visibility.Visible : Visibility.Collapsed;
         bool showBar = progress is not null || finished;
@@ -101,5 +133,14 @@ public sealed class ControlBar : Grid
         _times.Visibility = progress is null ? Visibility.Collapsed : Visibility.Visible;
         if (progress is not null)
             _times.Text = $"{S.Progress(progress.Step, progress.Total)} · {S.ProgressTimes(progress.Elapsed, progress.Remaining, progress.Rate)}";
+    }
+
+    static Color ResolveAccentColor()
+    {
+        if (Application.Current.Resources.TryGetValue("SystemAccentColorLight1", out var res) && res is Color c1)
+            return c1;
+        if (Application.Current.Resources.TryGetValue("SystemAccentColor", out var res2) && res2 is Color c2)
+            return c2;
+        return Color.FromArgb(255, 96, 165, 250);
     }
 }

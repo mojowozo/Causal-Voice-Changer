@@ -6,7 +6,6 @@ using System.Text.Json.Nodes;
 using CausalVC.Training.Trainer;
 using CausalVC.Training.Ui;
 using CausalVC.Training.Ui.Pages;
-using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -30,6 +29,7 @@ public sealed partial class MainWindow : Window, IHost
     readonly AboutPage _aboutPage;
     readonly Updates _updates;
     readonly ControlBar _controlBar;
+    WindowVibrancy? _vibrancy;
     readonly System.Text.StringBuilder _log = new();
     readonly DispatcherQueueTimer _logFlush;
     bool _ready;
@@ -59,6 +59,7 @@ public sealed partial class MainWindow : Window, IHost
             stop: () => Send("stop"),
             resume: () => Send("resume_queue"));
         ControlBarHost.Child = _controlBar;
+        _controlBar.AttachHost(ControlBarHost);
         _controlBar.Update(State);
 
         // Log lines arrive one event each; the text box is refreshed at most 10 times a second.
@@ -96,9 +97,9 @@ public sealed partial class MainWindow : Window, IHost
 
     void SetUpWindow()
     {
-        // Desktop acrylic, as in the voice changer: a blur of whatever is behind the window.
-        if (DesktopAcrylicController.IsSupported()) SystemBackdrop = new DesktopAcrylicBackdrop();
-        else if (MicaController.IsSupported()) SystemBackdrop = new MicaBackdrop();
+        // Vibrant desktop acrylic, as in the voice changer: lower luminosity flattening so colors
+        // behind the window bleed subtly through the blur and into etched navbar pills and labels.
+        _vibrancy = WindowVibrancy.Attach(this, Root, Nav, TitleBarText, ControlBarHost);
 
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);

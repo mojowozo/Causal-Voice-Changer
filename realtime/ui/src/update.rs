@@ -298,8 +298,7 @@ impl Updates {
             _ => fl!("update-status-idle"),
         };
         let current = if known { info.current.clone() } else { String::from("—") };
-        settings::section()
-            .title(fl!("section-updates"))
+        crate::vibrancy::section_titled(fl!("section-updates"))
             .add(settings::item(
                 fl!("update-version"),
                 widget::row::with_capacity(2)

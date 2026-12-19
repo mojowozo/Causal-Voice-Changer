@@ -9,6 +9,7 @@ mod meter;
 mod pages;
 mod pitch_curve;
 mod update;
+mod vibrancy;
 
 use cosmic::app::Settings;
 use cosmic::iced::Size;

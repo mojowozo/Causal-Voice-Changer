@@ -288,7 +288,7 @@ pub fn page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         let header = voice_header(&voice, members.len(), open, state, converting_with);
         budget -= 1;
         if open {
-            let mut section = settings::section().header(header);
+            let mut section = crate::vibrancy::section().header(header);
             for model in members.iter().take(budget) {
                 section = section.add(model_row(model, state, converting_with));
             }
@@ -341,7 +341,7 @@ fn voice_header<'a>(
     let title = widget::button::custom(
         widget::row::with_capacity(2)
             .push(widget::icon::from_name(chevron).size(16))
-            .push(widget::text::heading(fl!("library-voice", voice = voice.to_string(), count = shown)))
+            .push(crate::vibrancy::section_heading(fl!("library-voice", voice = voice.to_string(), count = shown)))
             .spacing(space.space_xs)
             .align_y(Alignment::Center),
     )
@@ -440,7 +440,7 @@ fn attention_banner<'a>(state: &State) -> Option<Element<'a, Message>> {
         widget::container(row)
             .padding(space.space_s)
             .width(Length::Fill)
-            .class(cosmic::theme::Container::Card)
+            .class(crate::vibrancy::card_style())
             .into(),
     )
 }

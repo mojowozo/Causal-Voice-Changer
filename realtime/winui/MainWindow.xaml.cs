@@ -6,7 +6,6 @@ using System.Text.Json.Nodes;
 using CausalVC.Realtime.Engine;
 using CausalVC.Realtime.Ui;
 using CausalVC.Realtime.Ui.Pages;
-using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -41,6 +40,7 @@ public sealed partial class MainWindow : Window, IHost
     readonly LogPage _logPage;
     readonly Updates _updates;
     readonly ControlBar _controlBar;
+    WindowVibrancy? _vibrancy;
     readonly GlobalHotkey _hotkey;
     /// The shortcut text last registered (monitor_hotkey), so state changes re-register only on a change.
     string _hotkeyText = "";
@@ -114,8 +114,9 @@ public sealed partial class MainWindow : Window, IHost
 
     void SetUpWindow()
     {
-        // Desktop acrylic: a blur of whatever is behind the window (Mica only tints by the wallpaper).
-        if (DesktopAcrylicController.IsSupported()) SystemBackdrop = new DesktopAcrylicBackdrop();
+        // Vibrant desktop acrylic: lower luminosity flattening so colors behind the window
+        // bleed subtly through the blur and into etched navbar pills and muted labels.
+        _vibrancy = WindowVibrancy.Attach(this, Root, Nav, TitleBarText, ControlBarHost);
 
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);

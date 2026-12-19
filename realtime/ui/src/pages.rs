@@ -11,6 +11,7 @@ use crate::app::{
 use crate::engine::State;
 use crate::fl;
 use crate::pitch_curve::{self, PitchCurveView};
+use crate::vibrancy::{self, ControlBarTint};
 
 const SLIDER_WIDTH: f32 = 240.0;
 const VALUE_WIDTH: f32 = 72.0;
@@ -82,14 +83,14 @@ fn connection_view(app: &App) -> Element<'_, Message> {
             .push(widget::text::body(fl!("engine-retrying")))
             .push(
                 widget::container(widget::text::monotext(reason.as_str()))
-                    .class(cosmic::theme::Container::Card)
+                    .class(vibrancy::card_style())
                     .padding(space.space_s)
                     .max_width(720),
             ),
         _ => widget::column::with_capacity(4)
             .push(widget::progress_bar::circular::Circular::new().size(40.0))
             .push(widget::text::title3(fl!("engine-starting")))
-            .push(widget::text::caption(fl!("engine-starting-detail"))),
+            .push(vibrancy::caption(fl!("engine-starting-detail"))),
     };
     widget::container(column.spacing(space.space_s).align_x(Alignment::Center))
         .center(Length::Fill)
@@ -257,8 +258,7 @@ fn model_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     let mut sections = Vec::with_capacity(6);
     if state.merge_preview.is_some() {
         sections.push(
-            settings::section()
-                .title(fl!("merge-preview"))
+            vibrancy::section_titled(fl!("merge-preview"))
                 .add(
                     settings::item::builder(fl!("merge-preview-banner-title"))
                         .description(fl!("merge-preview-banner-detail"))
@@ -279,8 +279,7 @@ fn model_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         );
     }
     sections.extend([
-        settings::section()
-            .title(fl!("section-models"))
+        vibrancy::section_titled(fl!("section-models"))
             .add(if state.models.is_empty() {
                 Element::from(widget::text::body(fl!("models-empty")))
             } else {
@@ -305,7 +304,7 @@ fn model_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
             }))
             .add(
                 widget::row::with_capacity(4)
-                    .push(widget::text::caption(files).width(Length::Fill))
+                    .push(vibrancy::caption(files).width(Length::Fill))
                     .push(
                         widget::button::standard(fl!("page-library"))
                             .leading_icon(widget::icon::from_name("view-list-symbolic"))
@@ -321,8 +320,7 @@ fn model_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
             )
             .into(),
         voice_section(app, state),
-        settings::section()
-            .title(fl!("section-levels"))
+        vibrancy::section_titled(fl!("section-levels"))
             .add(slider_item(
                 app,
                 fl!("output-gain"),
@@ -377,8 +375,7 @@ fn voice_section<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         .toggler(settings_.output_lpf, |value| {
             Message::Toggle(Toggle::OutputLpf, value)
         });
-    let mut section = settings::section()
-        .title(fl!("section-voice"))
+    let mut section = vibrancy::section_titled(fl!("section-voice"))
         .add(slider_item(app, fl!("pitch"), Num::Pitch, state, signed(1)))
         .add(slider_item(app, fl!("formant-shift"), Num::FormantShift, state, signed(1)))
         .add(lpf_toggle)
@@ -678,8 +675,7 @@ fn audio_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         .iter()
         .position(|s| *s == settings_.input_source);
 
-    let mut input = settings::section()
-        .title(fl!("section-input"))
+    let mut input = vibrancy::section_titled(fl!("section-input"))
         .add(dropdown_item(
             fl!("input-source"),
             Some(fl!("input-source-detail")),
@@ -729,8 +725,7 @@ fn audio_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         None => Some(0),
         Some(label) => position_of(&app.output_labels, label).map(|i| i + 1),
     };
-    let output = settings::section()
-        .title(fl!("section-output"))
+    let output = vibrancy::section_titled(fl!("section-output"))
         .add(wide_dropdown_item(
             fl!("output-device"),
             fl!("output-device-detail"),
@@ -756,7 +751,7 @@ fn audio_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         output.into(),
         widget::row::with_capacity(4)
             .push(
-                widget::text::caption(format!("{}\n{}", rate, fl!("jack-hint")))
+                vibrancy::caption(format!("{}\n{}", rate, fl!("jack-hint")))
                     .width(Length::Fill),
             )
             .push(
@@ -802,8 +797,7 @@ fn monitor_listen_item<'a>(state: &'a State) -> Element<'a, Message> {
 /// What is done to the sound on its way through: noise reduction on the mic, treble softening on the voice.
 fn cleanup_section<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     let settings_ = &state.settings;
-    let section = settings::section()
-        .title(fl!("section-cleanup"))
+    let section = vibrancy::section_titled(fl!("section-cleanup"))
         .add(slider_item(app, fl!("noise-gate"), Num::NoiseGate, state, |value| {
             if value <= -60.0 {
                 fl!("off")
@@ -892,8 +886,7 @@ fn performance_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> 
     let settings_ = &state.settings;
     let gpu_index = state.gpus.iter().position(|gpu| gpu.id == settings_.gpu);
     page_column(vec![
-        settings::section()
-            .title(fl!("section-buffering"))
+        vibrancy::section_titled(fl!("section-buffering"))
             .add(slider_item(
                 app,
                 fl!("chunk"),
@@ -902,8 +895,7 @@ fn performance_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> 
                 milliseconds,
             ))
             .into(),
-        settings::section()
-            .title(fl!("section-inference"))
+        vibrancy::section_titled(fl!("section-inference"))
             .add(wide_dropdown_item(
                 fl!("gpu"),
                 fl!("gpu-detail"),
@@ -1005,8 +997,7 @@ fn recording_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         _ => String::new(),
     };
     page_column(vec![
-        settings::section()
-            .title(fl!("section-recording"))
+        vibrancy::section_titled(fl!("section-recording"))
             .add(dropdown_item(
                 fl!("recording-mode"),
                 Some(fl!("recording-mode-detail")),
@@ -1017,7 +1008,7 @@ fn recording_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
             .add(settings::item(
                 fl!("save-folder"),
                 widget::row::with_capacity(4)
-                    .push(widget::text::caption(settings_.recording_folder.as_str()))
+                    .push(vibrancy::caption(settings_.recording_folder.as_str()))
                     .push(
                         widget::button::standard(fl!("change"))
                             .on_press(Message::PickRecordingFolder),
@@ -1058,7 +1049,7 @@ fn log_page(app: &App) -> Element<'_, Message> {
                     .anchor_bottom()
                     .height(Length::Fill),
             )
-            .class(cosmic::theme::Container::Card)
+            .class(vibrancy::card_style())
             .padding(space.space_s)
             .height(Length::Fill),
         )
@@ -1101,7 +1092,7 @@ pub fn control_bar<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         .then(|| ((state.settings.noise_gate_db + 60.0) / 60.0).clamp(0.0, 1.0));
     let meter = |label: String, channel: crate::meter::MeterChannel, gate: Option<f32>| {
         widget::row::with_capacity(2)
-            .push(widget::text::caption(label).width(Length::Fixed(32.0)))
+            .push(vibrancy::caption(label).width(Length::Fixed(32.0)))
             .push(crate::meter::meter_view(channel, gate, METER_WIDTH))
             .spacing(space.space_xxs)
             .align_y(Alignment::Center)
@@ -1115,7 +1106,7 @@ pub fn control_bar<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     let dash = || "—".to_string();
     let with_tip = |text: String, tip: String| {
         widget::tooltip(
-            widget::text::caption(text),
+            vibrancy::caption(text),
             widget::text::caption(tip),
             widget::tooltip::Position::Top,
         )
@@ -1163,12 +1154,12 @@ pub fn control_bar<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         .spacing(space.space_s)
         .align_y(Alignment::Center);
 
+    let glow_level = if passthrough {
+        app.meter_bank.input.level.max(app.meter_bank.output.level)
+    } else {
+        app.meter_bank.output.level
+    };
     let bar_content: Element<'_, Message> = if state.running {
-        let glow_level = if passthrough {
-            app.meter_bank.input.level.max(app.meter_bank.output.level)
-        } else {
-            app.meter_bank.output.level
-        };
         widget::column::with_capacity(2)
             .push(crate::meter::live_glow_bar(glow_level, passthrough))
             .push(widget::container(row).padding(space.space_s))
@@ -1177,43 +1168,16 @@ pub fn control_bar<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         widget::container(row).padding(space.space_s).into()
     };
 
-    let card_style = if converting {
-        cosmic::theme::Container::custom(|theme| {
-            let cosmic = theme.cosmic();
-            let accent: cosmic::iced::Color = cosmic.accent_color().into();
-            let bg: cosmic::iced::Color = cosmic.bg_component_color().into();
-            cosmic::iced::widget::container::Style {
-                background: Some(cosmic::iced::Background::Color(bg)),
-                text_color: Some(cosmic.on_bg_color().into()),
-                border: cosmic::iced::Border {
-                    color: cosmic::iced::Color { a: 0.60, ..accent },
-                    width: 1.5,
-                    radius: cosmic.corner_radii.radius_s.into(),
-                },
-                ..Default::default()
-            }
-        })
+    let tint = if converting {
+        ControlBarTint::Accent(glow_level)
     } else if passthrough {
-        cosmic::theme::Container::custom(|theme| {
-            let cosmic = theme.cosmic();
-            let bg: cosmic::iced::Color = cosmic.bg_component_color().into();
-            cosmic::iced::widget::container::Style {
-                background: Some(cosmic::iced::Background::Color(bg)),
-                text_color: Some(cosmic.on_bg_color().into()),
-                border: cosmic::iced::Border {
-                    color: cosmic::iced::Color::from_rgba(0.96, 0.68, 0.15, 0.60),
-                    width: 1.5,
-                    radius: cosmic.corner_radii.radius_s.into(),
-                },
-                ..Default::default()
-            }
-        })
+        ControlBarTint::Amber(glow_level)
     } else {
-        cosmic::theme::Container::Card
+        ControlBarTint::Idle
     };
 
     widget::container(bar_content)
-        .class(card_style)
+        .class(vibrancy::control_bar_style(tint))
         .into()
 }
 
@@ -1314,7 +1278,7 @@ fn merge_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
         .find_map(|(name, _)| name.as_ref())
         .and_then(|name| app.merge_labels.iter().position(|label| label == name))
         .and_then(|index| app.merge_families.get(index));
-    let mut voices = settings::section().title(fl!("merge-voices"));
+    let mut voices = vibrancy::section_titled(fl!("merge-voices"));
     for (slot, (name, strength)) in app.merge_slots.iter().enumerate() {
         let selected = name.as_ref().and_then(|name| app.merge_labels.iter().position(|label| label == name));
         let fits = selected.and_then(|index| app.merge_families.get(index)) == first_family || selected.is_none();
@@ -1385,7 +1349,7 @@ fn merge_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
     } else {
         fl!("merge-preview-detail")
     };
-    let mut preview = settings::section().title(fl!("merge-preview")).add(
+    let mut preview = vibrancy::section_titled(fl!("merge-preview")).add(
         settings::item::builder(fl!("merge-preview"))
             .description(preview_detail)
             .control(preview_btn),
@@ -1399,8 +1363,7 @@ fn merge_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
 
     let problem = merge_problem(app);
     let can_merge = problem.is_none() && !app.merging;
-    let result = settings::section()
-        .title(fl!("merge-result"))
+    let result = vibrancy::section_titled(fl!("merge-result"))
         .add(
             settings::item::builder(fl!("merge-name"))
                 .description(fl!("merge-name-detail"))
@@ -1415,7 +1378,7 @@ fn merge_page<'a>(app: &'a App, state: &'a State) -> Element<'a, Message> {
             widget::button::suggested(if app.merging { fl!("merge-running") } else { fl!("merge-button") })
                 .on_press_maybe(can_merge.then_some(Message::Merge))
                 .into(),
-            widget::text::caption(problem.unwrap_or_default()).into(),
+            vibrancy::caption(problem.unwrap_or_default()).into(),
         ]));
 
     let mut column = vec![

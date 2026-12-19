@@ -8,7 +8,7 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     Title="CausalVC Trainer">
 
-    <Grid>
+    <Grid x:Name="Root">
         <Grid.RowDefinitions>
             <RowDefinition Height="48" />
             <RowDefinition Height="*" />
@@ -20,7 +20,7 @@
                 <ColumnDefinition Width="*" />
             </Grid.ColumnDefinitions>
             <Image x:Name="TitleBarIcon" Width="16" Height="16" VerticalAlignment="Center" />
-            <TextBlock Grid.Column="1" VerticalAlignment="Center"
+            <TextBlock x:Name="TitleBarText" Grid.Column="1" VerticalAlignment="Center"
                        Style="{StaticResource CaptionTextBlockStyle}" Text="CausalVC Trainer" />
         </Grid>
 

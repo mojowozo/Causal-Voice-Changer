@@ -6,6 +6,7 @@ mod pages;
 mod shimmer_bar;
 mod trainer;
 mod update;
+mod vibrancy;
 
 use cosmic::app::Settings;
 use cosmic::iced::Size;

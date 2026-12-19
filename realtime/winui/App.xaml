@@ -9,22 +9,42 @@
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
             </ResourceDictionary.MergedDictionaries>
 
+            <!-- Vibrant brushes tuned live in Ui/Vibrancy.cs from the active theme & system accent. -->
+            <LinearGradientBrush x:Key="VibrantCardBackgroundBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Color="#9E31343C" Offset="0" />
+                <GradientStop Color="#852B2E35" Offset="1" />
+            </LinearGradientBrush>
+            <LinearGradientBrush x:Key="VibrantCardBorderBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Color="#28FFFFFF" Offset="0" />
+                <GradientStop Color="#0EFFFFFF" Offset="1" />
+            </LinearGradientBrush>
+            <SolidColorBrush x:Key="VibrantDividerBrush" Color="#16FFFFFF" />
+            <SolidColorBrush x:Key="VibrantSectionTitleBrush" Color="#E0EDF3FC" />
+            <SolidColorBrush x:Key="VibrantSecondaryTextBrush" Color="#B3E6ECF6" />
+            <AcrylicBrush x:Key="VibrantGlassAcrylicBrush" TintColor="#202329" TintOpacity="0.60"
+                          TintLuminosityOpacity="0.68" FallbackColor="#24272E" />
+            <LinearGradientBrush x:Key="VibrantGlassBorderBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Color="#3DFFFFFF" Offset="0" />
+                <GradientStop Color="#17FFFFFF" Offset="1" />
+            </LinearGradientBrush>
+
             <!-- A card of settings rows (COSMIC's settings section). -->
             <Style x:Key="SettingsCardStyle" TargetType="Border">
-                <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
-                <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                <Setter Property="Background" Value="{StaticResource VibrantCardBackgroundBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource VibrantCardBorderBrush}" />
                 <Setter Property="BorderThickness" Value="1" />
                 <Setter Property="CornerRadius" Value="{StaticResource OverlayCornerRadius}" />
             </Style>
             <Style x:Key="SettingsDividerStyle" TargetType="Border">
                 <Setter Property="Height" Value="1" />
-                <Setter Property="Background" Value="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                <Setter Property="Background" Value="{StaticResource VibrantDividerBrush}" />
             </Style>
             <Style x:Key="SectionTitleStyle" TargetType="TextBlock" BasedOn="{StaticResource BodyStrongTextBlockStyle}">
+                <Setter Property="Foreground" Value="{StaticResource VibrantSectionTitleBrush}" />
                 <Setter Property="Margin" Value="4,16,0,0" />
             </Style>
             <Style x:Key="SecondaryCaptionStyle" TargetType="TextBlock" BasedOn="{StaticResource CaptionTextBlockStyle}">
-                <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Setter Property="Foreground" Value="{StaticResource VibrantSecondaryTextBrush}" />
                 <Setter Property="TextWrapping" Value="Wrap" />
             </Style>
 
@@ -41,17 +61,17 @@
                 <Setter Property="Padding" Value="8" />
             </Style>
 
-            <!-- The control bar floats over the page in in-app acrylic, so pages scroll under it. -->
+            <!-- The control bar floats over the page in vibrant in-app acrylic, so pages scroll under it. -->
             <Style x:Key="ControlBarStyle" TargetType="Border">
-                <Setter Property="Background" Value="{ThemeResource AcrylicInAppFillColorDefaultBrush}" />
-                <Setter Property="BorderBrush" Value="{ThemeResource SurfaceStrokeColorFlyoutBrush}" />
+                <Setter Property="Background" Value="{StaticResource VibrantGlassAcrylicBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource VibrantGlassBorderBrush}" />
                 <Setter Property="BorderThickness" Value="1" />
                 <Setter Property="CornerRadius" Value="{StaticResource OverlayCornerRadius}" />
                 <Setter Property="Padding" Value="12" />
             </Style>
             <Style x:Key="OverlayCardStyle" TargetType="Border">
-                <Setter Property="Background" Value="{ThemeResource AcrylicInAppFillColorDefaultBrush}" />
-                <Setter Property="BorderBrush" Value="{ThemeResource SurfaceStrokeColorFlyoutBrush}" />
+                <Setter Property="Background" Value="{StaticResource VibrantGlassAcrylicBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource VibrantGlassBorderBrush}" />
                 <Setter Property="BorderThickness" Value="1" />
                 <Setter Property="CornerRadius" Value="{StaticResource OverlayCornerRadius}" />
                 <Setter Property="Padding" Value="32" />

@@ -241,7 +241,7 @@ public sealed class ControlBar : Grid
             if (_hostBorder is not null)
             {
                 _hostBorder.BorderBrush = _idleBorderBrush
-                    ?? (Application.Current.Resources.TryGetValue("SurfaceStrokeColorFlyoutBrush", out var brush) ? brush as Brush : null);
+                    ?? (Application.Current.Resources.TryGetValue("VibrantGlassBorderBrush", out var brush) ? brush as Brush : null);
                 _hostBorder.BorderThickness = new Thickness(1);
             }
             return;
