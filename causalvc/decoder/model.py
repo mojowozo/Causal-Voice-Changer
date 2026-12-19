@@ -657,6 +657,7 @@ class Source(nn.Module):
         else:
             self.breath_fir = None
         self.last_phase = None  # phase after the last sample, for the next streamed call
+        self.last_rate = None  # the cycle rate the last sample held (`rate`), for the next streamed call
         self.last_breath_white = None  # tail of white noise for click-free causal FIR streaming breath
         self.n_in = harmonics + 1 + bands + 2 * aper  # channels the decoder's excitation convs read
         self.with_f0 = with_f0  # append per-sample F0 as a last channel, for per-stage band-limiting
@@ -682,6 +683,8 @@ class Source(nn.Module):
         prev_ap: torch.Tensor | None = None,
         nxt_ap: torch.Tensor | None = None,
         breath_state: torch.Tensor | None = None,
+        rate: torch.Tensor | None = None,
+        rate_held: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """`ap` [B, T, aper]: the input's aperiodicity per band (`aperiodicity`); without it the breath
         channels are silent, as in a decoder that has none.
@@ -690,7 +693,10 @@ class Source(nn.Module):
         0..1 blends harmonic amplitude against breath noise smoothly on half-voiced laughs, sighs and fry.
         `prev_ap` / `nxt_ap` [B, aper] ramp `ap` smoothly across block boundaries; `breath_state`
         [B, aper, BREATH_TAPS - 1] switches `breath()` to a stateful causal FIR filterbank for streaming.
-        With `steady_breath` the aperiodicity is ignored: only the fixed-level breath channels sound."""
+        With `steady_breath` the aperiodicity is ignored: only the fixed-level breath channels sound.
+        `rate` [B, N]: the input's own cycle timing (`causalvc.cycle_marks`), a multiplier on the phase increment per
+        sample; each output cycle keeps the value at the sample it starts on (`_held_rate`), and `rate_held` [B]
+        carries the last one across streamed calls. Without it the phase runs exactly as before."""
         if self.steady_breath:
             ap = prev_ap = nxt_ap = None
         f = f0.repeat_interleave(FRAME, dim=1).double()  # [B, N]
@@ -708,7 +714,10 @@ class Source(nn.Module):
             slide = (before[..., None] + (f0 - before)[..., None] * ramp).flatten(1)
             both = ((before > 0) & (f0 > 0)).repeat_interleave(FRAME, dim=1)
             f = torch.where(both, slide, f)
-        phase = torch.cumsum(f / SR, dim=1)
+        inc = f / SR
+        if rate is not None:
+            inc = inc * self._held_rate(inc, phase0, rate, rate_held)
+        phase = torch.cumsum(inc, dim=1)
         if phase0 is not None:
             phase = phase + phase0[:, None]
         self.last_phase = phase[:, -1] % 1.0
@@ -757,6 +766,39 @@ class Source(nn.Module):
         if self.aper:
             out.append(self.breath(ap, voiced, f.shape, level=level, white_hist=breath_state))
         return torch.cat(out + ([f.float()[:, None]] if self.with_f0 else []), dim=1)
+
+    def _held_rate(
+        self, inc: torch.Tensor, phase0: torch.Tensor | None, rate: torch.Tensor, held: torch.Tensor | None
+    ) -> torch.Tensor:
+        """[B, N] float64: `rate` held from each output cycle's first sample (where the phase wraps) to its end, so each
+        output cycle keeps one length, as each input cycle had. The wraps depend on the held rates before them, so this
+        runs one 10 ms frame at a time, carrying the phase and the held rate from frame to frame: the wraps in a frame
+        are found from the phase with the rate held at the frame's start, then again from the phase with that pass's
+        rates (within a frame the two passes agree to a tiny fraction of a cycle, and nothing drifts from frame to
+        frame). The same at any block length; a fixed count of steps, so a recorded graph can hold it. Samples before
+        the first wrap keep `held` (1 without it); unvoiced samples read 1, and so does a cycle starting from silence."""
+        n = inc.shape[1]
+        p = torch.zeros_like(inc[:, :1]) if phase0 is None else phase0[:, None].to(inc.dtype)
+        h = torch.ones_like(inc[:, :1]) if held is None else held[:, None].to(inc.dtype)
+        idx = torch.arange(FRAME, device=inc.device).expand(inc.shape[0], FRAME)
+        none = torch.full_like(idx, -1)
+        outs = []
+        for a in range(0, n, FRAME):
+            fi = inc[:, a : a + FRAME]
+            voiced = fi > 0
+            val = torch.where(voiced, rate[:, a : a + FRAME].to(inc.dtype), torch.ones_like(fi))
+            out = h.expand_as(fi)
+            for _ in range(2):
+                cyc = torch.floor(torch.cumsum(fi * out, dim=1) + p)
+                start = (cyc != torch.cat([torch.floor(p), cyc[:, :-1]], dim=1)) | ~voiced
+                last = torch.where(start, idx[:, : fi.shape[1]], none[:, : fi.shape[1]]).cummax(dim=1).values
+                out = torch.where(last >= 0, val.gather(1, last.clamp_min(0)), h)
+            p = (p + (fi * out).sum(dim=1, keepdim=True)) % 1.0
+            h = out[:, -1:]
+            outs.append(out)
+        out = torch.cat(outs, dim=1)
+        self.last_rate = out[:, -1]
+        return out
 
     @staticmethod
     def _ap_samples(
