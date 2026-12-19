@@ -146,6 +146,15 @@ def up0_box_choice(chosen: int | None, base: dict, resume_cfg: dict | None, pitc
     return up0_box, RECIPE
 
 
+def breath_recipe(recipe: int, breathy: bool, cycle: bool) -> int:
+    """The recipe a voice records, given whether its base trains vowel breath (`breathy`) and whether this build
+    uses the cycle breath target (`cycle`): a breath-trained voice without it (asked for ap, built without
+    --decorr, or carrying on as it began) records the one before, so the app still offers the rebuild."""
+    from causalvc.upgrades import CLEANER_HIGHS_RECIPE
+
+    return min(recipe, CLEANER_HIGHS_RECIPE - 1) if breathy and not cycle else recipe
+
+
 def resolve_base(value: str) -> Path:
     from causalvc.weights import PRETRAINED_BASES, base_folder, ensure_base
 
@@ -409,6 +418,7 @@ def main() -> None:
     began = None if resume is None else breath_target_began(run_dir)
     breath_target = a.breath_target or began or base.get("breath_target") or "cycle"
     argv += ["--breath-target", breath_target] if breathy and a.decorr and breath_target and breath_target != "ap" else []
+    recipe = breath_recipe(recipe, bool(breathy), "--breath-target" in argv)
     base_reg = (25.0 if base.get("expressive") else 0.0) if a.base_reg is None else a.base_reg
     argv += ["--base-reg", str(base_reg)] if base_reg > 0 else []
     argv += ["--bf16"] if a.bf16 else []

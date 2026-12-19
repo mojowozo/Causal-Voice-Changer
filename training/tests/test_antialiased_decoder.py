@@ -603,6 +603,16 @@ class AntiAliasedDecoderTest(unittest.TestCase):
         self.assertEqual(effective_cfg({**cfg, "aa_ups_keep_hz": 5300}), effective_cfg({**cfg, "aa_ups_keep_hz": 5000, "aa_ups_taps": 128}))
         self.assertEqual(effective_cfg({**cfg, "aa_ups_keep_hz": 4800, "aa_ups_taps": 128})["aa_ups_keep_hz"], 4800)
 
+    def test_a_breath_trained_voice_without_the_cycle_target_records_the_recipe_before_it(self):
+        from causalvc import build, upgrades
+
+        now, before = upgrades.RECIPE, upgrades.CLEANER_HIGHS_RECIPE - 1
+        self.assertEqual(build.breath_recipe(now, True, True), now)
+        self.assertEqual(build.breath_recipe(now, True, False), before)  # asked for ap, no --decorr, or carried on as it began
+        self.assertEqual(build.breath_recipe(now, False, False), now)  # a base without vowel breath: a rebuild can't bring it
+        older = upgrades.LESS_GRAIN_RECIPE - 1
+        self.assertEqual(build.breath_recipe(older, True, False), older)  # an older recipe stays the older one
+
     def test_up0_box_follows_the_voices_pitch_and_a_resumed_voice_keeps_its_recipe(self):
         from unittest.mock import patch
 
