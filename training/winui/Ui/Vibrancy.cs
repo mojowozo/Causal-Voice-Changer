@@ -213,14 +213,14 @@ sealed class WindowVibrancy
         Refresh();
 
         _root.ActualThemeChanged += (_, _) => Refresh();
+        // High contrast turning on or off changes the system colors, so this also catches it.
+        // (Not AccessibilitySettings.HighContrastChanged: it never fires in a desktop app, and on
+        // Windows 10 subscribing to it throws "Element not found", so the window never opened.)
         TypedEventHandler<UISettings, object> onColors = (_, _) => _ui.TryEnqueue(Refresh);
-        TypedEventHandler<AccessibilitySettings, object> onContrast = (_, _) => _ui.TryEnqueue(Refresh);
         _uiSettings.ColorValuesChanged += onColors;
-        _accessibility.HighContrastChanged += onContrast;
         window.Closed += (_, _) =>
         {
             _uiSettings.ColorValuesChanged -= onColors;
-            _accessibility.HighContrastChanged -= onContrast;
         };
     }
 
@@ -231,6 +231,13 @@ sealed class WindowVibrancy
         TextBlock titleBarText,
         Border controlBarHost) =>
         new(window, root, nav, titleBarText, controlBarHost);
+
+    /// If even reading the setting fails, the normal look is drawn rather than no window.
+    bool HighContrast()
+    {
+        try { return _accessibility.HighContrast; }
+        catch { return false; }
+    }
 
     bool IsDark() => _root.ActualTheme switch
     {
@@ -271,7 +278,7 @@ sealed class WindowVibrancy
         _backdrop?.Refresh();
 
         var resources = Application.Current.Resources;
-        if (_accessibility.HighContrast)
+        if (HighContrast())
         {
             ClearNavResources();
             Color windowBg = VibrantDesktopBackdrop.SafeGetColor(_uiSettings, UIColorType.Background, Color.FromArgb(255, 0, 0, 0));
