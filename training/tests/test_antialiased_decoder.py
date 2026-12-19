@@ -280,6 +280,23 @@ class AntiAliasedDecoderTest(unittest.TestCase):
             self.assertIn("--init", run("--restart"))
             self.assertNotIn("--up0-box", captured["argv"])  # v4 stays as it was
 
+            # new voices take the cycle breath target; asked for ap, without --decorr, or carrying on from a voice that
+            # began with ap, they don't
+            new = run("--restart", "--decorr", "10")
+            self.assertEqual(new[new.index("--breath-target") + 1], "cycle")
+            self.assertNotIn("--breath-target", run("--restart", "--decorr", "10", "--breath-target", "ap"))
+            self.assertNotIn("--breath-target", run("--restart"))
+            with patch.object(build, "breath_target_began", return_value="ap") as began:
+                self.assertNotIn("--breath-target", run("--decorr", "10", resume=(100, {})))
+                self.assertTrue(began.called)
+            with patch.object(build, "breath_target_began", return_value="cycle"):
+                kept = run("--decorr", "10", resume=(100, {}))
+                self.assertEqual(kept[kept.index("--breath-target") + 1], "cycle")
+            with tempfile.TemporaryDirectory() as old_run:
+                self.assertEqual(build.breath_target_began(Path(old_run)), "ap")  # no args.json: from before the option
+                (Path(old_run) / "args.json").write_text(json.dumps({"breath_target": "cycle"}))
+                self.assertEqual(build.breath_target_began(Path(old_run)), "cycle")
+
     def test_aa_filter_3_oversamples_pre_upsampler_snakes_and_takes_a_v5_base(self):
         from causalvc.decoder.train import own_key
 
@@ -352,6 +369,94 @@ class AntiAliasedDecoderTest(unittest.TestCase):
         # frames with no weight do not count, and the target bands come from aperiodicity's own edges
         self.assertEqual(breath_penalty(both, both, ap_t, torch.zeros(2, t), edges).item(), 0.0)
         self.assertEqual(aperiodicity(both, torch.full((2, t), 150.0), edges=edges).shape, (2, t, 4))
+
+    def test_cycle_regularity_follows_jitter_that_aperiodicity_reads_as_breath(self):
+        from causalvc.decoder.model import FRAME, SR, aperiodicity
+        from causalvc.decoder.train import breath_edges, cycle_edges, cycle_match, cycle_regularity, masked_smooth
+
+        edges = breath_edges(4000.0)
+        g = torch.Generator().manual_seed(0)
+        n, t = SR, SR // FRAME
+        f0 = torch.full((1, t), 200.0)
+
+        def voice(jitter: float) -> torch.Tensor:
+            """1 s of a voice: glottal pulses about 200 Hz apart, each 1 % early or late at random (jitter), each
+            ringing through the same resonances up to 13 kHz. Pulses fall between samples (windowed sinc)."""
+            times = ((SR / 200.0) * (1.0 + jitter * torch.randn(260, generator=g, dtype=torch.float64))).cumsum(0)
+            x = torch.zeros(n, dtype=torch.float64)
+            m = torch.arange(-32, 33, dtype=torch.float64)
+            taper = torch.hann_window(65, periodic=False, dtype=torch.float64)
+            for at in times[times < n - 1].tolist():
+                idx = int(at) + m.long()
+                ok = (idx >= 0) & (idx < n)
+                x[idx[ok]] += (torch.sinc(m - (at - int(at))) * taper)[ok]
+            tt = torch.arange(int(0.004 * SR), dtype=torch.float64) / SR
+            ring = sum(torch.exp(-math.pi * bw * tt) * torch.sin(2 * math.pi * fc * tt)
+                       for fc, bw in ((700, 90), (1800, 110), (3000, 160), (4500, 250), (6500, 400), (9500, 600), (13000, 900)))
+            return torch.nn.functional.conv1d(x[None, None], ring.flip(0)[None, None], padding=len(ring) - 1)[0, :, :n].float()
+
+        def in_band(x: torch.Tensor, lo: float, hi: float) -> torch.Tensor:
+            spec = torch.fft.rfft(x, dim=-1)
+            fr = torch.fft.rfftfreq(x.shape[-1], 1.0 / SR)
+            return torch.fft.irfft(spec * ((fr >= lo) & (fr < hi)), n=x.shape[-1], dim=-1)
+
+        clean = voice(0.01)
+        rho, seen = cycle_regularity(clean, f0, edges)
+        on = seen[0] > 0
+        self.assertGreater(on.sum().item(), 0.8 * t)  # every frame but the last few (no next cycle in the clip)
+        self.assertGreater(rho[0, on].mean(0).min().item(), 0.8)  # each cycle like the next: jitter isn't breath
+        ap = aperiodicity(clean, f0, edges=edges)[0, 2:-2]
+        self.assertGreater(ap[:, 1].mean().item(), 0.6)  # where the old measure calls the same audio mostly noise
+        # fresh noise of the same power as the harmonics in each band: consecutive cycles correlate by about 0.5
+        noise = torch.randn(1, n, generator=g)
+        half = clean + sum(in_band(noise, lo, hi) * (in_band(clean, lo, hi).norm() / in_band(noise, lo, hi).norm())
+                           for lo, hi in zip(edges[:-1], edges[1:]))
+        rho_h, _ = cycle_regularity(half, f0, edges)
+        for j in range(2):
+            self.assertAlmostEqual(rho_h[0, on, j].mean().item(), 0.45, delta=0.12)
+        # noise alone: low (searching the lag lifts it a little, alike for any audio)
+        rho_n, _ = cycle_regularity(noise + 3.0 * in_band(clean, 0.0, 2000.0), f0, edges)
+        self.assertLess(rho_n[0, on].mean(0).max().item(), 0.3)
+        # too little audio for a window plus a cycle: nothing measured
+        self.assertEqual(cycle_regularity(clean[:, :600], f0[:, :1], edges)[1].sum().item(), 0.0)
+        # smoothing skips frames that weren't measured
+        alt = torch.zeros(1, t, 1)
+        alt[0, ::2] = 1.0
+        self.assertTrue(torch.allclose(masked_smooth(alt, alt[..., 0])[0, 2:-2], torch.ones(t - 4, 1)))
+        # its own bands: 4-8 and 8-16 kHz split, so neither half of a wide band is matched for the other
+        self.assertEqual(cycle_edges(4000.0), (4000.0, 6000.0, 8000.0, 12000.0, 16000.0))
+        self.assertEqual(cycle_edges(1000.0), (1000.0, 2000.0, 4000.0, 6000.0, 8000.0, 12000.0, 16000.0))
+        self.assertEqual(cycle_edges(4000.0, 12000.0), (4000.0, 6000.0, 8000.0, 12000.0))  # a 24 kHz vocoder's top
+        # matched from both sides, and the output's own reading carries the gradient
+        weight = torch.ones(1, t)
+        cedges = cycle_edges(4000.0)
+        same, kept, measured = cycle_match(clean, clean, f0, f0, weight, cedges, 0.05)
+        self.assertEqual(same.item(), 0.0)
+        self.assertEqual(kept.shape, (1, t, 4))
+        self.assertGreater(measured.sum().item(), 0.8 * t)
+        self.assertGreater(kept[0, measured[0] > 0].mean().item(), 0.95)  # clean: all of it repeats
+        noisy = half.clone().requires_grad_(True)
+        too_noisy, _, _ = cycle_match(noisy, clean, f0, f0, weight, cedges, 0.05)
+        too_clean, _, _ = cycle_match(clean, half, f0, f0, weight, cedges, 0.05)
+        self.assertGreater(too_noisy.item(), 0.1)
+        self.assertGreater(too_clean.item(), 0.1)
+        too_noisy.backward()
+        self.assertGreater(noisy.grad.abs().sum().item(), 0.0)
+        # a target running 4 frames past the output: its last frames (next cycle beyond the crop) are read too
+        _, _, read_short = cycle_match(clean[:, : (t - 4) * 480], clean[:, : (t - 4) * 480], f0[:, : t - 4],
+                                       f0[:, : t - 4], weight[:, : t - 4], cedges, 0.05)
+        _, kept_long, read_long = cycle_match(clean[:, : (t - 4) * 480], clean, f0[:, : t - 4], f0,
+                                              weight[:, : t - 4], cedges, 0.05)
+        self.assertEqual(read_long.shape, (1, t - 4))
+        self.assertEqual(read_short[0, -3:].sum().item(), 0.0)
+        self.assertEqual(read_long[0, -3:].sum().item(), 3.0)
+        self.assertGreater(kept_long[0, -3:].mean().item(), 0.9)
+        # with the search's own lean (its reading of pure noise) taken out, half noise keeps about half
+        _, kept_raw, _ = cycle_match(clean, half, f0, f0, weight, cedges, 0.05)
+        _, kept_half, m_half = cycle_match(clean, half, f0, f0, weight, cedges, 0.05, debias=True)
+        on_h = m_half[0] > 0
+        self.assertAlmostEqual(kept_half[0, on_h, 1:].mean().item(), 0.4, delta=0.15)
+        self.assertGreater(kept_raw[0, on_h, 1:].mean().item(), kept_half[0, on_h, 1:].mean().item())
 
     def test_fine_breath_bands_split_1_to_4_khz_and_reach_each_stage_that_can_hold_them(self):
         from causalvc.decoder.model import FRAME, SR, Source
