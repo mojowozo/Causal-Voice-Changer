@@ -318,12 +318,20 @@ def tone_reference(audio, device: str = "cuda:0", seconds: float = 1200.0) -> li
     chunk = 30 * SR
     with torch.no_grad():
         for path in files:
-            info = sf.info(str(path))
+            try:
+                info = sf.info(str(path))
+            except (RuntimeError, OSError):  # not audio soundfile reads (or unreadable): leave it out
+                continue
             step = int(30 * info.samplerate)
             for start in range(0, info.frames, step):
                 if left <= 0:
                     break
-                wav, sr = sf.read(str(path), dtype="float32", start=start, frames=step, always_2d=True)
+                try:
+                    wav, sr = sf.read(str(path), dtype="float32", start=start, frames=step, always_2d=True)
+                except (RuntimeError, OSError):
+                    break
+                if len(wav) < 10 * FRAME:  # a header that promised more than the file holds (truncated, VBR mp3):
+                    break  # an empty read would make resample fail ("cannot reshape tensor of 0 elements")
                 x = torch.from_numpy(wav.mean(1)).to(device)
                 if sr != SR:
                     x = torchaudio.functional.resample(x, sr, SR)
