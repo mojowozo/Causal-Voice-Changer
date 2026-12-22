@@ -303,7 +303,6 @@ def main() -> None:
     ap.add_argument("--decorr", type=float, default=0.0, help="experimental: see causalvc.decoder.train")
     ap.add_argument("--noise-aug", type=float, default=0.0, help="experimental: see causalvc.decoder.train")
     ap.add_argument("--colour-aug", type=float, default=0.0, help="share of inputs given a random microphone colour (the training window uses 0.5); see causalvc.decoder.train")
-    ap.add_argument("--base-reg", type=float, default=None, help="L2-SP anchor weight toward base shared layers (default: 25 on expressive bases, else 0)")
     ap.add_argument("--ema", type=float, default=0.0, help="save a moving average of the decoder's weights (the training window uses 0.999); see causalvc.decoder.train")
     ap.add_argument("--bf16", action="store_true", help="train in bfloat16, about 1.5x faster at the same quality (the training window always passes it); see causalvc.decoder.train")
     ap.add_argument("--breath-target", choices=("ap", "cycle"), default=None, help="what the vowels' breath is matched to "
@@ -419,8 +418,7 @@ def main() -> None:
     breath_target = a.breath_target or began or base.get("breath_target") or "cycle"
     argv += ["--breath-target", breath_target] if breathy and a.decorr and breath_target and breath_target != "ap" else []
     recipe = breath_recipe(recipe, bool(breathy), "--breath-target" in argv)
-    base_reg = (25.0 if base.get("expressive") else 0.0) if a.base_reg is None else a.base_reg
-    argv += ["--base-reg", str(base_reg)] if base_reg > 0 else []
+    argv += ["--weight-decay", "0"] if base.get("expressive") else []  # decay would pull the base's weights toward zero
     argv += ["--bf16"] if a.bf16 else []
     argv += ["--colour-aug", str(a.colour_aug)] if a.colour_aug else []
     argv += ["--s-aug", str(base["s_aug"])] if base.get("s_aug") else []  # else the voice re-learns the input's "s" level

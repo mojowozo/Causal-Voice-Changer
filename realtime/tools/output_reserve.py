@@ -13,6 +13,7 @@ seconds is spare.
 """
 
 import math
+from collections import deque
 
 #: A chunk may come this much later than usual without a gap.
 LATE_SECONDS = 0.004
@@ -24,6 +25,9 @@ WINDOW_SECONDS = 2.0
 LATE_GAP_SECONDS = 0.010
 #: The reserve keeps what late chunks added when they come back within this time; one alone is a stall too.
 RECUR_SECONDS = 60.0
+#: What it kept is given back as far as nothing in this long came late enough to need it: twice the time above, so lateness
+#: that comes back within that time is always seen.
+RELEASE_SECONDS = 2 * RECUR_SECONDS
 #: Gaps this close together are one event.
 EVENT_SECONDS = 1.0
 #: Most that late chunks may add to the reserve (or one period).
@@ -47,6 +51,8 @@ class OutputReserve:
         self._now = [None, 0, 0]  # this window's least spare frames, and its shortest and longest read
         self._counted = 0  # the period this window began with
         self._last = None  # the last whole window's
+        self._history = deque()  # (when it ended, its least spare frames) of the whole windows since the last gap
+        self._gapped = False  # the current window had a gap: its least mixes two levels
 
     def _read(self):
         """(frames queued, when the device last read, [frames missing per gap]), all from one moment."""
@@ -95,6 +101,9 @@ class OutputReserve:
             self._next_window(now)
 
     def _learn(self, now, gaps):
+        if gaps:  # the queue is longer by the gap from here on: levels before it don't compare
+            self._history.clear()
+            self._gapped = True
         longest = max(LATE_GAP_SECONDS * self.rate, 2 * self._period)
         late = sum(gap for gap in gaps if gap <= longest)
         since = None if self._gap_at is None else now - self._gap_at
@@ -110,11 +119,27 @@ class OutputReserve:
             # The device changed its period: its gaps say nothing about late chunks, and what was counted as
             # spare was counted with another period.
             self.learned, self._gap_at, window = self._learned_before, None, None
+            self._history.clear()
+        elif self._gapped:
+            self._gapped = False
+        elif window[0] is not None:
+            self._history.append((now, window[0]))
+            self._release(now)
         if longest:
             self._period = longest
         self._last = window if longest else None
         self._now, self._since, self._counted = [None, 0, 0], now, self._period
         self._learned_before = self.learned
+
+    def _release(self, now):
+        """Give back what was kept for late chunks that stopped coming. The reserve hides them, so no gap says when: but
+        each still shows as a window whose least is lower than the others'. The largest such dip is what is still needed."""
+        history = self._history
+        while now - history[0][0] > RELEASE_SECONDS + WINDOW_SECONDS:
+            history.popleft()
+        if self.learned and now - history[0][0] >= RELEASE_SECONDS:
+            levels = [least for _, least in history]
+            self.learned = min(self.learned, max(levels) - min(levels))
 
     def spare(self):
         """Frames the queue could lose and still cover a late chunk; 0 until a whole window has been seen."""
@@ -128,3 +153,4 @@ class OutputReserve:
         for window in (self._last, self._now):
             if window is not None and window[0] is not None:
                 window[0] -= frames
+        self._history = deque((ended, least - frames) for ended, least in self._history)

@@ -83,6 +83,7 @@ from causalvc import upgrades as voice_upgrades
 from tools import asio as asio_driver
 from tools import hushwire, rnnoise
 from tools.limiter import SAFETY_KNEE, PeakLimiter, soft_clip
+from tools.gpu_wait import GpuWait
 from tools.formant import FormantShifter, DELAY_SECONDS as FORMANT_SHIFTER_DELAY
 from tools.lowpass import OutputLowPass
 from tools.noise_gate import NoiseGate
@@ -2636,6 +2637,7 @@ class RealtimeEngine:
     def finish_block(self, output, start_time):
         """Apply output gain and file volume, update meters, queue the block."""
         settings = self.settings
+        self.__dict__.setdefault("gpu_wait", GpuWait()).wait(output)
         before_gain = output[: self.block_frame].cpu().numpy()
         if self.__dict__.get("_swap_fade_pending") and before_gain.size > 0:
             n = min(SWAP_FADE_SAMPLES, before_gain.shape[0])
