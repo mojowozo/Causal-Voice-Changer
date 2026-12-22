@@ -37,6 +37,28 @@ def audio_files(path) -> list[Path]:
     return sorted(p for p in path.rglob("*") if p.suffix.lower() in AUDIO_SUFFIXES)
 
 
+def audio_pieces(audio, seconds: float):
+    """Yields (samples [N, channels], sample rate) for every `seconds`-long piece of `audio` (a file or folder), in a
+    fixed random order: a measure that stops early has then heard all of the recordings, each by its length, not the
+    start of one long file. Files and pieces that can't be read are left out."""
+    pieces = []
+    for path in audio_files(audio):
+        try:
+            info = sf.info(str(path))
+        except (RuntimeError, OSError):  # not audio soundfile reads (a "._" metadata file, say)
+            continue
+        step = int(seconds * info.samplerate)
+        pieces += [(str(path), start, step) for start in range(0, info.frames, step)]
+    random.Random(0).shuffle(pieces)
+    for path, start, step in pieces:
+        try:
+            wav, sr = sf.read(path, dtype="float32", start=start, frames=step, always_2d=True)
+        except (RuntimeError, OSError):
+            continue
+        if len(wav):  # none: a header that promised more than the file holds (truncated, VBR mp3)
+            yield wav, sr
+
+
 @torch.no_grad()
 def content_frames(enc, files, device, max_frames: int = MAX_FRAMES, seconds: float = 10.0) -> torch.Tensor:
     """[M, C] content frames of the speech in `files` (silence left out), at most `max_frames`,

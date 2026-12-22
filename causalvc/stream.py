@@ -303,50 +303,33 @@ def normalize_tone(
 
 def tone_reference(audio, device: str = "cuda:0", seconds: float = 1200.0) -> list[float] | None:
     """A voice's average tone (brightness, openness; dB) over up to `seconds` of its training `audio` (a file or
-    folder), weighted as normalize_tone weighs frames: the ``tone_ref`` its runtime lifts a microphone toward.
+    folder; from all of it, see audio_pieces), weighted as normalize_tone weighs frames: the ``tone_ref`` its runtime lifts a microphone toward.
     None when the audio holds no voiced speech."""
-    import random
-
-    import soundfile as sf
-
-    from causalvc.index import audio_files
+    from causalvc.index import audio_pieces
     from causalvc.pitch import Rmvpe
 
-    files = audio_files(audio)
-    random.Random(0).shuffle(files)  # a capped measure then spans the whole set
     rmvpe, total, weight, left = Rmvpe(device), torch.zeros(2, dtype=torch.float64), 0.0, int(seconds * SR)
-    chunk = 30 * SR
     with torch.no_grad():
-        for path in files:
-            try:
-                info = sf.info(str(path))
-            except (RuntimeError, OSError):  # not audio soundfile reads (or unreadable): leave it out
+        for wav, sr in audio_pieces(audio, 30.0):
+            if left <= 0:
+                break
+            if len(wav) < 10 * FRAME:
                 continue
-            step = int(30 * info.samplerate)
-            for start in range(0, info.frames, step):
-                if left <= 0:
-                    break
-                try:
-                    wav, sr = sf.read(str(path), dtype="float32", start=start, frames=step, always_2d=True)
-                except (RuntimeError, OSError):
-                    break
-                if len(wav) < 10 * FRAME:  # a header that promised more than the file holds (truncated, VBR mp3):
-                    break  # an empty read would make resample fail ("cannot reshape tensor of 0 elements")
-                x = torch.from_numpy(wav.mean(1)).to(device)
-                if sr != SR:
-                    x = torchaudio.functional.resample(x, sr, SR)
-                x = x[: min(chunk, left)]
-                left -= len(x)
-                n = len(x) // FRAME
-                if n < 10:
-                    continue
-                f0 = rmvpe(torchaudio.functional.resample(x, SR, 16000)[None])[0]
-                n = min(n, f0.shape[0])
-                f0, tn = f0[:n], tone(x[None, : n * FRAME])[0, :n]
-                loud = pitch_sync_loudness(x[None, : n * FRAME], f0[None])[0]
-                w = ((f0 > 0) & (loud > -55.0)).float() * ((loud + 58.0) / 14.0).clamp(0.0, 1.0)
-                total += (tn * w[:, None]).sum(0).double().cpu()
-                weight += float(w.sum())
+            x = torch.from_numpy(wav.mean(1)).to(device)
+            if sr != SR:
+                x = torchaudio.functional.resample(x, sr, SR)
+            x = x[:left]
+            left -= len(x)
+            n = len(x) // FRAME
+            if n < 10:
+                continue
+            f0 = rmvpe(torchaudio.functional.resample(x, SR, 16000)[None])[0]
+            n = min(n, f0.shape[0])
+            f0, tn = f0[:n], tone(x[None, : n * FRAME])[0, :n]
+            loud = pitch_sync_loudness(x[None, : n * FRAME], f0[None])[0]
+            w = ((f0 > 0) & (loud > -55.0)).float() * ((loud + 58.0) / 14.0).clamp(0.0, 1.0)
+            total += (tn * w[:, None]).sum(0).double().cpu()
+            weight += float(w.sum())
     if weight < 100.0:  # about a second of speech
         return None
     return [round(float(v), 2) for v in total / weight]
