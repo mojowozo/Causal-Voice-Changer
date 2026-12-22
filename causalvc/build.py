@@ -64,7 +64,7 @@ UP0_BOX_MIN_HZ = 150.0
 
 
 def voice_pitch(audio: str, device: str, seconds: float = 120.0) -> float | None:
-    """The median pitch (Hz) of the voiced speech in up to `seconds` of the training audio (None: none found, or it
+    """The median pitch (Hz) of the voiced speech in up to `seconds` from all of the training audio (None: none found, or it
     could not be measured; a build goes on either way)."""
     try:
         return _voice_pitch(audio, device, seconds)
@@ -74,37 +74,23 @@ def voice_pitch(audio: str, device: str, seconds: float = 120.0) -> float | None
 
 
 def _voice_pitch(audio: str, device: str, seconds: float) -> float | None:
-    import random
-
-    import soundfile as sf
     import torch
     import torchaudio
 
-    from causalvc.index import audio_files
+    from causalvc.index import audio_pieces
     from causalvc.pitch import Rmvpe
 
-    files = audio_files(audio)
-    random.Random(0).shuffle(files)  # a capped measure then spans the whole set
     rmvpe, voiced, left = Rmvpe(device), [], int(seconds * 16000)
     with torch.no_grad():
-        for path in files:
+        for wav, sr in audio_pieces(audio, 10.0):
             if left <= 0:
                 break
-            try:
-                info = sf.info(str(path))
-            except Exception:  # noqa: BLE001 - one unreadable file (a "._" metadata file, say) is skipped, as training does
-                continue
-            step = int(30 * info.samplerate)
-            for start in range(0, info.frames, step):
-                if left <= 0:
-                    break
-                wav, sr = sf.read(str(path), dtype="float32", start=start, frames=step, always_2d=True)
-                x = torch.from_numpy(wav[:, 0]).to(device)  # the channel training reads
-                x = torchaudio.functional.resample(x, sr, 16000)[:left]
-                left -= len(x)
-                if len(x) >= 1600:
-                    f0 = rmvpe(x[None])[0]
-                    voiced.append(f0[f0 > 0].float().cpu())
+            x = torch.from_numpy(wav[:, 0]).to(device)  # the channel training reads
+            x = torchaudio.functional.resample(x, sr, 16000)[:left]
+            left -= len(x)
+            if len(x) >= 1600:
+                f0 = rmvpe(x[None])[0]
+                voiced.append(f0[f0 > 0].float().cpu())
     found = torch.cat(voiced) if voiced else torch.zeros(0)
     return float(found.median()) if found.numel() >= 100 else None  # about a second of voiced speech
 
