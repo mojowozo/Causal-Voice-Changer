@@ -132,7 +132,7 @@ public sealed class VoicePage : PageBase
 
         _install.IsOn = true;
         _steps.Value = 10000;
-        _saveEvery.Value = 10000;
+        _saveEvery.Value = 2500;
         _batch.Value = 8;
     }
 

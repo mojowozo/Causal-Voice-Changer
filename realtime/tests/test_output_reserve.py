@@ -109,6 +109,47 @@ class OutputReserveTest(unittest.TestCase):
                     talk_and_pause(period)
                 self.assertEqual(sum(talk_and_pause(period) for _ in range(6)), 0)
 
+    def test_a_reserve_nothing_needs_any_more_is_given_back(self):
+        def rough(n):
+            return 0.009 * (n % 300 == 299)
+
+        def minutes(n, late=lambda n: 0.0):
+            return sum(self.play(5, 256, late=late) + self.play(0.5, 256, talking=False) for _ in range(round(n * 60 / 5.5)))
+
+        self.play(8, 256)
+        self.play(0.5, 256, talking=False)
+        usual = self.delay()
+        minutes(1, rough)
+        reserve = self.engine._output_seams[id(self.engine.output_queue)][3]
+        self.assertGreater(reserve.learned, 0.002 * RATE)
+        minutes(3)
+        self.assertEqual(reserve.learned, 0)
+        self.assertLess(self.delay(), usual + 0.0025 * RATE)
+        self.assertEqual(minutes(1), 0)
+
+    def test_a_reserve_that_hides_rare_late_chunks_stays(self):
+        chunks = [0]
+
+        def late(_):  # every 45 s: the reserve covers it, so no gap says it is still needed
+            chunks[0] += 1
+            return 0.009 * (chunks[0] % 4500 == 0)
+
+        def minutes(n):
+            return sum(self.play(5, 256, late=late) + self.play(0.5, 256, talking=False, late=late)
+                       for _ in range(round(n * 60 / 5.5)))
+
+        self.assertGreater(minutes(4), 0)  # learns it from the first ones
+        self.assertEqual(minutes(10), 0)
+        self.assertGreater(self.engine._output_seams[id(self.engine.output_queue)][3].learned, 0)
+
+    def test_a_gap_just_before_a_window_ends_is_harmless(self):
+        for at in range(195, 206):  # chunks around the 2 s window's end
+            with self.subTest(at=at):
+                self.setUp()
+                self.play(4, 256)
+                self.assertGreater(self.play(6, 256, late=lambda n: 0.03 * (n == at)), 0)
+                self.play(0.5, 256, talking=False)
+
     def test_a_changed_device_buffer_settles_at_its_own_delay(self):
         def late(n):
             return 0.002 * (n % 50 == 49)

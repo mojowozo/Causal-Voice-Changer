@@ -77,7 +77,7 @@ public sealed class Form
     public string Name = "";
     public long Batch = 8;
     public long Steps = 10000;
-    public long SaveEvery = 10000;
+    public long SaveEvery = 2500;
     public string Base = "default";
     public string Device = "";
     public string AppModels = "";
@@ -89,7 +89,7 @@ public sealed class Form
         Name = json.Str("name"),
         Batch = json.LongOrNull("batch") ?? 8,
         Steps = json.LongOrNull("steps") ?? 10000,
-        SaveEvery = json.LongOrNull("save_every") ?? 10000,
+        SaveEvery = json.LongOrNull("save_every") ?? 2500,
         Base = json.Str("base", "default"),
         Device = json.Str("device"),
         AppModels = json.Str("app_models"),

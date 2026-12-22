@@ -248,7 +248,7 @@ impl cosmic::Application for App {
             name: String::new(),
             audio: String::new(),
             steps: "10000".into(),
-            save_every: "1000".into(),
+            save_every: "2500".into(),
             batch: "8".into(),
             restart: false,
             noise: false,

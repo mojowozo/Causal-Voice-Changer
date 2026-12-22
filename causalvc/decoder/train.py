@@ -57,7 +57,7 @@ def generator_groups(gen: nn.Module, args) -> list[dict]:
     """AdamW parameter groups. With --src-revive K the excitation inputs of the stages at 24 kHz and above learn K times
     faster and, like every excitation input, without weight decay: in plain v4 those inputs decay to almost nothing and
     the stages build their highs from upsampler images instead of the source's harmonics."""
-    wd = 0.0 if args.base_reg else 0.01
+    wd = args.weight_decay
     k = float(getattr(args, "src_revive", 0.0) or 0.0)
     srcs = getattr(gen, "src", None)
     if k <= 0 or srcs is None:
@@ -79,20 +79,6 @@ def fused_adamw_ok(dev) -> bool:
     """Fused AdamW (the whole update in one kernel) on NVIDIA GPUs; the plain one on CPUs, AMD's ROCm builds and ZLUDA."""
     return ("cuda" in str(dev) and torch.cuda.is_available() and not getattr(torch.version, "hip", None)
             and not torch.cuda.get_device_name(dev).endswith("[ZLUDA]"))
-
-
-def add_anchor_grad(params: list[torch.Tensor], refs: list[torch.Tensor], weight: float, numel: int) -> torch.Tensor:
-    """L2-SP: adds the gradient of weight * sum((p - p0)^2) / numel to each parameter's .grad (made when missing), in a
-    few batched kernels instead of an autograd graph over every tensor. Returns the unweighted penalty, for the log."""
-    with torch.no_grad():
-        diffs = torch._foreach_sub(params, refs)
-        grads = []
-        for p in params:
-            if p.grad is None:
-                p.grad = torch.zeros_like(p)
-            grads.append(p.grad)
-        torch._foreach_add_(grads, diffs, alpha=2.0 * weight / numel)
-        return torch.stack(torch._foreach_norm(diffs)).pow(2).sum() / numel
 
 
 def smooth_f0_batch(f0: torch.Tensor) -> torch.Tensor:
@@ -1019,7 +1005,8 @@ def main(on_save=None) -> None:
     ap.add_argument("--vowel-breath", action="store_true", help="with --decorr: ask vowels for fresh noise per band from "
                     "--breath-from up, as --aper does, but without breath channels (the spectrogram vocoder shapes its own "
                     "noise channel per bin)")
-    ap.add_argument("--base-reg", type=float, default=0.0, help="L2-SP weight anchoring shared layers toward --init during single-voice builds so laughs, whispers and extreme registers do not drift")
+    ap.add_argument("--weight-decay", type=float, default=0.01, help="AdamW weight decay of the decoder; causalvc.build passes 0 on "
+                    "expressive bases, so a voice doesn't shrink what its base knows")
     ap.add_argument("--smooth-f0", action="store_true", help="train on the runtime's smoothed pitch (stream.smooth_f0)")
     ap.add_argument("--src-revive", type=float, default=0.0, help="experimental: the 24/48 kHz stages' excitation inputs "
                     "learn this many times faster, and no excitation input has weight decay (0: off)")
@@ -1221,26 +1208,6 @@ def main(on_save=None) -> None:
     sch_d = torch.optim.lr_scheduler.LambdaLR(opt_d, decay, last_epoch=-1)
     for _ in range(step):
         sch_g.step(), sch_d.step()
-
-    anchor_params: list[torch.nn.Parameter] = []
-    anchor_refs: list[torch.Tensor] = []
-    anchor_numel = 0
-    if args.base_reg > 0 and (args.init or (args.resume and args.only)):
-        ref_path = args.init
-        if not ref_path and (out / "args.json").is_file():
-            ref_path = json.loads((out / "args.json").read_text()).get("init")
-        if ref_path and Path(ref_path).is_file():
-            ref_gen = torch.load(ref_path, map_location=dev, weights_only=True)["generator"]
-            for pname, param in gen.named_parameters():
-                if pname.startswith(("speaker.", "pre_cond.", "post.")) or ".cond." in pname:
-                    continue
-                if pname in ref_gen and ref_gen[pname].shape == param.shape:
-                    anchor_params.append(param)
-                    anchor_refs.append(ref_gen[pname].detach().to(dtype=param.dtype).clone())
-                    anchor_numel += param.numel()
-            del ref_gen
-            if anchor_numel:
-                print(f"L2-SP base anchor active on {len(anchor_params)} shared tensors ({anchor_numel / 1e6:.1f}M params, weight={args.base_reg})", flush=True)
 
     silence_share = (0.06 if args.expressive else 0.0) if args.silence_share < 0 else args.silence_share
     loader_gen = torch.Generator().manual_seed(args.seed) if args.seed is not None else None
@@ -1470,9 +1437,6 @@ def main(on_save=None) -> None:
                 log["creak"] = log.get("creak", 0.0) + creak / 100  # share of the compared frames that are creak
         opt_g.zero_grad(set_to_none=True)
         loss_g.backward()
-        if anchor_params:  # the L2-SP pull toward the base, added straight to the gradients
-            loss_reg = add_anchor_grad(anchor_params, anchor_refs, args.base_reg, anchor_numel)
-            log["reg"] = log.get("reg", 0.0) + loss_reg.item() / 100
         disc.requires_grad_(True)
         opt_g.step()
         if ema is not None:

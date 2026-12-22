@@ -1,10 +1,11 @@
-"""Training speed-ups: the 48 kHz audio copies for voice builds, the batched L2-SP gradient and the noise bursts."""
+"""Training speed-ups: the 48 kHz audio copies for voice builds, weight decay and the noise bursts."""
 
 import os
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import soundfile as sf
@@ -12,7 +13,7 @@ import torch
 import torchaudio
 
 from causalvc.augment import add_noise
-from causalvc.decoder.train import Crops, add_anchor_grad, cache_audio_48k, write_48k_mono
+from causalvc.decoder.train import Crops, cache_audio_48k, generator_groups, write_48k_mono
 
 
 def tone(sr: int, seconds: float, channels: int = 1) -> np.ndarray:
@@ -65,27 +66,12 @@ class AudioCopyTest(unittest.TestCase):
         self.assertEqual(Crops({"v": [str(src)]}, 1.0, 4).read, {})  # base training: no copies
 
 
-class AnchorGradTest(unittest.TestCase):
-    def test_batched_gradient_equals_the_autograd_penalty(self):
-        torch.manual_seed(0)
-        params = [torch.nn.Parameter(torch.randn(5, 3)), torch.nn.Parameter(torch.randn(7)), torch.nn.Parameter(torch.randn(2, 2))]
-        refs = [p.detach() + 0.1 * torch.randn_like(p) for p in params]
-        numel, weight = sum(p.numel() for p in params), 25.0
-        task = [torch.randn_like(p) for p in params]
-
-        for p, g in zip(params[:2], task[:2]):  # the last one got no task gradient this step
-            p.grad = g.clone()
-        reg = add_anchor_grad(params, refs, weight, numel)
-        batched = [p.grad.clone() for p in params]
-
-        for p in params:
-            p.grad = None
-        loss = sum((p * g).sum() for p, g in zip(params[:2], task[:2]))
-        penalty = sum((p - r).pow(2).sum() for p, r in zip(params, refs)) / numel
-        (loss + weight * penalty).backward()
-        for a, b in zip(batched, (p.grad for p in params)):
-            torch.testing.assert_close(a, b)
-        torch.testing.assert_close(reg, penalty.detach())
+class WeightDecayTest(unittest.TestCase):
+    def test_the_decoder_gets_the_decay_asked_for(self):
+        gen = torch.nn.Linear(3, 3)
+        for decay in (0.0, 0.01):
+            groups = generator_groups(gen, SimpleNamespace(weight_decay=decay, src_revive=0.0, lr=1e-4))
+            self.assertEqual([g["weight_decay"] for g in groups], [decay])
 
 
 class NoiseBurstTest(unittest.TestCase):
