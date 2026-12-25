@@ -358,6 +358,48 @@ class ParallelDenoiseCudaGraphTest(unittest.TestCase):
         rms = lambda z: float(z.pow(2).mean().sqrt())  # noqa: E731
         self.assertLess(rms(a - b), 0.05 * rms(a))
 
+    def test_parallel_loud_mask_scales_nxt_v_and_zeros_f0_at_10ms_blocks(self):
+        """When parallel clean audio is RNNoise-silenced (<= -66 dB) while NoiseGate stays open (1.0),
+        both v and nxt_v must be muted and f0/nxt_f0 zeroed so Source cannot ramp voicing on 10 ms blocks."""
+        from causalvc.fast import FastStreamingVC
+        from causalvc.voice import load
+
+        device = torch.device(f"cuda:{torch.cuda.device_count() - 1}")
+        spec = load(find_voice().model_path)
+        vc = FastStreamingVC(spec["decoder"], spec["pitch"], str(device), spec["encoder"], graphs=False)
+        if vc.clean_shift == 0:
+            self.skipTest("voice base_delay < 3 does not use parallel clean shift")
+        vc.set_voice(spec["speaker"], semitones=4.0)
+        x = speech_like(0.4).to(device)
+        silent_clean = torch.zeros(480, device=device)
+        open_gate = torch.ones(1, device=device)
+
+        seen_v, seen_f0, seen_exc_v = [], [], []
+        orig_source = vc.dec.source.forward
+
+        def spy_source(*args, **kwargs):
+            voicing = kwargs.get("voicing")
+            nxt_v = kwargs.get("nxt_v")
+            f0_arg = args[0]
+            nxt_f0 = kwargs.get("nxt")
+            seen_f0.append((float(f0_arg.abs().max().item()), 0.0 if nxt_f0 is None else float(nxt_f0.abs().max().item())))
+            seen_v.append((0.0 if voicing is None else float(voicing.abs().max().item()), 0.0 if nxt_v is None else float(nxt_v.abs().max().item())))
+            exc = orig_source(*args, **kwargs)
+            # Channel h of Source output is the per-sample voiced envelope (0..1)
+            seen_exc_v.append(float(exc[:, vc.dec.source.h].abs().max().item()))
+            return exc
+
+        with mock.patch.object(vc.dec.source, "forward", side_effect=spy_source):
+            for i in range(0, len(x), 480):
+                vc.process(x[i : i + 480], clean=silent_clean, gate=open_gate)
+
+        # After pipeline warmup (skip first 8 blocks), every 10 ms block must have zero f0, zero nxt_f0,
+        # zero v, zero nxt_v, and zero per-sample harmonic voicing ramp in Source.
+        for bi in range(8, len(seen_v)):
+            self.assertEqual(seen_f0[bi], (0.0, 0.0), f"block {bi} leaked f0/nxt_f0")
+            self.assertEqual(seen_v[bi], (0.0, 0.0), f"block {bi} leaked v/nxt_v")
+            self.assertEqual(seen_exc_v[bi], 0.0, f"block {bi} ramped Source voicing during silenced pause")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,7 +22,7 @@ voice-name-detail = 英数字、'-'、'_'、'.' が使えます。同じ名前�
 
 section-training = 学習
 steps = ステップ数
-steps-detail = 学習の長さです。まずは 10,000 がおすすめで、増やすほど声に近づきます。
+steps-detail = 学習の長さです。まずは 5,000 がおすすめです。途中のバージョンも保存されるので比べて選べます。
 save-every = 保存間隔
 save-every-detail = 保存するバージョンの間隔（NAME-1000s、NAME-2000s など）。比べて一番良いものを残せます。
 batch = バッチサイズ

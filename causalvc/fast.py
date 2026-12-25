@@ -130,7 +130,10 @@ GUARD_SUB3_DB = -4.0  # H3 must be at least this far below avg(H2, H4) (dB; avoi
 _OG_NWIN = 960  # 60 ms at 16 kHz (fits inside the 1120 + 160*m window with no padding for base_delay <= 4)
 _OG_NFFT = 2048  # 7.8125 Hz bin spacing
 _OG_DF = 16000.0 / _OG_NFFT
+_SHORT_NWIN = 240  # 15 ms at 16 kHz: resolves 30-40 ms stop closures without smearing across flanking vowels
+_SHORT_NFFT = 256  # 62.5 Hz bin spacing (bins 7..40 = 437.5..2500 Hz formant band)
 _og_cache: dict = {}
+_short_cache: dict = {}
 
 
 def _og_buffers(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -143,6 +146,34 @@ def _og_buffers(device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch
             torch.tensor([-2.0, -1.0, 0.0, 1.0, 2.0], device=device),
         )
     return _og_cache[key]
+
+
+def _short_buffers(device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """15 ms Hann window and sample offsets for short-window stop-closure detection (cached before capture)."""
+    key = str(device)
+    if key not in _short_cache:
+        _short_cache[key] = (
+            torch.hann_window(_SHORT_NWIN, periodic=True, device=device),
+            torch.arange(_SHORT_NWIN, device=device),
+        )
+    return _short_cache[key]
+
+
+def _short_creak_levels(wav16: torch.Tensor, m: int, base_delay: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """15 ms broadband level and 438-2500 Hz formant-band level (dB), each [m], centred on each output frame."""
+    win, s_off = _short_buffers(wav16.device)
+    pad = _SHORT_NWIN // 2
+    lead_frames = wav16.shape[0] // 160 - m
+    starts = ((lead_frames - base_delay) + torch.arange(m, device=wav16.device)) * 160 - pad
+    if wav16.shape[0] >= _SHORT_NWIN:
+        starts = starts.clamp(0, wav16.shape[0] - _SHORT_NWIN)
+        frames = wav16.float()[starts[:, None] + s_off[None]] * win
+    else:
+        wp = F.pad(wav16.float(), (pad, pad))
+        starts = (starts + pad).clamp(0, wp.shape[0] - _SHORT_NWIN)
+        frames = wp[starts[:, None] + s_off[None]] * win
+    spec = torch.fft.rfft(frames, n=_SHORT_NFFT, dim=-1).abs().pow(2)
+    return 10.0 * torch.log10(spec.sum(1) + 1e-9), 10.0 * torch.log10(spec[:, 7:41].sum(1) + 1e-9)
 
 
 def _subharm_spectra(wav16: torch.Tensor, m: int, base_delay: int) -> torch.Tensor:
@@ -202,6 +233,10 @@ CREAK_FLOOR_RISE_DB = 0.3  # ... whose level is the lowest heard, rising by this
 CREAK_SILENT_DB = -60.0  # below this (about -116 dBFS) the input is zeros, muted or not started: that isn't the room
 CREAK_SHUT_DB = 14.0  # a fall this far under a peak that fades by CREAK_SHUT_FADE_DB a frame: a p, t or k closing, not creak
 CREAK_SHUT_FADE_DB = 0.6
+CREAK_SHUT_HYST_DB = 4.0  # while shut holds, level must recover within CREAK_SHUT_DB - this (or sure_raw/forget) to reopen
+CREAK_SHUT_HOLD = 10.0  # max frames peak decay freezes while shut (prevents chatter without sticking on loud->quiet speech)
+CREAK_CLOSURE_LO_DB = 22.0  # 15 ms broadband + 438-2500 Hz formant drop (dB) where 2-frame stop-closure damping begins
+CREAK_CLOSURE_HI_DB = 30.0  # full closure mute (cuts hallucinated tracker voicing in occluded p/t/k closures)
 CREAK_QUIET = 3  # frames of quiet or hiss in a row that end a word: one between two slow pulses doesn't
 
 
@@ -582,6 +617,7 @@ class FastStreamingVC:
         self.pending_raw_f0 = torch.zeros(1, device=d)
         self.pending_f0 = torch.zeros(1, device=d)
         self.pending_v = torch.zeros(1, device=d)
+        self.pending_raw_v = torch.zeros(1, device=d)
         self.pending_h = None  # features of the newest frame, waiting for its excitation (glide="next")
         if self.dec.source.aper:
             self.prev_ap = torch.ones(1, self.dec.source.aper, device=d)
@@ -717,8 +753,8 @@ class FastStreamingVC:
 
     # ---- pitch tracker ---------------------------------------------------
 
-    def _pitch_with_voicing(self, wav16: torch.Tensor, m: int) -> tuple[torch.Tensor, torch.Tensor]:
-        """The last `_pitch_lead + 160 m` samples at 16 kHz -> (F0 [m], voicing [m]) of m new frames."""
+    def _pitch_with_voicing_raw(self, wav16: torch.Tensor, m: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The last `_pitch_lead + 160 m` samples at 16 kHz -> (F0 [m], voicing [m], raw_voicing [m]) of m new frames."""
         p = self.pitch
         # The m newest frames pitch_delay allows (base_delay - 1 when pitch runs ahead for glide="next").
         lead_frames = wav16.shape[0] // 160 - m
@@ -732,46 +768,94 @@ class FastStreamingVC:
         g, self.st["p.gru"] = p.gru(x, self.st.get("p.gru"))
         sal = torch.sigmoid(p.head(torch.cat([x, g], dim=-1)))
         spec = _subharm_spectra(wav16, m, self.pitch_delay)
+        short_lv, formant_lv = _short_creak_levels(wav16, m, self.pitch_delay)
         f0, v = self._octave_guard(p, sal, spec) if self.octave_guard else p.decode_with_voicing(sal)
-        return self._repair_creak(sal[0], spec, f0[0], v[0])
+        f0_c, v_c = self._repair_creak(sal[0], spec, f0[0], v[0], short_lv=short_lv, formant_lv=formant_lv)
+        return f0_c, v_c, v[0]
+
+    def _pitch_with_voicing(self, wav16: torch.Tensor, m: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """The last `_pitch_lead + 160 m` samples at 16 kHz -> (F0 [m], voicing [m]) of m new frames."""
+        f0_c, v_c, _ = self._pitch_with_voicing_raw(wav16, m)
+        return f0_c, v_c
 
     def _repair_creak(
-        self, sal: torch.Tensor, spec: torch.Tensor, f0: torch.Tensor, v: torch.Tensor
+        self,
+        sal: torch.Tensor,
+        spec: torch.Tensor,
+        f0: torch.Tensor,
+        v: torch.Tensor,
+        short_lv: torch.Tensor | None = None,
+        formant_lv: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Creak repair on m new frames: sal [m, bins], spec [m, F], f0 and v [m] -> (f0, v). Fixed shapes and no host
         reads (recordable). Its state runs on while it is off, so it can be switched on mid-word."""
         if self.cr is None:
             z = f0.new_zeros(1)
-            self.cr = (z, z + 999.0, z - 99.0, z.clone(), z + 99.0, z - 99.0)
-        pitch, age, top, still, floor, peak = self.cr
+            self.cr = (z, z + 999.0, z - 99.0, z.clone(), z + 99.0, z - 99.0, z.clone(), z - 99.0, z - 99.0, z.clone())
+        pitch, age, top, still, floor, peak, shut_latched, short_peak, formant_peak, prev_short_drop = self.cr
         dark, level = _creak_levels(spec)
         share = ((sal.sum(-1) / CREAK_SUM_FULL - CREAK_SUM[0]) / (CREAK_SUM[1] - CREAK_SUM[0])).clamp(0.0, 1.0)
         share = share * ((dark - CREAK_DARK_DB[0]) / (CREAK_DARK_DB[1] - CREAK_DARK_DB[0])).clamp(0.0, 1.0)
         more = (share * share * (3.0 - 2.0 * share)).to(v.dtype)
         fs, vv = [], []
         for t in range(f0.shape[0]):
-            f, c, lv = f0[t : t + 1], v[t : t + 1], level[t : t + 1]
-            peak = torch.maximum(peak - CREAK_SHUT_FADE_DB, lv)
-            shut = peak - lv > CREAK_SHUT_DB  # only the tracker's own confidence counts
-            c = torch.where((f > 0) & ~shut, torch.maximum(c, more[t : t + 1]), c)
+            f, raw_v, lv = f0[t : t + 1], v[t : t + 1], level[t : t + 1]
+            # Keep shut on 60 ms level (ADR 0017 fit, safe on slow 30 Hz fry). Freeze peak decay for at most
+            # CREAK_SHUT_HOLD frames so quiet tails cannot chatter back on, while loud->quiet continuous speech recovers.
+            freeze = (shut_latched > 0.5) & (shut_latched < CREAK_SHUT_HOLD)
+            peak_dec = torch.where(freeze, peak, peak - CREAK_SHUT_FADE_DB)
+            peak = torch.maximum(peak_dec, lv)
+            drop_db = peak - lv
+            shut_now = drop_db > CREAK_SHUT_DB
+            shut_recover = drop_db < (CREAK_SHUT_DB - CREAK_SHUT_HYST_DB)
+            shut = shut_now | (freeze & ~shut_recover)
+            c = torch.where((f > 0) & ~shut, torch.maximum(raw_v, more[t : t + 1]), raw_v)
+            closure_open = torch.ones_like(shut)
+            if short_lv is not None and formant_lv is not None:
+                slv, flv = short_lv[t : t + 1], formant_lv[t : t + 1]
+                short_peak = torch.maximum(short_peak - CREAK_SHUT_FADE_DB, slv)
+                formant_peak = torch.maximum(formant_peak - CREAK_SHUT_FADE_DB, flv)
+                sdrop_db = short_peak - slv
+                fdrop_db = formant_peak - flv
+                # Occluded stop closures (p/t/k) collapse both 15 ms broadband and 438-2500 Hz formant energy across
+                # >=2 consecutive frames, filtering out single-frame dips between fry pulses.
+                closure_drop = torch.minimum(sdrop_db, fdrop_db)
+                two_low = prev_short_drop > CREAK_SHUT_DB
+                closure_keep = torch.where(
+                    two_low,
+                    1.0 - ((closure_drop - CREAK_CLOSURE_LO_DB) / (CREAK_CLOSURE_HI_DB - CREAK_CLOSURE_LO_DB)).clamp(0.0, 1.0),
+                    torch.ones_like(closure_drop),
+                )
+                closure_open = closure_keep > 0.05
+                c = torch.where(closure_open, c * closure_keep.to(c.dtype), torch.zeros_like(c))
+                f = torch.where(closure_open, f, torch.zeros_like(f))
+                prev_short_drop = sdrop_db
             top = torch.maximum(top - 0.03, lv)
-            sure = (f > 0) & (c > CREAK_SURE)
-            rise = torch.where(sure, 0.0, CREAK_FLOOR_RISE_DB)  # a held note says nothing about the room
+            # Dual sure: anchor pitch/age require raw tracker confidence (prevents sum-boost locking onto bogus peaks),
+            # while bridge/floor keep boosted confidence so valid low-v creak pitches are not overwritten by bridge.
+            sure_raw = (f > 0) & (raw_v > CREAK_SURE) & ~shut
+            sure_boost = (f > 0) & (c > CREAK_SURE)
+            rise = torch.where(sure_boost, 0.0, CREAK_FLOOR_RISE_DB)  # a held note says nothing about the room
             floor = torch.where(lv > CREAK_SILENT_DB, torch.minimum(floor + rise, lv), floor)
             room = torch.minimum(floor, top - 2.0 * CREAK_FLOOR_DB) + CREAK_FLOOR_DB  # never near the speech: a stream may start in a word
-            voice = (dark[t : t + 1] > CREAK_BRIDGE_DARK_DB) & (lv > top - CREAK_BRIDGE_DROP_DB) & (lv > room) & ~shut
+            voice = (dark[t : t + 1] > CREAK_BRIDGE_DARK_DB) & (lv > top - CREAK_BRIDGE_DROP_DB) & (lv > room) & ~shut & closure_open
             still = torch.where(~voice & (f <= 0), still + 1.0, torch.zeros_like(still))
             forget = still >= CREAK_QUIET  # the next sound starts afresh
-            age = torch.where(sure, torch.zeros_like(age), torch.where(forget, torch.full_like(age, 999.0), (age + 1.0).clamp_max(999.0)))
-            bridge = ~sure & voice & (pitch > 0) & (age <= CREAK_FRAMES)
+            age = torch.where(sure_raw, torch.zeros_like(age), torch.where(forget, torch.full_like(age, 999.0), (age + 1.0).clamp_max(999.0)))
+            bridge = ~sure_boost & voice & (pitch > 0) & (age <= CREAK_FRAMES)
             fade = ((CREAK_FRAMES + 1.0 - age) / 4.0).clamp(0.0, 1.0)
             fs.append(torch.where(bridge, pitch, f))
             vv.append(torch.where(bridge, torch.maximum(c, (CREAK_VOICING * fade).to(c.dtype)), c))
             leap = (pitch <= 0) | ((12.0 * torch.log2(f.clamp_min(1.0) / pitch.clamp_min(1.0))).abs() > 3.0)
             kept = torch.where(forget | (age > CREAK_FRAMES), torch.zeros_like(pitch), pitch)
-            pitch = torch.where(sure, torch.where(leap, f, (pitch * f).clamp_min(0.0).sqrt()), kept)
+            pitch = torch.where(sure_raw, torch.where(leap, f, (pitch * f).clamp_min(0.0).sqrt()), kept)
+            shut_latched = torch.where(
+                sure_raw | forget,
+                torch.zeros_like(shut_latched),
+                torch.where(shut, (shut_latched + 1.0).clamp_max(CREAK_SHUT_HOLD), torch.zeros_like(shut_latched)),
+            )
         on = self.creak_repair > 0
-        self.cr = (pitch, age, top, still, floor, peak)
+        self.cr = (pitch, age, top, still, floor, peak, shut_latched, short_peak, formant_peak, prev_short_drop)
         return torch.where(on, torch.cat(fs), f0), torch.where(on, torch.cat(vv), v)
 
     def _octave_guard(self, p, sal: torch.Tensor, spec: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1015,6 +1099,8 @@ class FastStreamingVC:
         loud_fast: torch.Tensor | None = None,
         next_loud: torch.Tensor | None = None,
         next_loud_fast: torch.Tensor | None = None,
+        raw_v: torch.Tensor | None = None,
+        next_raw_v: torch.Tensor | None = None,
     ):
         """This block's frames with rough moments repaired: a voiced frame that is rough, or next to a rough one,
         blends toward the tone and voicing of the last clean frame (an anchor: voiced, periodicity >= CLEAN_FROM,
@@ -1066,18 +1152,20 @@ class FastStreamingVC:
         prev = torch.cat([rough_prev > 1.5, rough_trig[: m - 1]])
         prev_bad = torch.cat([rough_prev > 0.5, bad[: m - 1]])
         target = voiced[:m] & (prev | rough_trig[:m] | rough_trig[1:]) & ~is_flap
+        rv = v if raw_v is None else torch.minimum(raw_v, v)
+        nxt_rv = next_v if (next_raw_v is None or next_v is None) else torch.minimum(next_raw_v, next_v)
         anchor = (
             voiced[:m]
             & ~(prev_bad | bad[:m] | bad[1:])
             & (per[:m] >= CLEAN_FROM)
-            & (v[:m].float() >= REPAIR_V_HI)
+            & (rv[:m].float() >= REPAIR_V_HI)
         )
         t_out, v_out = [], []
         for j in range(m):
             ok = target[j] & (age[0] < REPAIR_BACK)
             if REPAIR_GATE_DB > 0:
                 ok = ok & (loud[j] >= l_a[0] - REPAIR_GATE_DB)
-            w = _repair_weight(v[j], ok)
+            w = _repair_weight(rv[j], ok)
             v_out.append(torch.lerp(v[j], v_a[0].to(v.dtype), w.to(v.dtype)))
             if tn is not None:
                 t_out.append(torch.lerp(tn[j], t_a.to(tn.dtype), w.to(tn.dtype)))
@@ -1097,7 +1185,7 @@ class FastStreamingVC:
             if REPAIR_GATE_DB > 0:
                 l_nxt = loud[m - 1] if next_loud is None else next_loud[0]
                 ok_nxt = ok_nxt & (l_nxt >= l_a[0] - REPAIR_GATE_DB)
-            wn = _repair_weight(next_v[0], ok_nxt)
+            wn = _repair_weight(nxt_rv[0], ok_nxt)
             nxt_v_res = torch.lerp(next_v[0], v_a[0].to(next_v.dtype), wn.to(next_v.dtype)).reshape(1)
             return tn_res, v_res, nxt_v_res
         return tn_res, v_res
@@ -1114,7 +1202,7 @@ class FastStreamingVC:
         return [
             self.tail, self.clean_tail, self.gate_tail, self.gate_last,
             self.phase, self.prev_f0, self.smooth_state, self.curve_state, self.tone_state,
-            self.pending_raw_f0, self.pending_f0, self.pending_v, *late, *aper, *rp, *og, *cr,
+            self.pending_raw_f0, self.pending_f0, self.pending_v, self.pending_raw_v, *late, *aper, *rp, *og, *cr,
             *([self.rate_held] if self.marks is not None else []), *self.steps,
             *(self.st[k] for k in self.keys),
         ]
@@ -1123,9 +1211,9 @@ class FastStreamingVC:
         (
             self.tail, self.clean_tail, self.gate_tail, self.gate_last,
             self.phase, self.prev_f0, self.smooth_state, self.curve_state,
-            self.tone_state, self.pending_raw_f0, self.pending_f0, self.pending_v,
-        ) = slots[:12]
-        i = 12
+            self.tone_state, self.pending_raw_f0, self.pending_f0, self.pending_v, self.pending_raw_v,
+        ) = slots[:13]
+        i = 13
         if self.pending_h is not None:
             self.pending_h, i = slots[i], i + 1
         if self.dec.source.aper:
@@ -1294,6 +1382,7 @@ class FastStreamingVC:
             self.curve_state.copy_(other.curve_state)
             self.pending_raw_f0.copy_(other.pending_raw_f0)
             self.pending_v.copy_(other.pending_v)
+            self.pending_raw_v.copy_(other.pending_raw_v)
             if self.pitch_ahead == other.pitch_ahead or (self.pitch_ahead and not other.late):
                 self.pending_f0.copy_(other.pending_f0)
             else:
@@ -1304,6 +1393,7 @@ class FastStreamingVC:
             self.pending_raw_f0.zero_()
             self.pending_f0.zero_()
             self.pending_v.zero_()
+            self.pending_raw_v.zero_()
         if self.dec.source.aper and other.dec.source.aper and self.pending_ap.shape == other.pending_ap.shape:
             self.prev_ap.copy_(other.prev_ap)
             self.pending_ap.copy_(other.pending_ap)
@@ -1336,10 +1426,10 @@ class FastStreamingVC:
             for dst, src in zip(self.og, (other.og if same_pitch else None) or (None,) * 3):
                 dst.copy_(src) if src is not None else dst.zero_()
         if self.cr is not None:  # the loudness and the quiet are the microphone's, whatever the tracker; its pitch is not
-            if other.cr is not None:
-                for i in (2, 3, 4, 5):
+            if other.cr is not None and len(other.cr) == len(self.cr):
+                for i in range(2, len(self.cr)):
                     self.cr[i].copy_(other.cr[i])
-            if same_pitch and other.cr is not None:
+            if same_pitch and other.cr is not None and len(other.cr) == len(self.cr):
                 for i in (0, 1):
                     self.cr[i].copy_(other.cr[i])
             else:
@@ -1458,12 +1548,13 @@ class FastStreamingVC:
     ):
         """Pitch, loudness, tone, aperiodicity, rough repair, s_open, and Source excitation (disjoint from encoder).
         `rate` [m * FRAME]: the input's cycle timing for the excitation (CycleMarks), or None for none."""
-        new_raw_f0, new_v = self._pitch_with_voicing(wav16[-(self._pitch_lead + 160 * m) :], m)
+        new_raw_f0, new_v, new_raw_v = self._pitch_with_voicing_raw(wav16[-(self._pitch_lead + 160 * m) :], m)
         p_first = first + self.pitch_ahead
         if p_first < 0:  # before any real frame is final the old runtime's history is silence too
             valid = torch.arange(p_first, p_first + m, device=new_raw_f0.device) >= 0
             new_raw_f0 = torch.where(valid, new_raw_f0, torch.zeros_like(new_raw_f0))
             new_v = torch.where(valid, new_v, torch.zeros_like(new_v))
+            new_raw_v = torch.where(valid, new_raw_v, torch.zeros_like(new_raw_v))
         if self.marks is not None:
             self.mark_f0 = new_raw_f0  # read by the next block's marks (a recorded graph rewrites it in place)
         f0_s, self.smooth_state = smooth_f0(new_raw_f0, self.smooth_state)
@@ -1476,7 +1567,13 @@ class FastStreamingVC:
             raw_f0_all = torch.cat([self.pending_raw_f0, new_raw_f0])
             f0_c_all = torch.cat([self.pending_f0, f0_c])
             v_all = torch.cat([self.pending_v, new_v])
-            self.pending_raw_f0, self.pending_f0, self.pending_v = new_raw_f0[-1:], f0_c[-1:], new_v[-1:]
+            raw_v_all = torch.cat([self.pending_raw_v, new_raw_v])
+            self.pending_raw_f0, self.pending_f0, self.pending_v, self.pending_raw_v = (
+                new_raw_f0[-1:],
+                f0_c[-1:],
+                new_v[-1:],
+                new_raw_v[-1:],
+            )
             f0_all = (
                 map_f0_tensor(f0_c_all, self.pmap)
                 if self.graphs
@@ -1485,10 +1582,12 @@ class FastStreamingVC:
             raw_f0, nxt_raw_f0 = raw_f0_all[:m], raw_f0_all[-1:]
             f0, nxt_f0 = f0_all[:m], f0_all[-1:]
             v, nxt_v = v_all[:m], v_all[-1:]
+            raw_v_cur, nxt_raw_v = raw_v_all[:m], raw_v_all[-1:]
             update_pitch_meter(self.meter_f0, f0_s, f0_all[1:])
         else:
             raw_f0, nxt_raw_f0 = new_raw_f0, None
             v, nxt_v = new_v, None
+            raw_v_cur, nxt_raw_v = new_raw_v, None
             f0 = (
                 map_f0_tensor(f0_c, self.pmap)
                 if self.graphs
@@ -1497,7 +1596,7 @@ class FastStreamingVC:
             nxt_f0 = None
             self.pending_raw_f0 = new_raw_f0[-1:]
             if not self.late:
-                self.pending_f0, self.pending_v = f0_c[-1:], new_v[-1:]
+                self.pending_f0, self.pending_v, self.pending_raw_v = f0_c[-1:], new_v[-1:], new_raw_v[-1:]
             update_pitch_meter(self.meter_f0, f0_s, f0)
         if D >= 1:
             # Include frame first + m (always inside valid clean audio when clean_shift > 0 since D >= 3) so rough
@@ -1556,6 +1655,8 @@ class FastStreamingVC:
                 loud_fast=loud_fast,
                 next_loud=nxt_loud,
                 next_loud_fast=nxt_loud_fast,
+                raw_v=raw_v_cur,
+                next_raw_v=nxt_raw_v,
             )
             if nxt_v is not None:
                 tn, v, nxt_v = rr_res
@@ -1570,11 +1671,17 @@ class FastStreamingVC:
             gate_open = (frame_gate / 0.15).clamp(0.0, 1.0)
             nxt_open = (nxt_gate / 0.15).clamp(0.0, 1.0)
             v = v * v_scale * gate_open
-            f0 = torch.where(frame_gate > 0.01, f0, torch.zeros_like(f0))
-            if nxt_v is not None:
-                nxt_v = nxt_v * nxt_open
-            if nxt_f0 is not None:
-                nxt_f0 = torch.where(nxt_gate > 0.01, nxt_f0, torch.zeros_like(nxt_f0))
+            f0 = torch.where((frame_gate > 0.01) & (v_scale > 0.01), f0, torch.zeros_like(f0))
+            if nxt_v is not None or nxt_f0 is not None:
+                if nxt_loud is not None:
+                    nxt_loud_mask = ((nxt_loud - (-66.0)) / 10.0).clamp(0.0, 1.0)
+                    nxt_v_scale = torch.lerp(torch.ones_like(nxt_loud_mask), nxt_loud_mask, self.parallel_clean)
+                else:
+                    nxt_v_scale = v_scale[-1:]
+                if nxt_v is not None:
+                    nxt_v = nxt_v * nxt_v_scale * nxt_open
+                if nxt_f0 is not None:
+                    nxt_f0 = torch.where((nxt_gate > 0.01) & (nxt_v_scale > 0.01), nxt_f0, torch.zeros_like(nxt_f0))
         s_open = None
         if self.s_filter and any(getattr(up, "lpf_trained", None) is not None for up in self.dec.ups):
             s_open = self._s_open(

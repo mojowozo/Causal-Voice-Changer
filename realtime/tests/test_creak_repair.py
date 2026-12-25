@@ -141,6 +141,75 @@ class CreakRepairTest(unittest.TestCase):
         one, four = run(stream(), parts, 1), run(stream(), parts, 4)
         self.assertTrue(torch.equal(one[0], four[0]) and torch.equal(one[1], four[1]))
 
+    def test_shut_latch_prevents_chatter_as_peak_decays(self):
+        # A 15 dB drop (just over CREAK_SHUT_DB=14) must stay shut through quiet tail instead of chattering back on.
+        vc = stream()
+        for _ in range(20):
+            vc.step(salience(1.0, 1), spectrum("voice", 1), torch.full((1,), 110.0), torch.full((1,), SURE))
+        drop_spec = spectrum("voice", 1) * (10.0 ** (-15.0 / 10.0))
+        got = [vc.step(salience(0.0, 1), drop_spec, torch.zeros(1), torch.zeros(1)) for _ in range(8)]
+        self.assertEqual(max(f.item() for f, _ in got), 0.0)
+        self.assertEqual(max(v.item() for _, v in got), 0.0)
+
+    def test_sum_boost_does_not_overwrite_anchor_pitch(self):
+        # Low-confidence bogus peak boosted by summed salience must not hijack the remembered pitch anchor.
+        vc = stream()
+        for _ in range(15):
+            vc.step(salience(1.0, 1), spectrum("voice", 1), torch.full((1,), 110.0), torch.full((1,), SURE))
+        # Bogus 70 Hz frame with raw v=0.10 (< CREAK_SURE) and strong salience sum 0.8:
+        vc.step(salience(0.8, 1), spectrum("voice", 1), torch.full((1,), 70.0), torch.full((1,), 0.1))
+        # Next frame drops out -> bridge must hold 110 Hz, not 70 Hz.
+        f0, v = vc.step(salience(0.0, 1), spectrum("voice", 1), torch.zeros(1), torch.zeros(1))
+        self.assertAlmostEqual(f0.item(), 110.0, places=1)
+        self.assertGreater(v.item(), 0.8)
+
+    def test_loud_to_quiet_continuous_speech_does_not_stick_shut(self):
+        # Continuous voiced speech dropping 18 or 26 dB without a pause must release shut after CREAK_SHUT_HOLD frames.
+        for drop_db in (18.0, 26.0):
+            vc = stream()
+            for _ in range(15):
+                vc.step(salience(1.0, 1), spectrum("voice", 1), torch.full((1,), 110.0), torch.full((1,), SURE))
+            quiet_spec = spectrum("voice", 1) * (10.0 ** (-drop_db / 10.0))
+            got = [vc.step(salience(1.0, 1), quiet_spec, torch.full((1,), 110.0), torch.full((1,), 0.2)) for _ in range(80)]
+            # Once peak decays past the drop, shut releases and sum-boost restores full voicing.
+            self.assertGreater(got[-1][1].item(), 0.9, f"shut stuck after {drop_db} dB drop")
+
+    def test_short_window_closure_requires_two_low_frames_and_cuts_occluded_stops(self):
+        # A 1-frame dip (slow fry pulse gap) must NOT trigger the closure damper, while 2 consecutive low frames
+        # (occluded p/t/k closure dropping >=30 dB in broadband + formant bands) must cut hallucinated tracker voicing.
+        vc = stream()
+        for _ in range(10):
+            vc.step(
+                salience(1.0, 1),
+                spectrum("voice", 1),
+                torch.full((1,), 110.0),
+                torch.full((1,), SURE),
+                torch.full((1,), 0.0),
+                torch.full((1,), -5.0),
+            )
+        # Single-frame dip: stays voiced
+        f1, v1 = vc.step(
+            salience(1.0, 1),
+            spectrum("voice", 1),
+            torch.full((1,), 105.0),
+            torch.full((1,), 0.5),
+            torch.full((1,), -31.0),
+            torch.full((1,), -36.0),
+        )
+        self.assertGreater(f1.item(), 0.0)
+        self.assertGreater(v1.item(), 0.4)
+        # Second consecutive low frame: occluded stop closure -> cut to 0
+        f2, v2 = vc.step(
+            salience(1.0, 1),
+            spectrum("voice", 1),
+            torch.full((1,), 105.0),
+            torch.full((1,), 0.5),
+            torch.full((1,), -31.0),
+            torch.full((1,), -36.0),
+        )
+        self.assertEqual(f2.item(), 0.0)
+        self.assertEqual(v2.item(), 0.0)
+
     def test_the_apps_switch(self):
         self.assertTrue(EngineSettings().creak_repair)
         self.assertIn("creak_repair", CLEANUP_DEFAULT_KEYS)

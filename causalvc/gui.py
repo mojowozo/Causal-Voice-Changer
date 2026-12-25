@@ -74,8 +74,8 @@ def main() -> None:
         "audio": tk.StringVar(value=saved.get("audio", "")),
         "name": tk.StringVar(value=saved.get("name", "")),
         "batch": tk.StringVar(value=str(saved.get("batch", 8))),
-        "steps": tk.StringVar(value=str(saved.get("steps", 10000))),
-        "save_every": tk.StringVar(value=str(saved.get("save_every", 2500))),
+        "steps": tk.StringVar(value=str(saved.get("steps", 5000))),
+        "save_every": tk.StringVar(value=str(saved.get("save_every", 1000))),
         "custom": tk.BooleanVar(value=False),
         "base": tk.StringVar(value=""),
         "device": tk.StringVar(value=""),
@@ -241,8 +241,8 @@ def main() -> None:
         v["audio"].set(cfg.get("audio", ""))
         v["name"].set(cfg.get("name", run["name"]))
         v["batch"].set(str(cfg.get("batch", 8)))
-        v["steps"].set(str(cfg.get("steps", 10000)))
-        v["save_every"].set(str(cfg.get("save_every", 2500)))
+        v["steps"].set(str(cfg.get("steps", 5000)))
+        v["save_every"].set(str(cfg.get("save_every", 1000)))
         v["app_models"].set(cfg.get("app_models", ""))
         v["restart"].set(False)
         base = cfg.get("base", "default")

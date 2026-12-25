@@ -29,7 +29,7 @@ pub struct Form {
     pub batch: u64,
     #[serde(default = "default_steps")]
     pub steps: u64,
-    #[serde(default = "default_steps")]
+    #[serde(default = "default_save_every")]
     pub save_every: u64,
     #[serde(default = "default_base")]
     pub base: String,
@@ -52,7 +52,11 @@ fn default_batch() -> u64 {
 }
 
 fn default_steps() -> u64 {
-    10_000
+    5_000
+}
+
+fn default_save_every() -> u64 {
+    1_000
 }
 
 fn default_base() -> String {
