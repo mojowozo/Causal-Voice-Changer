@@ -62,6 +62,7 @@ class CausalVC:
     ):
         if REPOSITORY not in sys.path:  # the causalvc package, when it is not installed in this environment
             sys.path.insert(0, REPOSITORY)
+        from causalvc.as_app import use_app_filter
         from causalvc.stream import DELAY
         from causalvc.voice import load, open_part
 
@@ -106,16 +107,7 @@ class CausalVC:
                 self.vc.set_index(torch.load(open_part(spec["index"]), map_location="cpu", weights_only=True)["frames"])
         self.key = float(key)
         self.is_antialiased = bool(getattr(getattr(self.vc, "dec", None), "antialias", False))
-        # v4.5 voices: a tighter filter on the 6 -> 24 kHz upsampler, so a high voice's lowest harmonics don't mirror
-        # into 5.2-5.7 kHz (ADR 0002). The filter isn't stored in the voice, so its weights load as they are.
-        dec = getattr(self.vc, "dec", None)
-        if dec is not None and hasattr(dec, "set_ups_filter"):
-            from causalvc.decoder.filters import tighter_ups_filter
-
-            tighter = tighter_ups_filter(getattr(dec, "aa_ups_keep_hz", 0), getattr(dec, "aa_ups_taps", 0))
-            if tighter:
-                dec.set_ups_filter(*tighter)
-                self.vc.reset()
+        use_app_filter(self.vc)
         self.change_pitch_map(pitch_offset, pitch_ceiling, pitch_ceiling_keep, pitch_floor, pitch_floor_keep)
         self.change_pitch_curve(pitch_curve_mode, pitch_curve_strength, pitch_curve_pivot_hz, pitch_curve_points)
         self.change_index_rate(index_rate)
