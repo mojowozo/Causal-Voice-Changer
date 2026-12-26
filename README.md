@@ -74,6 +74,7 @@ Linux GUI:
 | `causalvc/merge.py` | Merging voices |
 | `causalvc/index.py` | A voice's index, used by the Index slider |
 | `causalvc/infer.py` | Converting a whole file |
+| `causalvc/as_app.py` | Converting a whole file through the live engine with the app's settings |
 | `causalvc/live.py` | Live conversion from the command line |
 | `causalvc/build.py`, `causalvc/trainer.py` | Building a voice: the command, and the service the training windows talk to |
 | `causalvc/gui.py` | The small fallback training window (Tk) |

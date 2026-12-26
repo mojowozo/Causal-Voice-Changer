@@ -20,7 +20,8 @@ class CausalVCStream(VCSystem):
     name = "causalvc-stream"
     io_sr = 48000
 
-    def __init__(self, decoder: str, pitch: str, device: str = "cuda:0", encoder: str | None = None, level: float | None = None, fast: bool = False):
+    def __init__(self, decoder: str, pitch: str, device: str = "cuda:0", encoder: str | None = None, level: float | None = None, fast: bool = False, app: bool = False):
+        self.app = app  # the app's filter, content look-back, vowel smoothing and creak repair (causalvc.as_app)
         self.fast = fast  # use the cached runtime (causalvc.fast), which computes only what is new each block
         self.level = level  # optional automatic input level target in dB; None leaves the input as is
         self.args = (str(Path(decoder).resolve()), str(Path(pitch).resolve()), device, encoder)
@@ -34,6 +35,10 @@ class CausalVCStream(VCSystem):
             from causalvc.stream import StreamingVC
 
             self.vc = streaming(*self.args, level=self.level) if self.fast else StreamingVC(*self.args, level=self.level)
+            if self.app:
+                from causalvc.as_app import use_app_defaults
+
+                use_app_defaults(self.vc)
         if voice.id not in self.vc.speakers:
             raise RuntimeError(f"{voice.id} is not a speaker of {self.args[0]}")
         self.voice = voice.id
@@ -45,8 +50,9 @@ class CausalVCStream(VCSystem):
             self.vc.set_voice(self.voice, self.semitones)
 
     def set_block_size(self, n_samples: int) -> None:
-        if n_samples % 960:
-            raise ValueError("block size must be a multiple of 20 ms")
+        unit = 480 if self.fast else 960  # the cached runtime takes the app's 10 ms blocks (100 Hz encoders)
+        if n_samples % unit:
+            raise ValueError(f"block size must be a multiple of {unit // 48} ms")
 
     def reset(self) -> None:
         self.vc.reset()
