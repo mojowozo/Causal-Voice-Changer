@@ -52,7 +52,7 @@ fn default_batch() -> u64 {
 }
 
 fn default_steps() -> u64 {
-    5_000
+    8_000
 }
 
 fn default_save_every() -> u64 {

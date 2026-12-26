@@ -833,7 +833,7 @@ class FastStreamingVC:
             top = torch.maximum(top - 0.03, lv)
             # Dual sure: anchor pitch/age require raw tracker confidence (prevents sum-boost locking onto bogus peaks),
             # while bridge/floor keep boosted confidence so valid low-v creak pitches are not overwritten by bridge.
-            sure_raw = (f > 0) & (raw_v > CREAK_SURE) & ~shut
+            sure_raw = (f > 0) & (raw_v > CREAK_SURE)  # also while shut: it ends the hold
             sure_boost = (f > 0) & (c > CREAK_SURE)
             rise = torch.where(sure_boost, 0.0, CREAK_FLOOR_RISE_DB)  # a held note says nothing about the room
             floor = torch.where(lv > CREAK_SILENT_DB, torch.minimum(floor + rise, lv), floor)

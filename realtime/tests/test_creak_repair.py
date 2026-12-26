@@ -147,9 +147,23 @@ class CreakRepairTest(unittest.TestCase):
         for _ in range(20):
             vc.step(salience(1.0, 1), spectrum("voice", 1), torch.full((1,), 110.0), torch.full((1,), SURE))
         drop_spec = spectrum("voice", 1) * (10.0 ** (-15.0 / 10.0))
-        got = [vc.step(salience(0.0, 1), drop_spec, torch.zeros(1), torch.zeros(1)) for _ in range(8)]
+        got = [vc.step(salience(0.0, 1), drop_spec, torch.zeros(1), torch.zeros(1)) for _ in range(30)]  # well past CREAK_SHUT_HOLD
         self.assertEqual(max(f.item() for f, _ in got), 0.0)
         self.assertEqual(max(v.item() for _, v in got), 0.0)
+
+    def test_a_confident_pitch_ends_the_shut_hold(self):
+        # A vowel 15 dB softer with a sure pitch isn't a closing: its pitch is remembered and carries a gap after it.
+        vc, soft = stream(), spectrum("voice", 1) * (10.0 ** (-15.0 / 10.0))
+        for _ in range(10):  # the room, far below both
+            vc.step(salience(0.0, 1), spectrum("quiet", 1), torch.zeros(1), torch.zeros(1))
+        for _ in range(20):
+            vc.step(salience(1.0, 1), spectrum("voice", 1), torch.full((1,), 110.0), torch.full((1,), SURE))
+        for _ in range(8):
+            vc.step(salience(1.0, 1), soft, torch.full((1,), 90.0), torch.full((1,), SURE))
+        got = [vc.step(salience(0.0, 1), soft, torch.zeros(1), torch.zeros(1)) for _ in range(3)]
+        for f0, v in got:
+            self.assertAlmostEqual(f0.item(), 90.0, places=1)
+            self.assertGreater(v.item(), 0.8)
 
     def test_sum_boost_does_not_overwrite_anchor_pitch(self):
         # Low-confidence bogus peak boosted by summed salience must not hijack the remembered pitch anchor.

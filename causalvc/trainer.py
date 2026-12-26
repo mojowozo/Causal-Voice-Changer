@@ -78,7 +78,7 @@ DEFAULT_FORM = {
     "audio": "",
     "name": "",
     "batch": 8,
-    "steps": 5000,
+    "steps": 8000,
     "save_every": 1000,
     "base": "default",
     "device": "cuda:0",
