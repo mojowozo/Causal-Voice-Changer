@@ -114,7 +114,7 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(trainer.load_form(), trainer.DEFAULT_FORM)
         (self.root / "gui.json").write_text(json.dumps({"steps": True, "fixes": 1, "name": "Ok"}))
         form = trainer.load_form()
-        self.assertEqual((form["steps"], form["fixes"], form["name"]), (5000, True, "Ok"))
+        self.assertEqual((form["steps"], form["fixes"], form["name"]), (8000, True, "Ok"))
 
     def test_noise_training_is_off_unless_asked_and_is_remembered(self):
         self.service.command("start", self.config())

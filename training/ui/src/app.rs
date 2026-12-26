@@ -247,7 +247,7 @@ impl cosmic::Application for App {
             toasts: toaster::Toasts::new(Message::CloseToast),
             name: String::new(),
             audio: String::new(),
-            steps: "5000".into(),
+            steps: "8000".into(),
             save_every: "1000".into(),
             batch: "8".into(),
             restart: false,

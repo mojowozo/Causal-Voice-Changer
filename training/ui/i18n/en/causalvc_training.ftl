@@ -22,7 +22,7 @@ voice-name-detail = Letters, digits, '-', '_' or '.'. Building the same name aga
 
 section-training = Training
 steps = Steps
-steps-detail = How long to train. 5,000 is a good start; checkpoints are saved along the way so you can compare them.
+steps-detail = How long to train. 8,000 is a good start; checkpoints are saved along the way so you can compare them.
 save-every = Save a version every
 save-every-detail = Steps between saved versions (NAME-1000s, NAME-2000s and so on), to compare and keep the best.
 batch = Batch size
